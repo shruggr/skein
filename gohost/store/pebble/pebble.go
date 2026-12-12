@@ -432,7 +432,6 @@ type writer struct {
 	keyed bool            // the batch changes index keys
 	chain store.ChainPart // the chain part (store.Writer), checked and written at Commit
 	reads []store.Range   // the reads relied on (store.Writer), checked at Commit
-	facts map[string]bool // the set's facts the batch writes (by key prefix): held exclusive at Commit
 	puts  []store.KV      // the fact keys the batch puts, in put order (the save index)
 	putAt map[string]int  // a fact key in puts → its place
 	step  *store.Step     // the step the batch settles at Commit (store.Writer.Step)
@@ -452,16 +451,6 @@ func (w *writer) putFact(k, v []byte) {
 	}
 	w.putAt[string(k)] = len(w.puts)
 	w.puts = append(w.puts, store.KV{Key: clone(k), Value: clone(v)})
-}
-
-// wrote: the batch writes key k of the set; a fact's key marks the fact held exclusive at Commit.
-func (w *writer) wrote(k []byte) {
-	if name, ok := store.FactName(k); ok {
-		if w.facts == nil {
-			w.facts = map[string]bool{}
-		}
-		w.facts[setFactUnit(w.set, name)] = true
-	}
 }
 
 func (w *writer) g() getter {
@@ -515,7 +504,6 @@ func (w *writer) PutKey(k, v []byte) error {
 		return store.ErrNoBatch
 	}
 	w.keyed = true
-	w.wrote(k)
 	w.putFact(k, v)
 	return w.tx.Set(indexKey(w.set, k), v, nil)
 }
@@ -530,7 +518,7 @@ func (w *writer) Rollback() error {
 	if w.tx != nil {
 		w.tx.Close()
 	}
-	w.tx, w.keyed, w.chain, w.reads, w.facts = nil, false, store.ChainPart{}, nil, nil
+	w.tx, w.keyed, w.chain, w.reads = nil, false, store.ChainPart{}, nil
 	w.puts, w.putAt, w.step = nil, nil, nil
 	return nil
 }
@@ -565,9 +553,6 @@ func (w *writer) Step(s store.Step) error {
 	if w.step != nil {
 		return store.ErrOneStep
 	}
-	for _, n := range s.Names() {
-		w.wrote(store.FactPrefix(n, true))
-	}
 	w.step = &s
 	return nil
 }
@@ -585,8 +570,8 @@ func (w *writer) Chain(p store.ChainPart) error {
 }
 
 func (w *writer) Commit() error {
-	t, keyed, part, holds, facts, puts, step := w.tx, w.keyed, w.chain, w.reads, w.facts, w.puts, w.step
-	w.tx, w.keyed, w.chain, w.reads, w.facts = nil, false, store.ChainPart{}, nil, nil
+	t, keyed, part, holds, puts, step := w.tx, w.keyed, w.chain, w.reads, w.puts, w.step
+	w.tx, w.keyed, w.chain, w.reads = nil, false, store.ChainPart{}, nil
 	w.puts, w.putAt, w.step = nil, nil, nil
 	if t == nil {
 		return nil
@@ -599,7 +584,7 @@ func (w *writer) Commit() error {
 	if !keyed && !chained && len(holds) == 0 && step == nil {
 		return t.Commit(pebble.NoSync)
 	}
-	units, err := unitsOf(part, holds, facts)
+	units, err := unitsOf(part, holds)
 	if err != nil {
 		return err
 	}
@@ -613,10 +598,8 @@ func (w *writer) Commit() error {
 		switch {
 		case r.Own:
 			rows, err = keys(w.e.db, w.set, r.Lo, r.Hi, r.Limit, r.Reverse)
-		case r.Source == store.ChainSource:
+		default: // the chain area (unitsOf: no other source)
 			rows, err = keysUnder(w.e.db, chainKeyPrefix, r.Lo, r.Hi, r.Limit, r.Reverse)
-		default:
-			rows, err = keys(w.e.db, r.Source, r.Lo, r.Hi, r.Limit, r.Reverse)
 		}
 		if err != nil {
 			return err
@@ -667,11 +650,8 @@ type unit struct {
 	excl bool
 }
 
-// setFactUnit, chainUnit: the lock names. A set's fact `x‖set‖0‖v‖name‖0`; a chain fact
-// `c‖x‖v‖name‖0`; a chain key that is no fact (an owed note): its whole key. Distinct by
-// construction (a set may be called `chain`).
-func setFactUnit(set, name string) string { return string(indexKey(set, store.FactPrefix(name, true))) }
-
+// chainUnit: the lock name of a chain key: a chain fact `c‖x‖v‖name‖0`; a chain key that is no fact
+// (an owed note): its whole key.
 func chainUnit(k []byte) string {
 	if name, ok := store.FactName(k); ok {
 		return string(chainKey(store.FactPrefix(name, true)))
@@ -679,16 +659,14 @@ func chainUnit(k []byte) string {
 	return string(chainKey(k))
 }
 
-// unitsOf: a commit's holds, sorted by name, each once: exclusive for each fact it writes (the set's
-// facts its batch writes; a chain key its part puts or deletes), shared for each it only relied on (a
-// chain condition it does not write; a Range of another source inside one fact). An own read takes
-// none (the set's commit lock holds it); a Range of another source not inside one fact:
-// store.ErrNotOneFact.
-func unitsOf(p store.ChainPart, holds []store.Range, facts map[string]bool) ([]unit, error) {
+// unitsOf: a commit's holds on the chain area, sorted by name, each once: exclusive for each chain
+// key its part puts or deletes, shared for each chain fact it only relied on (a chain condition it
+// does not write; a Range of the chain area inside one fact). A set's own facts take none: the set's
+// commit lock holds them (no other set reads them: no instance reads another). An own read takes
+// none; a Range of the chain area not inside one fact: store.ErrNotOneFact; a Range of any other
+// source: an error (no instance reads another).
+func unitsOf(p store.ChainPart, holds []store.Range) ([]unit, error) {
 	mode := map[string]bool{}
-	for n := range facts {
-		mode[n] = true
-	}
 	for _, kv := range p.Puts {
 		mode[chainUnit(kv.Key)] = true
 	}
@@ -704,15 +682,14 @@ func unitsOf(p store.ChainPart, holds []store.Range, facts map[string]bool) ([]u
 		if r.Own {
 			continue
 		}
+		if r.Source != store.ChainSource {
+			return nil, fmt.Errorf("store: a read of %q: no source is read but the chain area", r.Source)
+		}
 		name, ok := store.FactOf(r)
 		if !ok {
 			return nil, fmt.Errorf("%w: %s from %q", store.ErrNotOneFact, r.Source, r.Lo)
 		}
-		n := setFactUnit(r.Source, name)
-		if r.Source == store.ChainSource {
-			n = string(chainKey(store.FactPrefix(name, true)))
-		}
-		if !mode[n] {
+		if n := string(chainKey(store.FactPrefix(name, true))); !mode[n] {
 			mode[n] = false
 		}
 	}
@@ -809,7 +786,7 @@ func (e *Engine) ChainCommit(p store.ChainPart) error {
 		return nil
 	}
 	p = store.ChainPart{Conds: cloneConds(p.Conds), Puts: cloneKVs(p.Puts), Dels: cloneKeys(p.Dels), Blocks: cloneKVs(p.Blocks)}
-	units, err := unitsOf(p, nil, nil)
+	units, err := unitsOf(p, nil)
 	if err != nil {
 		return err
 	}

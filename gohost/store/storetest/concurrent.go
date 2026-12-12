@@ -13,7 +13,6 @@ import (
 // RunConcurrent: the contract under many goroutines (run it with -race).
 func RunConcurrent(t *testing.T, eng Engine) {
 	runChainConcurrent(t, eng)
-	runReadsConcurrent(t, eng)
 	runSavesConcurrent(t, eng)
 	t.Run("many sets commit while views read every block their state reaches", func(t *testing.T) {
 		e := eng.New(t)

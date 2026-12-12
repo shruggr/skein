@@ -158,8 +158,8 @@ pub fn uniqueFactName(a: std.mem.Allocator, key: []const u8) ![]u8 {
     return std.mem.concat(a, u8, &.{ UNIQUE_FACTS, try hexOf(a, key) });
 }
 
-/// A ping's commit step states `kernel/taken/<source>/<fact, hex>/<route, hex>` → a link to what it
-/// read (its door's `read` block): the version that route took of that source's fact.
+/// A subscription's admitting step states `kernel/taken/<source>/<fact, hex>/<route, hex>` → a link to
+/// what it took (its door's `read` block): the version that route took of that source's fact.
 pub const TAKEN_FACTS = "kernel/taken/";
 
 pub fn takenFactName(a: std.mem.Allocator, source: []const u8, fact: []const u8, route: []const u8) ![]u8 {

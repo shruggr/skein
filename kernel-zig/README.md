@@ -16,7 +16,8 @@ door.zig) or its CONTENT is proven (its row's checks: the kernel's `kernel.beef`
 host's chain; a proof check). ONE KERNEL CALL (plan-ka-stage5): `skein_enter(store, {arrival,
 time})` — the arrival a request `{request: {record, base}}`, a due call `{due: <thread>}`, an answer
 `{answer: {from: "chain" | "sub", name, body}}` (the chain's status for a followed transaction; a
-ping of a subscribed fact), or an image `{image: <the boot input>}` — answers `{commit: {thread,
+delivery of a subscribed fact: from an instance the fact itself, body `{route, version, record}`; from
+the chain area `{route}`, the kernel reading the chain's fact), or an image `{image: <the boot input>}` — answers `{commit: {thread,
 batch?}}` (`batch`: the ONE step the call built; none: the thread followed, e.g. the same request's
 thread there already) or `{response: {status, type, headers, body}}` (a read row's answer, a
 refusal — its JSON body `{"status":"error","code","description"}` rendered by the kernel — a due
@@ -47,11 +48,12 @@ ends done (a first step that fails makes nothing: the call fails). An end is `{d
 `{failed: <link to {kind, message}>}`, or `{continue: {wait: [threads], method}}` — `wait: []` is
 "continue now", and `from: "door"` waits for an answer from outside.
 
-An admitted request or ping is ONE step, its ADMITTING STEP (method `kernel.commit`: its blocks and
+An admitted request or delivery is ONE step, its ADMITTING STEP (method `kernel.commit`: its blocks and
 transaction with it; it states `kernel/request/<route>`, a signed request's `kernel/unique/<key>`, a
-ping's `kernel/taken/<source>/<fact>/<route>`, and ends "continue now" naming the handler's method —
+delivery's `kernel/taken/<source>/<fact>/<route>`, and ends "continue now" naming the handler's method —
 or, an answer to a waiting thread, that thread's next step); its conditions are what its call read —
-the instance's own keys exactly as another source's or the chain's, noted by the host and read again
+the instance's own keys exactly as the chain's, noted by the host (no instance reads another: an
+instance's facts reach a subscriber only in the delivery's arrival) and read again
 by the store's commit — one lost refuses the write and the host calls again. Another writer's step
 alone refuses nothing: two writes that read nothing of each other both land, each after the newest
 step when it commits (there is no slot). The admitting call ends there (ONE STEP PER WRITE): the
@@ -119,8 +121,8 @@ request record as received, bytes>}` — the same request to the same handler is
 its call before any check runs (`{commit: {thread}}` with no step; a copy whose write was refused
 because another copy's landed first answers the same on its rerun); the stored record (the checks'
 rewrite, when they rewrote it) is the admitting step's, its link carried by the thread's step
-records (`request`, copied forward step to step); a ping's `{firing: {name, value: <link to the
-fact's content>, read: <link to the version read>}}`; a subscriber's `{firing: {name, value}}`; the
+records (`request`, copied forward step to step); a delivery's `{firing: {name, value: <link to the
+fact's content>, read: <link to the version taken>}}`; a subscriber's `{firing: {name, value}}`; the
 image's `{image: <link>}`. The kernel builds the arrival a step is handed when the step runs, from
 its call and its thread (the stored record's payload; `sender` and `passed` from the door its thread
 carries; `id` the stored record's link; `at` the call's time). A step that exits non-zero is
@@ -269,7 +271,7 @@ imports in `program.zig`):
   the position + 1; a name is listed again only when its latest in the step differs). The kernel's
   facts: `kernel/step` and `kernel/thread/<id>` (the step record), `kernel/request/<address>` `{}`,
   `kernel/unique/<key, hex>` (a link to the admitting step's kernel part),
-  `kernel/taken/<source>/<fact, hex>/<route, hex>` (a link to the ping's read), `kernel/await/<S>` (a
+  `kernel/taken/<source>/<fact, hex>/<route, hex>` (a link to the delivery's read: the version taken), `kernel/await/<S>` (a
   link to the opening of a thread that waits on S), `kernel/srv/<service>/<path>` `{from, request}`,
   and the grants, `{held: bool}` each — `kernel/grant/<role>/<key, hex>` (the key holds the role),
   `kernel/call/<caller>/<callee>/<name, hex>` (the caller may call the callee under the name; `*`, hex

@@ -60,7 +60,7 @@ pub const Backend = struct {
         keyRange: *const fn (ctx: *anyopaque, a: std.mem.Allocator, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool) anyerror![]KV,
         keyPut: *const fn (ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void,
 
-        /// The chain slice: a read-only backend over another source — another instance by its handle, or `chain` — read with
+        /// The chain slice: a read-only backend over the chain area (`chain`; no instance reads another) — read with
         /// get/has/keyGet/keyRange; null: no such source. Its keys are an index's (the events map,
         /// `v ‖ name ‖ 0 ‖ version` → the record's CID as dag-cbor); its blocks hold the records.
         /// A backend with no other source (a source's own) answers null.
@@ -293,8 +293,8 @@ pub const Index = struct {
         return out;
     }
 
-    /// The chain slice (the one read): the event index read of another source's backend `b`, over its
-    /// committed keys (no overlay: nothing of this write is the source's). A key is `v ‖ name ‖ 0 ‖
+    /// The chain slice (the one read): the event index read of the chain area's backend `b`, over its
+    /// committed keys (no overlay: nothing of this write is the chain's). A key is `v ‖ name ‖ 0 ‖
     /// version`, the version any length ≥ 1 (I-2: opaque; this reads no tick in it). One name and
     /// `after_version`: from the least key above it; `latest`: one backward step; `limit`: the page.
     /// In key order (name, then version); the record read through the source by its CID.

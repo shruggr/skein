@@ -214,7 +214,7 @@ func storePut(k *Kernel, s []uint64) error {
 	return nil
 }
 
-// source (the one read): a read-only store id over another source's committed state
+// source (the one read): a read-only store id over the chain area's committed state
 // (Peers.Source), bound until the export call returns; -1: no such source (or the host serves none).
 // A store error fails the call: -1 would read as "no such source".
 func storeSource(k *Kernel, s []uint64) error {
@@ -242,8 +242,8 @@ func storeSource(k *Kernel, s []uint64) error {
 // noted: a store as the kernel reads it, every key read noted on the Kernel (Entered.Reads) by the
 // names and versions it found, its fact keys (store.Range.Got; design-agreed-2026-12-05 section 2b-2,
 // narrowed 2026-12-08: what a call read is a condition of its write; kernel-app-agreed-2026-12-10
-// section 3: "its version was x"): another source's view (the host serves every read of another source,
-// so the host notes it), and the call's own store (reader: own, filed as the instance's own,
+// section 3: "its version was x"): the chain area's view (the host serves every read of it, so the
+// host notes it), and the call's own store (reader: own, filed as the instance's own,
 // Range.Own, whatever its width). A read of another source across more than one fact
 // (a prefix: store.FactOf false) is NOT noted: it is not compared and holds nothing (the owner,
 // plan-chain-instance.md section 9: "Dependant atomic writes dependant on a fact must read that fact

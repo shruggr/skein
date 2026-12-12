@@ -234,11 +234,11 @@ func runSaves(t *testing.T, eng Engine) {
 		wantRefused(t, e.ChainCommit(claim), fk("chain/k", "1"))
 		_, err = saveSet(t, w, "chain refused", claim, nil, fk("x/a", "2"))
 		wantRefused(t, err, fk("chain/k", "1"))
-		stale := readFact(t, e, "b", "b/f", 0, false)
-		putKeys(t, e, "b", fk("b/f", "1"), string(link(fk("b/f", "1")))) // a save of b's: number 3
+		stale := readFact(t, e, store.ChainSource, "chain/f", 0, false)
+		must(t, e.ChainCommit(store.ChainPart{Puts: chainPuts(fk("chain/f", "1"))})) // a chain save: number 3
 		_, err = saveSet(t, w, "read refused", store.ChainPart{}, []store.Range{stale}, fk("x/a", "2"))
-		wantReadRefused(t, err, "b")
-		across := read(t, e, "b", "v", "w", 0, false)
+		wantReadRefused(t, err, store.ChainSource)
+		across := read(t, e, store.ChainSource, "v", "w", 0, false)
 		if _, err := saveSet(t, w, "not one fact", store.ChainPart{}, []store.Range{across}, fk("x/a", "2")); !errors.Is(err, store.ErrNotOneFact) {
 			t.Fatalf("a held read across facts: %v", err)
 		}
@@ -246,7 +246,7 @@ func runSaves(t *testing.T, eng Engine) {
 		must(t, err)
 		_, err = saveSet(t, w, "two", store.ChainPart{}, nil, fk("x/a", "2"))
 		must(t, err)
-		want := []string{`1 x a x/a "1"`, `2 c chain chain/k "1"`, `3 x b b/f "1"`, `4 x a x/a "2"`}
+		want := []string{`1 x a x/a "1"`, `2 c chain chain/k "1"`, `3 c chain chain/f "1"`, `4 x a x/a "2"`}
 		wantLines(t, "the index", indexed(t, e, 1), want...)
 		wantLines(t, "the reports", r.lines(), want...)
 		wantLow(t, e, 5)

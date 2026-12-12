@@ -29,9 +29,9 @@ type Peers struct {
 	// the call's, written with the call's step or dropped with it (plan-ka-chain 8).
 	ChainCheck func(v []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error)
 	// Source answers skein_store.source (the one read): a read-only view of the committed
-	// state of another source, an instance by its handle or the chain (store.ChainSource); a nil
-	// view: no such source. The Kernel closes it when the call that opened it returns (there
-	// is no close import). Nil: no source.
+	// state of the chain area (store.ChainSource); a nil view: no such source (no instance reads
+	// another: the kernel asks for no other name). The Kernel closes it when the call that opened it
+	// returns (there is no close import). Nil: no source.
 	Source func(name string) (store.View, error)
 	// Notify: say and panic (text). The kernel hands the host no fact: the store reports every save.
 	Notify func(op string, v []byte)

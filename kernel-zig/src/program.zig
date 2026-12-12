@@ -49,8 +49,8 @@
 //                                  read: a pure function of the instance's facts up to this step, plus the facts
 //                                  this step stated so far — its in-VM callees' too — at the versions
 //                                  its step record will give them: exactly what the index answers once
-//                                  the step is written. With `source` (a check's or a read's):
-//                                  that source's rows [{name, version, cid, record}] (`record`
+//                                  the step is written. With `source: "chain"` (a check's or a read's):
+//                                  the chain area's rows [{name, version, cid, record}] (`record`
 //                                  null alike)
 //   read(path, len, out, cap) → n  (runtime stage B) a file's bytes by path: the first part names a
 //                                  head (the longest head name that is the path's first two
@@ -147,7 +147,7 @@ pub const Host = struct {
     off: *const fn (imp: *Imports, name: []const u8, func: []const u8) Err!void,
 };
 
-pub const EVENTS_WANT = "facts: want {name: <a name> | prefix: <a name prefix>, after?: {tick, i}, limit?: <n > 0>, latest?: bool, source?: <a handle | \"chain\">} (with a source, after: <a version: bytes>)";
+pub const EVENTS_WANT = "facts: want {name: <a name> | prefix: <a name prefix>, after?: {tick, i}, limit?: <n > 0>, latest?: bool, source?: \"chain\"} (with the source, after: <a version: bytes>)";
 
 pub const EventsQueryOf = union(enum) { ok: storem.EventsQuery, bad: []const u8 };
 
@@ -159,10 +159,11 @@ pub fn eventsQueryOf(a: std.mem.Allocator, bytes: []const u8) !EventsQueryOf {
     const prefix = Value.str(q.get("prefix"));
     if ((name == null) == (prefix == null)) return .{ .bad = EVENTS_WANT };
     var out = storem.EventsQuery{ .name = name orelse prefix.?, .prefix = prefix != null };
-    // The chain slice: `source`, one path segment (a handle, or `chain`); its `after` is a version.
+    // The chain slice: `source` is the chain area, `chain`, and nothing else (no instance reads
+    // another: a handle is no source); its `after` is a version.
     if (q.get("source")) |x| if (x != .null) {
         const src = Value.str(x) orelse return .{ .bad = EVENTS_WANT };
-        if (src.len == 0 or std.mem.indexOfScalar(u8, src, '/') != null) return .{ .bad = EVENTS_WANT };
+        if (!std.mem.eql(u8, src, storem.CHAIN_SOURCE)) return .{ .bad = EVENTS_WANT };
         out.source = src;
     };
     if (out.source != null) if (q.get("after")) |x| if (x != .null) {
@@ -344,8 +345,8 @@ pub fn eventsValue(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery)
     return eventsValueWith(a, s, q, null);
 }
 
-/// The chain slice (the one read): another source's rows as dag-cbor [{name, version: bytes, cid,
-/// record}], in key order (name, then version). error.UnknownSource: the host names no such source.
+/// The chain slice (the one read): the chain area's rows as dag-cbor [{name, version: bytes, cid,
+/// record}], in key order (name, then version). error.UnknownSource: the host serves no chain.
 pub fn sourceValue(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery) !Value {
     return sourceRowsValue(a, (try s.sourceEvents(a, q)) orelse return error.UnknownSource);
 }
@@ -357,7 +358,7 @@ pub fn isRecordId(id: []const u8) bool {
     return cidm.codecOf(id) == cidm.DAG_CBOR;
 }
 
-/// Another source's rows as that answer's value.
+/// The chain area's rows as that answer's value.
 pub fn sourceRowsValue(a: std.mem.Allocator, rows: []const storem.SourceRow) !Value {
     const out = try a.alloc(Value, rows.len);
     for (rows, out) |r, *o| {

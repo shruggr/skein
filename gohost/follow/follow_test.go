@@ -82,6 +82,7 @@ type world struct {
 	clock   atomic.Int64
 	plog    sync.Mutex // pinged: written by the queues' goroutines
 	pinged  []string   // "<handle> <fact> <code>" of each ping the host ran, in the order run
+	handed  []string   // "<handle> <route> <version hex> <code>" of each delivery ended, in order
 	errs    []error    // each delivery's host error, in order
 	rmu     sync.Mutex
 	reads   map[string]int // the follower's store reads, by what (the current follower's)
@@ -130,14 +131,17 @@ func (w *world) close() {
 // follower: a new follower and tool (the old ones closed: a restart), started.
 func (w *world) follower() *Follower {
 	w.close()
-	f, err := New(Config{Pool: w.p, Store: w.s})
+	// The follower reads the store itself, on the host's side (Holders, statements, a source's fact
+	// to hand): the store under the failing one. The pool's calls go through the failing one.
+	f, err := New(Config{Pool: w.p, Store: w.s.Engine})
 	if err != nil {
 		w.t.Fatal(err)
 	}
-	f.onPing = func(h, _ string, at fact, code string, err error) {
+	f.onPing = func(h string, j job, code string, err error) {
 		w.plog.Lock()
 		if err == nil {
-			w.pinged = append(w.pinged, h+" "+at.name+" "+code)
+			w.pinged = append(w.pinged, h+" "+j.at.name+" "+code)
+			w.handed = append(w.handed, h+" "+j.route+" "+hex.EncodeToString([]byte(j.version))+" "+code)
 		} else {
 			w.errs = append(w.errs, err)
 		}
@@ -497,7 +501,7 @@ func TestChainInstanceIsNoSource(t *testing.T) {
 		t.Fatalf("the chain instance's fact: %v %v", ts, err)
 	}
 	ts, err = f.targets(&tell.Work{Facts: []store.Fact{{Chain: true, Source: store.ChainSource, Name: "chain/tx/1"}}})
-	if err != nil || len(ts) != 1 || ts[0] != (target{"x", job{"app/on", fact{store.ChainSource, "chain/tx/1"}}}) {
+	if err != nil || len(ts) != 1 || ts[0] != (target{"x", job{route: "app/on", at: fact{store.ChainSource, "chain/tx/1"}}}) {
 		t.Fatalf("the chain area's fact: %v %v", ts, err)
 	}
 	// For another instance: none of x's.
@@ -716,6 +720,25 @@ type failing struct {
 	mu         sync.Mutex
 	set        string
 	skip, fail int
+	shut       string       // a set no call of the pool may open (View, Writer): refused, counted
+	opened     atomic.Int64 // the pool's attempts to open `shut`
+}
+
+func (e *failing) View(set string) (store.View, error) {
+	if e.isShut(set) {
+		return nil, fmt.Errorf("the set %s cannot be opened", set)
+	}
+	return e.Engine.View(set)
+}
+
+func (e *failing) isShut(set string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.shut != "" && set == e.shut {
+		e.opened.Add(1)
+		return true
+	}
+	return false
 }
 
 func (e *failing) arm(set string, skip, fail int) {
@@ -725,6 +748,9 @@ func (e *failing) arm(set string, skip, fail int) {
 }
 
 func (e *failing) Writer(set string) (store.Writer, error) {
+	if e.isShut(set) {
+		return nil, fmt.Errorf("the set %s cannot be opened", set)
+	}
 	w, err := e.Engine.Writer(set)
 	if err != nil {
 		return nil, err
@@ -889,6 +915,7 @@ var twoRows = []any{
 	map[string]any{"kind": "request", "path": "/follow", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
 	map[string]any{"kind": "request", "path": "/listen-follow", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "listen.listen.follow"},
 	map[string]any{"kind": "event", "name": "next/heard", "handler": "next.main.event"},
+	map[string]any{"kind": "event", "name": "next/heardno", "checks": []any{"next.main.reject"}, "handler": "next.main.event"},
 	map[string]any{"kind": "event", "name": "listen/heard", "handler": "listen.listen.heard"},
 }
 
@@ -1043,4 +1070,228 @@ func eventually(t *testing.T, what string, ok func() bool) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+// ------------------------------------------------------------------ deliveries from an instance
+
+// putFact: version v (8 bytes, big-endian) of the fact name in the set h, its record rec, written
+// straight into the store (one save): a source whose own steps the test does not run.
+func putFact(t *testing.T, s store.Engine, h, name string, v uint64, rec map[string]any) {
+	t.Helper()
+	w, err := s.Writer(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	b := dagcbor.MustEncode(rec)
+	hs, _ := mh.Sum(b, mh.SHA2_256, -1)
+	c := cid.NewCidV1(cid.DagCBOR, hs)
+	if err := w.Put(c.Bytes(), b); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.PutKey(append(store.FactPrefix(name, true), binary.BigEndian.AppendUint64(nil, v)...), dagcbor.MustEncode(c)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// handedTo: the deliveries to h's route that ended, in order ("<version hex> <code>"; a statement's
+// delivery, whose version is the latest, "<> <code>"; nothingToHand "-").
+func (w *world) handedTo(h, route string) []string {
+	w.plog.Lock()
+	defer w.plog.Unlock()
+	var out []string
+	for _, d := range w.handed {
+		if rest, ok := strings.CutPrefix(d, h+" "+route+" "); ok {
+			ver, code, _ := strings.Cut(rest, " ")
+			if ver == "" {
+				ver = "<>"
+			}
+			out = append(out, strings.TrimSpace(ver+" "+code))
+		}
+	}
+	return out
+}
+
+func (w *world) hostErrors() int {
+	w.plog.Lock()
+	defer w.plog.Unlock()
+	return len(w.errs)
+}
+
+func v8(n uint64) string { return hex.EncodeToString(binary.BigEndian.AppendUint64(nil, n)) }
+
+// x's routes following src's fact next/ping (src holds no version yet: each statement's delivery
+// has nothing to hand, and ends).
+func (w *world) followSrc(routes ...string) {
+	w.t.Helper()
+	w.boot("x")
+	for _, r := range routes {
+		w.commit("x", "/follow", dagcbor.MustEncode(map[string]any{"source": "src", "fact": "next/ping", "route": r}))
+	}
+	w.quiet()
+	for _, r := range routes {
+		if got := w.handedTo("x", r); fmt.Sprint(got) != "[<> -]" {
+			w.t.Fatalf("%s: the statement's delivery %v", r, got)
+		}
+	}
+}
+
+// AN ACTUAL REJECTION IS TERMINAL: a route whose check refuses gets each change once, answered
+// ERR_NO, and is never offered it again (not on a later pass, not after a restart); the next change
+// is delivered to it (its check runs on that version) and taken by a route that admits it.
+func TestARefusedDeliveryIsNotOfferedAgain(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		w.followSrc("next/heard", "next/heardno")
+		putFact(t, s, "src", "next/ping", 1, map[string]any{"n": 1})
+		w.quiet()
+		if got := w.handedTo("x", "next/heardno"); fmt.Sprint(got) != fmt.Sprint([]string{"<> -", v8(1) + " ERR_NO"}) {
+			t.Fatalf("%v", got)
+		}
+		putFact(t, s, "src", "next/ping", 2, map[string]any{"n": 2})
+		w.quiet()
+		w.follower() // a restart: nothing is told again (every save handled)
+		w.quiet()
+		if got := w.handedTo("x", "next/heardno"); fmt.Sprint(got) != fmt.Sprint([]string{"<> -", v8(1) + " ERR_NO", v8(2) + " ERR_NO"}) {
+			t.Fatalf("%v", got)
+		}
+		if got := w.handedTo("x", "next/heard"); fmt.Sprint(got) != fmt.Sprint([]string{"<> -", v8(1), v8(2)}) {
+			t.Fatalf("%v", got)
+		}
+		w.wantVersions("x", "next/heard", "src", "next/ping", 2)
+		if got := w.takenBy("x", "next/heardno", "src", "next/ping"); len(got) != 0 {
+			t.Fatalf("a refusing route took %x", got)
+		}
+		if n := w.hostErrors(); n != 0 {
+			t.Fatalf("%d host errors", n)
+		}
+	})
+}
+
+// NOT A REJECTION = NOT DONE: the delivery's write fails (the store's error: no answer); it is tried
+// again after a back-off and lands once — one admitting step, the version taken once.
+func TestAHostFaultIsRetriedAndLandsOnce(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		w.followSrc("next/heard")
+		n := w.logLen("x")
+		w.s.arm("x", 0, 1)
+		putFact(t, s, "src", "next/ping", 1, map[string]any{"n": 1})
+		w.quiet()
+		if w.hostErrors() == 0 {
+			t.Fatal("the armed write did not fail")
+		}
+		if got := w.handedTo("x", "next/heard"); fmt.Sprint(got) != fmt.Sprint([]string{"<> -", v8(1)}) {
+			t.Fatalf("%v", got)
+		}
+		w.wantVersions("x", "next/heard", "src", "next/ping", 1)
+		if got := w.logLen("x"); got != n+1 {
+			t.Fatalf("log %d → %d, want one admitting step", n, got)
+		}
+	})
+}
+
+// No order is guaranteed: v1's delivery faults and is queued again after v2's; v2 is taken, then
+// v1 — older than the version taken — is answered 409 ERR_NOT_NEWER, and that ends it.
+func TestAnOlderVersionGets409AndIsDone(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		w.followSrc("next/heard")
+		release := w.hold("x")
+		putFact(t, s, "src", "next/ping", 1, map[string]any{"n": 1})
+		eventually(t, "v1's delivery waiting on x's turn", func() bool {
+			fl := w.f.Load()
+			fl.mu.Lock()
+			defer fl.mu.Unlock()
+			q := fl.queues["x"]
+			return q != nil && q.running && len(q.order) == 0 && len(fl.owed) == 1
+		})
+		putFact(t, s, "src", "next/ping", 2, map[string]any{"n": 2})
+		eventually(t, "v2's delivery queued behind it", func() bool {
+			fl := w.f.Load()
+			fl.mu.Lock()
+			defer fl.mu.Unlock()
+			q := fl.queues["x"]
+			return q != nil && len(q.order) == 1
+		})
+		w.s.arm("x", 0, 1)
+		release()
+		w.quiet()
+		if w.hostErrors() == 0 {
+			t.Fatal("the armed write did not fail")
+		}
+		if got := w.handedTo("x", "next/heard"); fmt.Sprint(got) != fmt.Sprint([]string{"<> -", v8(2), v8(1) + " ERR_NOT_NEWER"}) {
+			t.Fatalf("%v", got)
+		}
+		if got := w.takenBy("x", "next/heard", "src", "next/ping"); len(got) != 1 || hex.EncodeToString(got[0]) != v8(2) {
+			t.Fatalf("taken %x", got)
+		}
+	})
+}
+
+// No path reads another instance's set: the source's set is one no call of the pool can open (View
+// or Writer refused); the subscriber takes the delivery all the same — the fact came in the arrival,
+// read by the host's delivery service — and nothing tried to open it.
+func TestNoPathReadsTheSourceSet(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		w.s.mu.Lock()
+		w.s.shut = "src"
+		w.s.mu.Unlock()
+		w.followSrc("next/heard")
+		putFact(t, s, "src", "next/ping", 1, map[string]any{"n": 1})
+		w.quiet()
+		w.wantVersions("x", "next/heard", "src", "next/ping", 1)
+		if n := w.s.opened.Load(); n != 0 {
+			t.Fatalf("the source's set was opened %d times", n)
+		}
+		// What was taken is the source's record: the taken read's cid is its block's.
+		hs, _ := mh.Sum(dagcbor.MustEncode(map[string]any{"n": 1}), mh.SHA2_256, -1)
+		want := cid.NewCidV1(cid.DagCBOR, hs)
+		taken := "kernel/taken/src/" + hex.EncodeToString([]byte("next/ping")) + "/" + hex.EncodeToString([]byte("next/heard"))
+		if err := w.p.View(w.ctx, "x", func(v store.View) error {
+			f, ok, err := store.Latest(v, taken)
+			if err != nil || !ok {
+				return fmt.Errorf("%s: %v %v", taken, ok, err)
+			}
+			rd, err := record(v, f.Record)
+			if err != nil {
+				return err
+			}
+			if c, _ := rd["cid"].(cid.Cid); !c.Equals(want) {
+				return fmt.Errorf("taken %v, want the cid %s", rd, want)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// Every version saved while the subscriber is stopped is kept for it (tell.Work.Skip) and delivered
+// at its start, in the order saved, each once.
+func TestStoppedSubscriberTakesEachVersionAtItsStart(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		w.followSrc("next/heard")
+		w.stop("x")
+		for v := uint64(1); v <= 3; v++ {
+			putFact(t, s, "src", "next/ping", v, map[string]any{"n": int64(v)})
+		}
+		w.quiet()
+		if got := w.handedTo("x", "next/heard"); fmt.Sprint(got) != "[<> -]" {
+			t.Fatalf("delivered to a stopped instance: %v", got)
+		}
+		w.start("x")
+		w.quiet()
+		if got := w.handedTo("x", "next/heard"); fmt.Sprint(got) != fmt.Sprint([]string{"<> -", v8(1), v8(2), v8(3)}) {
+			t.Fatalf("%v", got)
+		}
+		w.wantVersions("x", "next/heard", "src", "next/ping", 3)
+	})
 }

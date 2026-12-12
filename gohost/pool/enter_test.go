@@ -633,10 +633,34 @@ func following(t testing.TB, p *Pool, h string) {
 	}
 }
 
-// pingOf: the ping of h's route next/heard for h's next/ping — the `sub` answer {from: "sub", name:
-// "kernel/srv/sub/<h>/next/ping", body: {route}} (plan-ka-stage5 B-1), as follow delivers it.
-func pingOf(h string) arrival {
-	return arrival{map[string]any{"answer": map[string]any{"from": "sub", "name": "kernel/srv/sub/" + h + "/next/ping", "body": map[string]any{"route": "next/heard"}}}, tick()}
+// deliveryOf: the delivery of h's next/ping, its version nth (from 0; -1 the latest), to h's route
+// next/heard — the `sub` answer {from: "sub", name: "kernel/srv/sub/<h>/next/ping", body: {route,
+// version, record}}, the version and record read from h's set on the host's side, as follow hands it.
+func deliveryOf(t testing.TB, s store.Engine, h string, nth int) arrival {
+	t.Helper()
+	v, err := s.View(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	p := store.FactPrefix("next/ping", true)
+	rows, err := v.Keys(p, append(store.FactPrefix("next/ping", false), 1), 0, false)
+	if err != nil || len(rows) == 0 {
+		t.Fatalf("next/ping: %d %v", len(rows), err)
+	}
+	if nth < 0 {
+		nth = len(rows) - 1
+	}
+	x, err := dagcbor.Decode(rows[nth].Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, ok, err := v.Get(x.(cid.Cid).Bytes())
+	if err != nil || !ok {
+		t.Fatalf("the record: %v %v", ok, err)
+	}
+	body := map[string]any{"route": "next/heard", "version": bytes.Clone(rows[nth].Key[len(p):]), "record": dagcbor.Raw(b)}
+	return arrival{map[string]any{"answer": map[string]any{"from": "sub", "name": "kernel/srv/sub/" + h + "/next/ping", "body": body}}, tick()}
 }
 
 // takenFact: the name of a route's taken mark, `kernel/taken/<source>/<fact, hex>/<route, hex>`, as
@@ -645,16 +669,16 @@ func takenFact(source, fact, route string) string {
 	return "kernel/taken/" + source + "/" + hex.EncodeToString([]byte(fact)) + "/" + hex.EncodeToString([]byte(route))
 }
 
-// Race (e) for a ping (plan-ka-stage5 2.3, B-1): the `sub` answer for instance a's route next/heard
-// (a follows its own next/ping) delivered twice, each pass on its own writer below the queue (two
-// writers sharing no queue), both passes made at one state. THE INTERLEAVING: pass on wa, pass on wb,
-// wa's write lands (it takes the version), then wb's write: refused — the route's taken mark
+// Race (e) for a delivery (plan-ka-no-cross-read): instance a's route next/heard (a follows its own
+// next/ping) handed versions of the fact, each pass on its own writer below the queue (two writers
+// sharing no queue), both passes made at one state. THE INTERLEAVING: pass on wa, pass on wb, wa's
+// write lands (it takes its version), then wb's write: refused — the route's taken mark
 // `kernel/taken/a/…` it read changed — and its call again, the same arrival and time, decides:
-//   - "same version": only the one version: 409 ERR_NOT_NEWER, nothing written;
-//   - "next version": two versions after the one taken: both passes took the first; the call again
-//     takes the next, written (Reruns 1).
+//   - "same version": v1 on both: 409 ERR_NOT_NEWER, nothing written;
+//   - "newer second": v2 on wa, v3 on wb: the call again takes v3, written (Reruns 1);
+//   - "older second": v5 on wa, v4 on wb: v4 is older than the version taken: 409, nothing written.
 //
-// Each version is taken once.
+// The versions taken: v1, v2, v3, v5, each once.
 func TestPingRacing(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
@@ -662,9 +686,9 @@ func TestPingRacing(t *testing.T) {
 			p, _ := newPool(t, e, ws, Config{})
 			following(t, p, "a")
 			taken := takenFact("a", "next/ping", "next/heard")
-			race := func(name string, want func(c Entered) bool) {
+			race := func(name string, nx, ny int, want func(c Entered) bool) {
 				t.Helper()
-				x, y := pingOf("a"), pingOf("a")
+				x, y := deliveryOf(t, s, "a", nx), deliveryOf(t, s, "a", ny)
 				below(t, p, "a", func(wa *Writer) {
 					below(t, p, "a", func(wb *Writer) {
 						rx, ry := passW(t, wa, x), passW(t, wb, y)
@@ -686,15 +710,19 @@ func TestPingRacing(t *testing.T) {
 					})
 				})
 			}
-			race("same version", func(c Entered) bool {
+			notNewer := func(c Entered) bool {
 				return !c.Wrote && c.Reruns == 1 && c.Response != nil && c.Response.Code() == "ERR_NOT_NEWER"
-			})
+			}
+			race("same version", 0, 0, notNewer)
 			commit(t, p, "a", "/ping") // version 2: a new request of its own (commit's body)
 			commit(t, p, "a", "/ping") // version 3
-			race("next version", func(c Entered) bool { return c.Wrote && c.Reruns == 1 && committed(c) })
+			race("newer second", 1, 2, func(c Entered) bool { return c.Wrote && c.Reruns == 1 && committed(c) })
+			commit(t, p, "a", "/ping") // version 4
+			commit(t, p, "a", "/ping") // version 5
+			race("older second", 4, 3, notNewer)
 			onView(t, p, "a", func(v store.View) {
-				if n := len(versionsOf(t, v, taken)); n != 3 {
-					t.Fatalf("%s taken %d times, want 3 (each version once)", taken, n)
+				if n := len(versionsOf(t, v, taken)); n != 4 {
+					t.Fatalf("%s taken %d times, want 4 (v1, v2, v3, v5: each once)", taken, n)
 				}
 			})
 		})

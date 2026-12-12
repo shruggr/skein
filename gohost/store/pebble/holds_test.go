@@ -18,7 +18,7 @@ import (
 
 // The store's holds (plan-chain-instance.md sections 7-10; the owner's 7.1): a check reads the
 // database as it is (no lock before a snapshot); a commit compares what it relied on and writes as one
-// step; a hold covers only the facts a write touches (exclusive) or relied on (shared). Each test holds
+// step; a hold covers only the chain facts a write touches (exclusive) or relied on (shared). Each test holds
 // one write's WAL sync (Pebble's errorfs wrapper, as TestSyncWhenAKeyChanges): Pebble has applied and
 // published that write by then, and every later synced commit's Sync waits on the same WAL, so "does
 // not wait" shows as "its write is applied and visible", never as "its Sync returned".
@@ -118,10 +118,11 @@ func (h *heldWAL) chainKey(k []byte) []byte {
 	return x
 }
 
-// factRead: every version of fact name of source, as a check reads it by name and the host notes it.
-func factRead(t *testing.T, e store.Engine, source, name string) store.Range {
+// factRead: every version of the chain area's fact name, as a check reads it by name and the host
+// notes it (no instance reads another: the chain area is the one source).
+func factRead(t *testing.T, e store.Engine, name string) store.Range {
 	t.Helper()
-	v, err := store.Source(e, source)
+	v, err := e.ChainView()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +132,7 @@ func factRead(t *testing.T, e store.Engine, source, name string) store.Range {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return store.Range{Source: source, Lo: lo, Hi: hi, Got: store.Found(rows)}
+	return store.Range{Source: store.ChainSource, Lo: lo, Hi: hi, Got: store.Found(rows)}
 }
 
 // commitSet: a batch of set moving its tip (from the tip it holds now) to a block of body, putting
@@ -212,40 +213,16 @@ func TestViewsReadTheDatabaseNow(t *testing.T) {
 }
 
 // 7.1 point 3, "localized to specific facts is fine. The whole engine is not": while a write of fact A
-// is held in its sync, a commit that relied on another fact B is applied meanwhile — B of the same
-// instance, B of the chain, and a chain fact H that both only relied on.
+// is held in its sync, a commit that relied on another fact B is applied meanwhile — B of the chain,
+// and a chain fact H that two parts only relied on. (No instance reads another: a set's facts are held
+// by its own commit lock alone.)
 func TestHoldsAreFactsOnly(t *testing.T) {
-	t.Run("another instance's fact", func(t *testing.T) {
-		h := newHeldWAL(t)
-		_, err := commitSet(h.e, "x", "x one", [][]byte{fk("x/a", "1"), []byte("a1"), fk("x/b", "1"), []byte("b1")})
-		if err != nil {
-			t.Fatal(err)
-		}
-		rb := factRead(t, h.e, "x", "x/b")
-		done := h.held(t, func() error {
-			_, err := commitSet(h.e, "x", "x two", [][]byte{fk("x/a", "2"), []byte("a2")})
-			return err
-		})
-		yc := storetest.RawCID([]byte("y one"))
-		ydone := make(chan error, 1)
-		go func() { _, err := commitSet(h.e, "y", "y one", nil, rb); ydone <- err }()
-		if !h.within(soon, func() bool { return bytes.Equal(h.at("y"), yc) }) {
-			t.Fatal("a commit relying on x's fact B was not applied while x's write of fact A was held")
-		}
-		h.release()
-		if err := <-done; err != nil {
-			t.Fatal(err)
-		}
-		if err := <-ydone; err != nil {
-			t.Fatal(err)
-		}
-	})
 	t.Run("a chain fact", func(t *testing.T) {
 		h := newHeldWAL(t)
 		if err := h.e.ChainCommit(store.ChainPart{Puts: []store.KV{{Key: fk("chain/b", "1"), Value: []byte("b1")}}}); err != nil {
 			t.Fatal(err)
 		}
-		rb := factRead(t, h.e, store.ChainSource, "chain/b")
+		rb := factRead(t, h.e, "chain/b")
 		done := h.held(t, func() error {
 			return h.e.ChainCommit(store.ChainPart{Conds: []store.Cond{{Key: fk("chain/a", "1"), Absent: true}},
 				Puts: []store.KV{{Key: fk("chain/a", "1"), Value: []byte("a1")}}})
@@ -332,27 +309,25 @@ func TestCompareAndWriteIsOneStep(t *testing.T) {
 	})
 	t.Run("a reliance on a fact being written waits for that write, then is refused", func(t *testing.T) {
 		h := newHeldWAL(t)
-		_, err := commitSet(h.e, "x", "x one", [][]byte{fk("x/a", "1"), []byte("a1")})
-		if err != nil {
+		if err := h.e.ChainCommit(store.ChainPart{Puts: []store.KV{{Key: fk("chain/a", "1"), Value: []byte("a1")}}}); err != nil {
 			t.Fatal(err)
 		}
-		ra := factRead(t, h.e, "x", "x/a")
+		ra := factRead(t, h.e, "chain/a")
 		done := h.held(t, func() error {
-			_, err := commitSet(h.e, "x", "x two", [][]byte{fk("x/a", "2"), []byte("a2")})
-			return err
+			return h.e.ChainCommit(store.ChainPart{Puts: []store.KV{{Key: fk("chain/a", "2"), Value: []byte("a2")}}})
 		})
 		yc := storetest.RawCID([]byte("y one"))
 		ydone := make(chan error, 1)
 		go func() { _, err := commitSet(h.e, "y", "y one", nil, ra); ydone <- err }()
 		if h.within(300*time.Millisecond, func() bool { return bytes.Equal(h.at("y"), yc) }) {
-			t.Fatal("a commit relying on x's fact A was applied while x's write of A was held")
+			t.Fatal("a commit relying on chain fact A was applied while the chain's write of A was held")
 		}
 		h.release()
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
 		if err := <-ydone; !errors.Is(err, store.ErrRefused) {
-			t.Fatalf("after x's write of A: %v, want refused", err)
+			t.Fatalf("after the chain's write of A: %v, want refused", err)
 		}
 	})
 	t.Run("a second claim of one chain key waits for the held one, then is refused", func(t *testing.T) {

@@ -254,9 +254,9 @@ func TestReentryKeepsTheOpsSources(t *testing.T) {
 		eachStore(t, func(t *testing.T, se store.Engine) {
 			k := newKernel(t, e)
 			src := map[string]any{"kind": "read", "path": "/src", "role": "anyone", "handler": "next.main.srcevents",
-				"frame": map[string]any{"source": "b", "prefix": "kernel/"}}
+				"frame": map[string]any{"source": "chain", "prefix": "chain/"}}
+			chainOn(t, e, se) // the chain area: its facts to read
 			made(t, k, mustWriter(t, se, "a"), spec("a", []any{row, src}, imagetest.Next(next)), quiet)
-			made(t, k, mustWriter(t, se, "b"), spec("b", []any{row}), quiet)
 			read := func(reenter bool) ([]byte, *reentrantView) {
 				t.Helper()
 				var rv *reentrantView

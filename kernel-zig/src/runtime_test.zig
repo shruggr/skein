@@ -5112,10 +5112,10 @@ test "skein next (WP-K12): a `signed` request is admitted once — its other-S c
 
 // ---------------------------------------------------------------- the chain slice: the one read (K-2)
 //
-// `events` with a `source`: another instance (its handle) or `chain`, through the host's gate (here
-// the test Mem's `sources`). The chain's facts as the host writes them: `v ‖ name ‖ 0 ‖ version`, the
-// version an 8-byte big-endian counter per fact from 1; another instance's: its own index, the
-// version its own key tail, tick ‖ i (stage S1: 16 bytes). A check, a read and a kernel call read a source; a step is refused it.
+// `events` with a `source`: the chain area, `chain`, through the host's gate (here the test Mem's
+// `sources`); a handle is no source (no instance reads another). The chain's facts as the host
+// writes them: `v ‖ name ‖ 0 ‖ version`, the version an 8-byte big-endian counter per fact from 1. A
+// check, a read and a kernel call read the chain; a step is refused it.
 
 fn be8(a: std.mem.Allocator, n: u64) ![]u8 {
     const b = try a.alloc(u8, 8);
@@ -5153,7 +5153,8 @@ fn readRows(a: std.mem.Allocator) ![]const Value {
     return rs.items;
 }
 
-/// A world reading two sources: `chain` (a Mem the test writes facts into) and `peer` (another world).
+/// A world reading the chain area (`chain`: a Mem the test writes facts into), beside another world,
+/// `peer`, whose facts reach it only as deliveries (its host serves no source by a handle).
 const ReadWorld = struct {
     w: *World,
     peer: *World,
@@ -5170,7 +5171,6 @@ const ReadWorld = struct {
         const chain = try testing.allocator.create(Mem);
         chain.* = Mem.init(testing.allocator);
         try w.mem.sources.put(testing.allocator, "chain", chain.backend());
-        try w.mem.sources.put(testing.allocator, "peer", peer.mem.backend());
         return .{ .w = w, .peer = peer, .chain = chain };
     }
     fn deinit(r: *ReadWorld) void {
@@ -5276,7 +5276,7 @@ test "fuel (kernel-app fuel stage): a program the fuel compiler refuses installs
 /// (gohost/kernel kernel_test.go taggedRefused).
 const TAGGED_REFUSED = "call f: WebAssembly.compile(): a wasm feature the fuel compiler does not count (exceptions, GC, typed function references, memory64, components)";
 
-test "chain slice (K-2): events with source — the chain's facts and another instance's in a check and reads; after a version; latest and limit; an unknown source answered; nothing recorded" {
+test "chain slice (K-2): events with source — the chain's facts in a check and reads; after a version; latest and limit; a handle as source is a malformed query (no instance reads another), whatever that instance holds; nothing recorded" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const al = arena.allocator();
@@ -5313,10 +5313,10 @@ test "chain slice (K-2): events with source — the chain's facts and another in
     try testing.expectEqual(@as(usize, 2), pre.len);
     try testing.expectEqualStrings("chain/tip", pre[0].get("name").?.string);
     try testing.expectEqualStrings("chain/tx/ab", pre[1].get("name").?.string);
-    // An own version ({tick, i}) is no source's `after`; an unknown source is answered.
+    // An own version ({tick, i}) is no source's `after`; a handle is no source: the query's shape.
     try testing.expect((try srcCall(w, "/srcq/5")).get("error") != null);
-    try testing.expectEqualStrings("facts: source nobody: no such source", (try srcCall(w, "/srcq/6")).get("error").?.string);
-    try testing.expect((try srcCall(w, "/srcq/7")).get("error") != null);
+    try testing.expectEqualStrings(program.EVENTS_WANT, (try srcCall(w, "/srcq/6")).get("error").?.string);
+    try testing.expectEqualStrings(program.EVENTS_WANT, (try srcCall(w, "/srcq/7")).get("error").?.string);
     // A read row.
     const rd = try w.check(try plain(a, "/srcread", ""));
     const rows = (try cbor.decode(a, rd.read.answer.body)).get("rows").?.array;
@@ -5324,11 +5324,9 @@ test "chain slice (K-2): events with source — the chain's facts and another in
     // A check: what it saw (its refusal names it).
     const c = try w.check(try plain(a, "/srccheck", ""));
     try testing.expectEqualStrings("rows 3 chain/tx/ab", c.refused.reason);
-    // Another instance: the peer's own facts, its own key tail (tick ‖ i) the version.
+    // Another instance holding the fact named: still the query's shape (nothing of it is read).
     _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "", "pp1"));
-    const pr = (try srcCall(w, "/srcq/8")).get("rows").?.array;
-    try testing.expectEqual(@as(usize, 1), pr.len);
-    try testing.expectEqual(@as(usize, 16), Value.bytesOf(pr[0].get("version")).?.len); // tick ‖ i
+    try testing.expectEqualStrings(program.EVENTS_WANT, (try srcCall(w, "/srcq/8")).get("error").?.string);
     try testing.expectEqualSlices(u8, before, try w.tip());
 }
 
@@ -5795,9 +5793,11 @@ test "chain instance (B): kernel.reject is honoured only where the genesis handl
 // A subscription is a service request (plan-host-events.md section 9): the app calls `srv("sub",
 // "<source>/<fact>", {route})` and the kernel states `kernel/srv/sub/<source>/<fact>` {from: <the app>,
 // request: {route}} — each statement one subscription of its own; {route, end: true} ends that route's.
-// The host's word {name: <route>, event: {source, fact}} only wakes the route. The kernel's own check
-// (before the app's) reads the statements, then the fact from its source, and takes it only when newer
-// than the version that route took last (the `taken` map, per route, written with the admitting step).
+// From another instance the host DELIVERS the fact: {route, version, record}; the kernel's own check
+// (before the app's) reads the statements and takes it only when its version is newer than the one
+// that route took last (the `taken` map, per route, written with the admitting step) — nothing of
+// the source instance is read. From the chain area (source `chain`) the arrival {route} only wakes the
+// route and the kernel reads the chain's fact itself.
 
 /// The app `next` states a subscription (or, `end`, ends its route's) by a /follow request.
 fn followAs(w: *World, source: []const u8, fact: []const u8, route: []const u8, end: bool, nonce: []const u8) !void {
@@ -5836,6 +5836,36 @@ fn pingAnswer(a: std.mem.Allocator, name: []const u8, body: Value) !Value {
     return m.value();
 }
 
+/// A delivery from an instance, the `sub` answer with the fact: {arrival: {answer: {from: "sub", name:
+/// "kernel/srv/sub/<source>/<fact>", body: {route, version, record}}}, time}.
+fn deliveryArrival(w: *World, route: []const u8, source: []const u8, fact: []const u8, version: []const u8, record: Value) !Value {
+    const a = w.a();
+    var body = cbor.MapBuilder.init(a);
+    try body.put("route", S(route));
+    try body.put("version", .{ .bytes = version });
+    try body.put("record", record);
+    const v = try pingAnswer(a, try std.mem.concat(a, u8, &.{ "kernel/srv/sub/", source, "/", fact }), body.value());
+    const in = try inOf(a, "answer", v, try stamp(a, w.n));
+    w.n += 1;
+    return in;
+}
+
+/// A fact of `src` as its host hands it to a subscriber: the version (its key tail, tick ‖ i) and
+/// the record of its `nth` version (counting from 0; null: the latest), read from src's own store.
+const Handed = struct { version: []const u8, record: Value, cid: []const u8 };
+fn handed(a: std.mem.Allocator, src: *World, fact: []const u8, nth: ?usize) !Handed {
+    const rows = try src.store().events(a, .{ .name = fact });
+    const r = rows[nth orelse rows.len - 1];
+    return .{ .version = try index.Index.versionKey(a, r.version), .record = (try src.store().get(a, r.record)).?, .cid = r.record };
+}
+
+/// A delivery of `src`'s fact (its `nth` version, null the latest) to `w`'s route, from the source
+/// named `source`.
+fn deliveryOf(w: *World, src: *World, route: []const u8, source: []const u8, fact: []const u8, nth: ?usize) !Value {
+    const h = try handed(w.a(), src, fact, nth);
+    return deliveryArrival(w, route, source, fact, h.version, h.record);
+}
+
 /// A ping checked and committed.
 fn land(w: *World, arrival: Value) !void {
     const c = try w.enter(arrival);
@@ -5858,7 +5888,7 @@ fn refusedAs(c: Checked, status: i128, code: []const u8) !void {
     try testing.expectEqualStrings(code, c.refused.code.?);
 }
 
-test "chain slice (K-4): the ping — not subscribed 403, no fact 404, newer committed with door.read, the record kept and kernel/taken stated in the same write; the same version again 409; two raced: the second's write loses its condition on kernel/taken and its rerun takes the next version; a skipped version is fine; another route 403; an ended subscription 403" {
+test "chain slice (K-4): a subscription to the chain area (its arrival only wakes the route; the kernel reads the chain) — not subscribed 403, no fact 404, newer committed with door.read, the record kept and kernel/taken stated in the same write; the same version again 409; two raced: the second's write loses its condition on kernel/taken and its rerun takes the next version; a skipped version is fine; another route 403; an ended subscription 403" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -5867,8 +5897,6 @@ test "chain slice (K-4): the ping — not subscribed 403, no fact 404, newer com
     try refusedAs(try w.enter(try pingArrival(w, "next/heard", "chain", tx)), 403, "ERR_NOT_SUBSCRIBED");
     try follow(w, "chain", tx, "next/heard", "f1");
     try refusedAs(try w.enter(try pingArrival(w, "next/heard", "chain", tx)), 404, "ERR_NO_FACT");
-    try follow(w, "nobody", tx, "next/heard", "f2");
-    try refusedAs(try w.enter(try pingArrival(w, "next/heard", "nobody", tx)), 404, "ERR_NO_FACT");
     // Version 1: the pass's door names what it read and its buffer carries the record; the write writes it.
     const r1 = try r.chain.putFact(a, tx, try be8(a, 1), try chainRec(a, tx, &.{.{ "status", S("pending") }}));
     const c1 = try w.enter(try pingArrival(w, "next/heard", "chain", tx));
@@ -5927,23 +5955,118 @@ test "chain slice (K-4): the ping — not subscribed 403, no fact 404, newer com
     try testing.expectEqualSlices(u8, try be8(a, 3), (try takenOf(a, w.store(), "chain", tx, "next/heard")).?.version);
 }
 
-test "chain slice (K-4): a ping from another instance — its fact's version is its own key tail (tick ‖ i); taken the same way" {
+test "a delivery from another instance: the fact arrives whole — not subscribed 403; taken from the arrival (door.read its version, the record's block kept, kernel/taken stated), nothing of the source read (its host serves no source by a handle); the handler handed the package; the same version 409, an older one 409, the next taken; a refusing check writes nothing and the next change is taken" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
     const a = w.a();
-    try follow(w, "peer", "next/ping", "next/heard", "fp1");
-    _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "", "pq1"));
-    try land(w, try pingArrival(w, "next/heard", "peer", "next/ping"));
-    const v1 = (try takenOf(a, w.store(), "peer", "next/ping", "next/heard")).?.version;
-    try testing.expectEqual(@as(usize, 16), v1.len);
-    try refusedAs(try w.enter(try pingArrival(w, "next/heard", "peer", "next/ping")), 409, "ERR_NOT_NEWER");
-    _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "", "pq2"));
-    try land(w, try pingArrival(w, "next/heard", "peer", "next/ping"));
-    try testing.expect(std.mem.order(u8, (try takenOf(a, w.store(), "peer", "next/ping", "next/heard")).?.version, v1) == .gt);
+    _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "", "dp1"));
+    // Not subscribed: 403, nothing written.
+    const tip0 = try w.tip();
+    try refusedAs(try w.enter(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", null)), 403, "ERR_NOT_SUBSCRIBED");
+    try testing.expectEqualSlices(u8, tip0, try w.tip());
+    try follow(w, "peer", "next/ping", "next/heard", "dfp1");
+    // Version 1, delivered: taken; what was taken is what arrived.
+    const h1 = try handed(a, r.peer, "next/ping", null);
+    try testing.expectEqual(@as(usize, 16), h1.version.len); // tick ‖ i
+    const c1 = try w.enter(try deliveryArrival(w, "next/heard", "peer", "next/ping", h1.version, h1.record));
+    try testing.expect(c1 == .ready);
+    const rd = try c1.ready.block(a, Value.cidOf((try c1.ready.door(a)).get("read")).?);
+    try testing.expectEqualStrings("peer", rd.get("source").?.string);
+    try testing.expectEqualStrings("next/ping", rd.get("name").?.string);
+    try testing.expectEqualSlices(u8, h1.version, Value.bytesOf(rd.get("version")).?);
+    try testing.expectEqualSlices(u8, h1.cid, rd.get("cid").?.cid); // the kernel's own cid of the record: the source's
+    const o1 = try w.commit(c1.ready);
+    try testing.expect(o1 == .committed);
+    const d1 = try admDoor(w.store(), a, o1.committed.admitted);
+    try testing.expect(hasCidIn(d1.get("blocks").?.array, h1.cid));
+    try testing.expect(try w.store().has(h1.cid));
+    // The arrival is the package itself: no `received` (no check rewrote it).
+    try testing.expect(d1.get("received") == null);
+    const tk1 = (try takenOf(a, w.store(), "peer", "next/ping", "next/heard")).?;
+    try testing.expectEqualSlices(u8, h1.version, tk1.version);
+    // The handler: handed the package {source, name, version, cid, record}.
+    const pkg = try cbor.decode(a, (try w.fileAt("next/event/v")).?);
+    try testing.expectEqualStrings("peer", pkg.get("source").?.string);
+    try testing.expectEqualSlices(u8, h1.version, Value.bytesOf(pkg.get("version")).?);
+    try testing.expectEqualSlices(u8, try cbor.encode(a, h1.record), try cbor.encode(a, pkg.get("record").?));
+    // The same version again: 409, nothing written.
+    const tip1 = try w.tip();
+    try refusedAs(try w.enter(try deliveryArrival(w, "next/heard", "peer", "next/ping", h1.version, h1.record)), 409, "ERR_NOT_NEWER");
+    try testing.expectEqualSlices(u8, tip1, try w.tip());
+    // Versions 2 and 3 of the peer's fact; 3 delivered first (taken), then 2: older than the one taken, 409.
+    _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "x", "dp2"));
+    _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "y", "dp3"));
+    try land(w, try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", 2));
+    try refusedAs(try w.enter(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", 1)), 409, "ERR_NOT_NEWER");
+    try testing.expectEqualSlices(u8, (try handed(a, r.peer, "next/ping", 2)).version, (try takenOf(a, w.store(), "peer", "next/ping", "next/heard")).?.version);
+    // A route whose check refuses: nothing written, its taken mark unchanged; the next change is
+    // checked on its own (here refused again by the same check: it refuses every firing).
+    try follow(w, "peer", "next/ping", "next/heardno", "dfp2");
+    const tip3 = try w.tip();
+    try refusedAs(try w.enter(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", 2)), 409, "ERR_NOT_NEWER");
+    try refusedAs(try w.enter(try deliveryOf(w, r.peer, "next/heardno", "peer", "next/ping", 2)), 418, "ERR_NO");
+    try testing.expectEqualSlices(u8, tip3, try w.tip());
+    try testing.expect((try takenOf(a, w.store(), "peer", "next/ping", "next/heardno")) == null);
+    // Nothing of the source is read: `peer` is no source this world's host serves (ReadWorld); every
+    // version above was taken from its arrival alone.
+    _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "z", "dp4"));
+    try land(w, try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", null));
+    try testing.expectEqualSlices(u8, (try handed(a, r.peer, "next/ping", null)).version, (try takenOf(a, w.store(), "peer", "next/ping", "next/heard")).?.version);
 }
 
-test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, a ping that is not {from: \"sub\", name: kernel/srv/sub/<source>/<fact>, body: {route}}; FORMAT 31 written" {
+test "a delivery from another instance, two writers sharing no queue: v1 and v2 passed at one state — v2's write lands first, v1's write is refused on its read of kernel/taken/… and its rerun answers 409 (v1 never taken); v1 first, v2's rerun takes v2; the same version twice: one lands, the other's rerun 409; an ending statement landing between a delivery's pass and its write: the rerun answers 403" {
+    var r = try ReadWorld.init();
+    defer r.deinit();
+    const w = r.w;
+    const a = w.a();
+    var kb = try Kern.writer(try Kern.fresh(), w);
+    defer kb.close();
+    const ha = w.host();
+    const hb = kb.host();
+    const taken = try logm.takenFactName(a, "peer", "next/ping", "next/heard");
+    try follow(w, "peer", "next/ping", "next/heard", "rw0");
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }, 0..) |b, i| _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", b, try std.fmt.allocPrint(a, "rwp{d}", .{i})));
+    // Round 1: v1 on A, v2 on B, both passed at one state; B's write first, then A's.
+    var p1 = try ha.pass(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", 0));
+    var p2 = try hb.pass(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", 1));
+    try testing.expect(p1.out == .commit and p1.out.commit.step != null);
+    try testing.expect(p2.out == .commit and p2.out.commit.step != null);
+    try testing.expect(holdsOn(p1, taken) and holdsOn(p2, taken));
+    try testing.expectEqual(@as(usize, 0), try hb.write(&p2));
+    const after2 = Saved.of(&w.mem);
+    try testing.expectEqual(@as(usize, 1), try ha.write(&p1));
+    try refusedAs(try checkedOf(a, p1), 409, "ERR_NOT_NEWER");
+    try after2.same(&w.mem);
+    try testing.expectEqualSlices(u8, (try handed(a, r.peer, "next/ping", 1)).version, (try takenOf(a, w.store(), "peer", "next/ping", "next/heard")).?.version);
+    // Round 2: v3 on A, v4 on B; A's write first: B's write refused on its taken read, its rerun takes v4.
+    var p3 = try ha.pass(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", 2));
+    var p4 = try hb.pass(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", 3));
+    try testing.expectEqual(@as(usize, 0), try ha.write(&p3));
+    try testing.expectEqual(@as(usize, 1), try hb.write(&p4));
+    try testing.expect(p4.out == .commit and p4.out.commit.step != null);
+    try testing.expectEqualSlices(u8, (try handed(a, r.peer, "next/ping", 3)).version, (try takenOf(a, w.store(), "peer", "next/ping", "next/heard")).?.version);
+    // Round 3: v5 twice, on A and on B; one lands, the other's rerun answers 409.
+    var p5a = try ha.pass(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", 4));
+    var p5b = try hb.pass(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", 4));
+    try testing.expectEqual(@as(usize, 0), try ha.write(&p5a));
+    const after5 = Saved.of(&w.mem);
+    try testing.expectEqual(@as(usize, 1), try hb.write(&p5b));
+    try refusedAs(try checkedOf(a, p5b), 409, "ERR_NOT_NEWER");
+    try after5.same(&w.mem);
+    try testing.expectEqual(@as(usize, 4), (try w.store().events(a, .{ .name = taken })).len);
+    // Round 4: a delivery passed on B; the route's subscription ended on A before B's write: B's rerun 403.
+    _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "f", "rwp9"));
+    var p6 = try hb.pass(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", null));
+    try testing.expect(p6.out == .commit and p6.out.commit.step != null);
+    try followAs(w, "peer", "next/ping", "next/heard", true, "rw1");
+    const ended = Saved.of(&w.mem);
+    try testing.expectEqual(@as(usize, 1), try hb.write(&p6));
+    try refusedAs(try checkedOf(a, p6), 403, "ERR_NOT_SUBSCRIBED");
+    try ended.same(&w.mem);
+}
+
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, a subscription's arrival that is not {from: \"sub\", name: kernel/srv/sub/<source>/<fact>, body: {route}} (source chain) or body {route, version, record} (an instance); FORMAT 31 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -5964,6 +6087,21 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     try testing.expect((try w.enter(try inOf(a, "answer", try withField(a, ans, "body", null), at))) == .invalid);
     const seg = try pingAnswer(a, "kernel/srv/sub/chain", route);
     try testing.expect((try w.enter(try inOf(a, "answer", seg, at))) == .invalid);
+    // From an instance: the fact is delivered, never only a route; the version bytes, not empty; the
+    // record there; nothing more. The chain area's arrival carries no fact.
+    const peer_name = "kernel/srv/sub/peer/next/ping";
+    try testing.expect((try w.enter(try inOf(a, "answer", try pingAnswer(a, peer_name, route), at))) == .invalid);
+    const rec = try row(a, &.{.{ "x", cbor.int(1) }});
+    for ([_][]const struct { []const u8, Value }{
+        &.{ .{ "route", S("next/heard") }, .{ "version", .{ .bytes = "" } }, .{ "record", rec } },
+        &.{ .{ "route", S("next/heard") }, .{ "version", S("v1") }, .{ "record", rec } },
+        &.{ .{ "route", S("next/heard") }, .{ "version", .{ .bytes = "v1" } } },
+        &.{ .{ "route", S("next/heard") }, .{ "version", .{ .bytes = "v1" } }, .{ "record", rec }, .{ "cid", cbor.int(1) } },
+    }) |fields| {
+        try testing.expect((try w.enter(try inOf(a, "answer", try pingAnswer(a, peer_name, try row(a, fields)), at))) == .invalid);
+    }
+    const chain_fact = try pingAnswer(a, "kernel/srv/sub/chain/chain/tip", try row(a, &.{ .{ "route", S("next/heard") }, .{ "version", .{ .bytes = "v1" } }, .{ "record", rec } }));
+    try testing.expect((try w.enter(try inOf(a, "answer", chain_fact, at))) == .invalid);
     // A row field of the old shapes is refused by the row rule.
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
@@ -6282,110 +6420,6 @@ fn statusAnswer(a: std.mem.Allocator, raw: []const u8, version: i64, word: []con
     return m.value();
 }
 
-test "the fixture app txstatus: say on instance A; peek on instance B reads A's latest fact through the one read with a source, records it, and its read row answers it; A says again and the next peek records the newer version" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var src = bt.Mem.init(a);
-    const app = br.AppFiles{ .entry = "../txstatus", .files = try bt.walkDir(a, &src, "test/call/txstatus", false) };
-    var img = try bt.image(a, &src, "{\"install\": [\"../txstatus\"]}");
-    var da = Mem.init(testing.allocator);
-    defer da.deinit();
-    var db = Mem.init(testing.allocator);
-    defer db.deinit();
-    try db.sources.put(testing.allocator, "a", da.backend());
-    const ra = try Kern.fresh();
-    const rb = try Kern.fresh();
-    _ = try booted(try bootInto(a, ra, &da, &src, try bootArgs(a, img.items(), &.{app})));
-    _ = try booted(try bootInto(a, rb, &db, &src, try bootArgs(a, img.items(), &.{app})));
-    var svc = try ChainHost.init(testing.allocator);
-    defer svc.deinit();
-    var ka = try Kern.chained(ra, a, &da, &svc);
-    defer ka.close();
-    var kb = try Kern.chained(rb, a, &db, &svc);
-    defer kb.close();
-    var n: i64 = 1;
-    const go = struct {
-        fn req(al: std.mem.Allocator, k: *Kern, path: []const u8, body: Value, at: *i64) !Out {
-            const c = try k.enter(try reqIn(al, try plain(al, path, try cbor.encode(al, body)), 0, try stamp(al, at.*)));
-            at.* += 1;
-            if (c != .ready) {
-                if (c == .refused) std.debug.print("refused: {s}\n", .{c.refused.reason});
-                return error.NotReady;
-            }
-            return commitDue(k.host(), c.ready);
-        }
-        fn read(al: std.mem.Allocator, k: *Kern, path: []const u8, at: *i64) !scheduler.Answer {
-            const c = try k.enter(try reqIn(al, try plain(al, path, ""), 0, try stamp(al, at.*)));
-            at.* += 1;
-            return c.read.answer;
-        }
-        fn say(al: std.mem.Allocator, v: i64) !Value {
-            var m = cbor.MapBuilder.init(al);
-            try m.put("name", S("txstatus/said/x"));
-            try m.put("value", cbor.int(v));
-            return m.value();
-        }
-    };
-    var pb = cbor.MapBuilder.init(a);
-    try pb.put("source", S("a"));
-    try pb.put("name", S("txstatus/said/x"));
-    const peek = pb.value();
-    // Nothing said on A yet: B's peek is refused by its check, nothing written.
-    const m0_in = try reqIn(a, try plain(a, "/txstatus/peek", try cbor.encode(a, peek)), 0, try stamp(a, 0));
-    const r0 = try kb.enter(m0_in);
-    try testing.expect(r0 == .refused);
-    try testing.expectEqualStrings("ERR_NO_FACT", r0.refused.code.?);
-    // A says x = 1.
-    const s1 = try go.req(a, &ka, "/txstatus/say", try go.say(a, 1), &n);
-    try testing.expectEqual(@as(i128, 200), s1.committed.answer.?.status);
-    try testing.expectEqualStrings("txstatus/said/x", (try bodyOf(a, s1.committed.answer)).get("fact").?.string);
-    // B peeks A: recorded with A's version and record; the read row answers it.
-    const p1 = try go.req(a, &kb, "/txstatus/peek", peek, &n);
-    try testing.expect(p1 == .committed);
-    try testing.expectEqual(@as(i128, 200), p1.committed.answer.?.status);
-    const v1 = (try bodyOf(a, p1.committed.answer)).get("version").?.bytes;
-    try testing.expectEqualStrings("txstatus/peeked/a/txstatus/said/x", (try bodyOf(a, p1.committed.answer)).get("fact").?.string);
-    // door.relied (plan-chain-module 5.3.5, Q-D): the fact row the check read of A — its source,
-    // name, version and record CID; the arrival's own reads are not in it.
-    const rl = (try admDoor(kb.store(), a, p1.committed.admitted)).get("relied").?.array;
-    try testing.expectEqual(@as(usize, 1), rl.len);
-    try testing.expectEqualStrings("a", Value.str(rl[0].get("source")).?);
-    try testing.expectEqualStrings("txstatus/said/x", Value.str(rl[0].get("name")).?);
-    try testing.expectEqualSlices(u8, v1, Value.bytesOf(rl[0].get("version")).?);
-    const said = (try ka.store().events(a, .{ .name = "txstatus/said/x", .latest = true }))[0];
-    try testing.expectEqualSlices(u8, said.record, rl[0].get("cid").?.cid);
-    const a1 = try go.read(a, &kb, "/txstatus/peeked/a/txstatus/said/x", &n);
-    try testing.expectEqual(@as(i128, 200), a1.status);
-    const b1 = try cbor.decode(a, a1.body);
-    try testing.expectEqualStrings("a", b1.get("source").?.string);
-    try testing.expectEqualSlices(u8, v1, b1.get("version").?.bytes);
-    try testing.expectEqual(@as(i128, 1), b1.get("record").?.get("value").?.int);
-    // A says x = 2; B's next peek records the newer version. (`/txstatus/peek` polls another
-    // source's state: the same request again is the same thread, kernel-app stage 1 — so this
-    // second peek carries a field the app ignores, `n`, to be a request of its own.)
-    _ = try go.req(a, &ka, "/txstatus/say", try go.say(a, 2), &n);
-    var pb2 = cbor.MapBuilder.init(a);
-    try pb2.put("source", S("a"));
-    try pb2.put("name", S("txstatus/said/x"));
-    try pb2.put("n", cbor.int(2));
-    _ = try go.req(a, &kb, "/txstatus/peek", pb2.value(), &n);
-    const b2 = try cbor.decode(a, (try go.read(a, &kb, "/txstatus/peeked/a/txstatus/said/x", &n)).body);
-    try testing.expectEqual(@as(i128, 2), b2.get("record").?.get("value").?.int);
-    try testing.expect(std.mem.order(u8, b2.get("version").?.bytes, v1) == .gt);
-    // A name not under txstatus/: 400, nothing emitted; an unknown source: refused in the admitting call.
-    var bad = cbor.MapBuilder.init(a);
-    try bad.put("name", S("other/x"));
-    try testing.expectEqual(@as(i128, 400), (try go.req(a, &ka, "/txstatus/say", bad.value(), &n)).committed.answer.?.status);
-    var pz = cbor.MapBuilder.init(a);
-    try pz.put("source", S("z"));
-    try pz.put("name", S("txstatus/said/x"));
-    const mz_in = try reqIn(a, try plain(a, "/txstatus/peek", try cbor.encode(a, pz.value())), 0, try stamp(a, n));
-    try testing.expectEqualStrings("ERR_NO_SOURCE", (try kb.enter(mz_in)).refused.code.?);
-    try testing.expectEqual(@as(i128, 404), (try go.read(a, &kb, "/txstatus/peeked/a/none", &n)).status);
-    try testing.expectEqual(@as(usize, 0), svc.asked.items.len);
-}
-
 /// Design 2d, test only: what a store holds — its index keys, by map tag, and its blocks — so a
 /// test can count what one request added.
 const Held = struct {
@@ -6518,56 +6552,6 @@ test "stage S2: every step is a fact — /txstatus/say: its commit step in the a
     // vars; kernel-app stage 4).
     const h1 = Held.of(&d);
     try testing.expectEqualStrings("v+6 · blocks +8", try h1.added(a, h0));
-}
-
-test "stage S2: another instance reads kernel/thread/<a thread of A> by source — the thread's latest step record; its end links the answer, which B neither got nor can read" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var src = bt.Mem.init(a);
-    const app = br.AppFiles{ .entry = "../txstatus", .files = try bt.walkDir(a, &src, "test/call/txstatus", false) };
-    var img = try bt.image(a, &src, "{\"install\": [\"../txstatus\"]}");
-    var da = Mem.init(testing.allocator);
-    defer da.deinit();
-    var db = Mem.init(testing.allocator);
-    defer db.deinit();
-    try db.sources.put(testing.allocator, "a", da.backend());
-    const ra = try Kern.fresh();
-    const rb = try Kern.fresh();
-    _ = try booted(try bootInto(a, ra, &da, &src, try bootArgs(a, img.items(), &.{app})));
-    _ = try booted(try bootInto(a, rb, &db, &src, try bootArgs(a, img.items(), &.{app})));
-    var svc = try ChainHost.init(testing.allocator);
-    defer svc.deinit();
-    var ka = try Kern.chained(ra, a, &da, &svc);
-    defer ka.close();
-    var kb = try Kern.chained(rb, a, &db, &svc);
-    defer kb.close();
-    var n: i64 = 1;
-    const s = try TxReq.req(a, &ka, "/txstatus/say", try TxReq.named(a, "txstatus/said/x", 1), &n);
-    const t = s.committed.thread.?;
-    const name = try logm.threadFactName(a, t);
-    const last = try lastOf(ka.store(), a, t);
-    const done = Value.cidOf(last.get("end").?.get("done")).?;
-    // B's check reads A's fact by source (the one read), records it, and its read row answers it.
-    var pb = cbor.MapBuilder.init(a);
-    try pb.put("source", S("a"));
-    try pb.put("name", S(name));
-    const p = try TxReq.req(a, &kb, "/txstatus/peek", pb.value(), &n);
-    try testing.expectEqual(@as(i128, 200), p.committed.answer.?.status);
-    const rq_in = try reqIn(a, try plain(a, try std.mem.concat(a, u8, &.{ "/txstatus/peeked/a/", name }), ""), 0, try stamp(a, n));
-    const r = (try kb.enter(rq_in)).read.answer;
-    try testing.expectEqual(@as(i128, 200), r.status);
-    // The record B read is A's settled step (plan-ka-stage3 B.2): ended, its kernel part a link.
-    const got = (try cbor.decode(a, r.body)).get("record").?;
-    const settled = (try ka.store().get(a, (try scheduler.Runtime.lastStepIn(a, ka.store(), t)).?.cid)).?;
-    try testing.expectEqualSlices(u8, try cbor.encode(a, settled), try cbor.encode(a, got));
-    try testing.expect(got.get("ended").?.bool);
-    try testing.expect(got.get("end") == null);
-    // The body is A's done block's, which B neither got nor can read.
-    const stdout = Value.bytesOf((try ka.store().get(a, done)).?.get("body")).?;
-    try testing.expect(std.mem.indexOf(u8, r.body, stdout) == null);
-    try testing.expect(!db.blocks.contains(done));
-    try testing.expect((try kb.store().get(a, done)) == null);
 }
 
 test "stage S2: every step of every thread is stated — a launched child and its launcher, an `on` reaction, a kernel operation's thread, a handler that exits 1, one whose step fails in the kernel (out of fuel), a ping's thread; the image's" {
@@ -7066,49 +7050,6 @@ test "design 2e: a request whose handler is not in its app states its fact — r
     try testing.expectEqualStrings("errored", stateOf(st[1]));
     try testing.expectEqual(@as(usize, 1), (try factsNamed(w, "kernel/request/ghost")).len);
     try testing.expectEqual(@as(usize, 1), (try factsNamed(w, "listen/heard")).len);
-}
-
-test "design 2e: another instance reads kernel/request/<a route of A> by source — the record, no hash (E1); not the body, and not the admitting step" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var src = bt.Mem.init(a);
-    const app = br.AppFiles{ .entry = "../txstatus", .files = try bt.walkDir(a, &src, "test/call/txstatus", false) };
-    var img = try bt.image(a, &src, "{\"install\": [\"../txstatus\"]}");
-    var da = Mem.init(testing.allocator);
-    defer da.deinit();
-    var db = Mem.init(testing.allocator);
-    defer db.deinit();
-    try db.sources.put(testing.allocator, "a", da.backend());
-    const ra = try Kern.fresh();
-    const rb = try Kern.fresh();
-    _ = try booted(try bootInto(a, ra, &da, &src, try bootArgs(a, img.items(), &.{app})));
-    _ = try booted(try bootInto(a, rb, &db, &src, try bootArgs(a, img.items(), &.{app})));
-    var svc = try ChainHost.init(testing.allocator);
-    defer svc.deinit();
-    var ka = try Kern.chained(ra, a, &da, &svc);
-    defer ka.close();
-    var kb = try Kern.chained(rb, a, &db, &svc);
-    defer kb.close();
-    var n: i64 = 1;
-    const s = try TxReq.req(a, &ka, "/txstatus/say", try TxReq.named(a, "txstatus/said/secret", 4242), &n);
-    const entry = s.committed.admitted;
-    const name = "kernel/request/txstatus/say";
-    var pb = cbor.MapBuilder.init(a);
-    try pb.put("source", S("a"));
-    try pb.put("name", S(name));
-    const p = try TxReq.req(a, &kb, "/txstatus/peek", pb.value(), &n);
-    try testing.expectEqual(@as(i128, 200), p.committed.answer.?.status);
-    const rq_in = try reqIn(a, try plain(a, try std.mem.concat(a, u8, &.{ "/txstatus/peeked/a/", name }), ""), 0, try stamp(a, n));
-    const r = (try kb.enter(rq_in)).read.answer;
-    try testing.expectEqual(@as(i128, 200), r.status);
-    const got = (try cbor.decode(a, r.body)).get("record").?;
-    // Runtime stage B (objects): the content {} (the name is the row's).
-    try testing.expectEqual(@as(usize, 0), got.map.len);
-    // Not the body (the request's name and value), and not the admitting step: B neither got nor can read it.
-    try testing.expect(std.mem.indexOf(u8, r.body, "txstatus/said/secret") == null);
-    try testing.expect(!db.blocks.contains(entry));
-    try testing.expect((try kb.store().get(a, entry)) == null);
 }
 
 // ---------------------------------------------------------------- runtime stage B: files by path

@@ -781,15 +781,10 @@ func (e *env) checkArrival(h string, a arrival) checked {
 			return e.sw.Check(e.ctx, b, pending)
 		},
 		Source: func(name string) (store.View, error) {
-			v, err := store.Source(e.st, name)
-			if err != nil || name == store.ChainSource {
-				return v, err
+			if name != store.ChainSource {
+				return nil, nil // the chain area only: no instance reads another
 			}
-			if ok, err := store.Made(v); err != nil || !ok {
-				v.Close()
-				return nil, err
-			}
-			return v, nil
+			return e.st.ChainView()
 		},
 		Notify: func(string, []byte) {},
 	})

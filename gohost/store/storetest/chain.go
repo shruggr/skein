@@ -203,30 +203,6 @@ func runChain(t *testing.T, eng Engine) {
 			t.Fatalf("PutRecords under the chain tag: %v", err)
 		}
 	})
-
-	t.Run("chain: Source names the chain or a set", func(t *testing.T) {
-		e := eng.New(t)
-		defer e.Close()
-		must(t, e.ChainCommit(store.ChainPart{Puts: []store.KV{kv("k", "chain")}}))
-		w := writer(t, e, "inst")
-		must(t, w.Begin())
-		must(t, w.PutKey([]byte("k"), []byte("inst")))
-		must(t, w.Commit())
-		for name, want := range map[string]string{store.ChainSource: "chain", "inst": "inst"} {
-			v, err := store.Source(e, name)
-			must(t, err)
-			wantKey(t, v, "k", []byte(want))
-			v.Close()
-		}
-		// A source view of a set never sees its open batch.
-		must(t, w.Begin())
-		must(t, w.PutKey([]byte("k"), []byte("open")))
-		v, err := store.Source(e, "inst")
-		must(t, err)
-		wantKey(t, v, "k", []byte("inst"))
-		v.Close()
-		must(t, w.Rollback())
-	})
 }
 
 func runChainConcurrent(t *testing.T, eng Engine) {

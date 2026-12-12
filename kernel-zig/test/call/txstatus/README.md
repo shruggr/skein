@@ -2,9 +2,10 @@
 
 The smallest app that proves the chain stage end to end: a submit whose BEEF the host's chain checks
 (the instance follows the transaction from then on), a subscription to the follow fact, the step that
-records each status the instance takes, and a read of what it recorded. And a read of ANOTHER instance as a condition of the commit: `/txstatus/say`
-states a fact on one instance, `/txstatus/peek` on another reads it through the one read with a
-source, records it, and `/txstatus/peeked/…` reads it back. And the chain call `submit` (plan-ka-chain 8):
+records each status the instance takes, and a read of what it recorded. And a read of the CHAIN AREA as a condition of the commit:
+`/txstatus/peek` reads a chain fact through the one read with a source (`chain`; no instance reads
+another, so a handle is no source), records it, and `/txstatus/peeked/…` reads it back; `/txstatus/say`
+states a fact of the instance's own. And the chain call `submit` (plan-ka-chain 8):
 `/txstatus/make`, `make2` and `makefail` hand the BEEF to the chain from the handler, `/txstatus/checkmake`
 from its own check. Source `txstatus.zig`, manifest `etc/app.json`, module `bin/txstatus.wasm`
 (committed; `./build.sh` rebuilds it, as `../build-next.sh` builds `next.wasm`). The kernel's own test
@@ -24,7 +25,7 @@ block; the program `{kind: "program", name: "txstatus", app: "txstatus", code: {
 <program>}}`; the genesis `{kind: "genesis", identity, handle, routes: <the nine rows of
 etc/app.json>, heads: {"txstatus/app": <app>}, services: {"txstatus": ["chain"]}}`; then open and start the writer.
 
-The host must serve, for this instance: `skein_peer.request("chain.check", {beef})` → the chain's `{pass}` or `{refused}` (gohost/chain: the chain module run by the host), keeping the chain's half with the call and adding it to the admitting step's write; a write whose read changed is refused and the call made again; and the chain status service (gohost/chain/status) that hands the instance `{answer: {from: "chain", name: "kernel/chain/tx/<txid hex>", body}, time}` when the transaction's status changes. For the peek: `skein_store.source("<handle>")` → the other instance's store, read only (its own index: `events` rows `{name, version, cid, record}`, the version its place key, bytes).
+The host must serve, for this instance: `skein_peer.request("chain.check", {beef})` → the chain's `{pass}` or `{refused}` (gohost/chain: the chain module run by the host), keeping the chain's half with the call and adding it to the admitting step's write; a write whose read changed is refused and the call made again; and the chain status service (gohost/chain/status) that hands the instance `{answer: {from: "chain", name: "kernel/chain/tx/<txid hex>", body}, time}` when the transaction's status changes. For the peek: `skein_store.source("chain")` → the chain area, read only (`facts` rows `{name, version, cid, record}`, the version its key tail, bytes); the kernel refuses any other source as a malformed query.
 
 ## The rows and what each answers
 
@@ -37,15 +38,13 @@ The host must serve, for this instance: `skein_peer.request("chain.check", {beef
 | request `POST /txstatus/checkmake`, role anyone, checks `txstatus.submits`; handler `txstatus.checkmade` | the body is the BEEF; the check `submit`s it and hands `{txid}` on; the ADMITTING step states the follow fact (its `follow`) and carries the chain's half; the handler states `txstatus/tx/<txid hex>` `{made: true}` and subscribes `status` | `200` dag-cbor `{txid: <hex>}`; the chain's refusal as the check's |
 | read `GET /txstatus/tx/<txid hex>`, role anyone, handler `txstatus.read` | reads this instance's own latest `txstatus/tx/<txid>`, `kernel/chain/tx/<txid>` and `txstatus/status/<txid>` | `200` dag-cbor `{txid, submitted: bool, status: text \| null, heard: text \| null}`: `status` the follow fact's, `heard` what the `status` class recorded last; `404` `{txid, error}` when it holds neither |
 | request `POST /txstatus/say`, role anyone, checks `txstatus.admits`; handler `txstatus.say` | the body dag-cbor `{name, value}`, `name` under `txstatus/`. The handler emits the fact `<name>` `{value}` | `200` dag-cbor `{fact: <name>}`; `400` `{error}` (a name not under `txstatus/`; nothing emitted); `400 ERR_EMPTY` (empty body) |
-| request `POST /txstatus/peek`, role anyone, checks `txstatus.peeks`; handler `txstatus.peeked` | the body dag-cbor `{source: <an instance handle>, name: <a fact name>}`. The check reads `events {source, name, latest: true}` (the one read with a source: the host notes it as a condition of the commit) and passes `{source, name, version, cid, record}` on (the handler's `passed[0]`; the door's `passed`). The handler emits the fact `txstatus/peeked/<source>/<name>` with those five fields | `200` dag-cbor `{fact: "txstatus/peeked/<source>/<name>", version: <bytes>}`; refused in the admitting call `404 ERR_NO_FACT` (the source holds no such fact), `404 ERR_NO_SOURCE` (the read failed: no such source; reason the import's error), `400 ERR_PEEK_BODY` |
+| request `POST /txstatus/peek`, role anyone, checks `txstatus.peeks`; handler `txstatus.peeked` | the body dag-cbor `{source: "chain", name: <a chain fact name>}`. The check reads `events {source, name, latest: true}` (the one read with a source: the host notes it as a condition of the commit) and passes `{source, name, version, cid, record}` on (the handler's `passed[0]`; the door's `passed`). The handler emits the fact `txstatus/peeked/<source>/<name>` with those five fields | `200` dag-cbor `{fact: "txstatus/peeked/<source>/<name>", version: <bytes>}`; refused in the admitting call `404 ERR_NO_FACT` (the source holds no such fact), `404 ERR_NO_SOURCE` (the read failed: a source other than `chain`, or the host serves no chain; reason the import's error), `400 ERR_PEEK_BODY` |
 | read `GET /txstatus/peeked/<source>/<name>`, role anyone, handler `txstatus.peekedRead` | reads this instance's own latest `txstatus/peeked/<source>/<name>` | `200` dag-cbor `{source, name, version, cid, record}`; `404` `{error}` when it holds none |
 
 ## Driving the peek (Go)
 
-Boot two instances A and B from this folder; serve B's `skein_store.source("a")` as A's store. POST
-`/txstatus/say` on A with `{name: "txstatus/said/x", value: 1}`; POST `/txstatus/peek` on B with
-`{source: "a", name: "txstatus/said/x"}`; GET `/txstatus/peeked/a/txstatus/said/x` on B answers
-`record.value` 1 and A's version. To prove the read is a condition of the commit: make the peek's admitting call on B,
-then commit a say on A (`value: 2`) before B's write; B's store commit finds the read changed, the
-write is refused and nothing written; the call made again records value 2 and the newer version. The kernel test (`src/runtime_test.zig`, "say on instance A; peek on instance B")
-runs the plain path in the kernel alone (the in-memory stores note no conditions).
+Boot an instance from this folder on a host with a chain; POST `/txstatus/peek` with `{source:
+"chain", name: "chain/header/0000000000"}`; GET `/txstatus/peeked/chain/chain/header/0000000000`
+answers the header's record and its version (gohost/host TestBlock0BySource). The read is a condition
+of the commit: a newer version of the fact written between the peek's admitting call and its write
+refuses the write, and the call made again records the newer version.

@@ -25,9 +25,9 @@ const shim = struct {
     extern "skein_store" fn key_range(store: u32, lo: [*]const u8, lo_len: usize, hi: [*]const u8, hi_len: usize, limit: u32, reverse: u32) i32;
     /// Into the host's buffer of the call: 0, or < 0 (a read-only source).
     extern "skein_store" fn key_put(store: u32, key: [*]const u8, key_len: usize, value: [*]const u8, value_len: usize) i32;
-    /// The chain slice (the one read): a read-only store id over another source — another instance
-    /// by its handle, or `chain` (I-4: through that source's gate) — read with get, has, key_get,
-    /// key_range and take; < 0: no such source. No close: the host keeps it.
+    /// The chain slice (the one read): a read-only store id over the chain area, `chain` (I-4:
+    /// through its gate; no instance reads another) — read with get, has, key_get, key_range and
+    /// take; < 0: no such source. No close: the host keeps it.
     extern "skein_store" fn source(name: [*]const u8, name_len: usize) i32;
 };
 
@@ -35,7 +35,7 @@ pub const WasmStore = struct {
     id: u32,
     alloc: std.mem.Allocator,
     ix: *index.Index,
-    /// Another source's store (sourceFn): its puts are refused.
+    /// The chain area's store (sourceFn): its puts are refused.
     read_only: bool = false,
 
     /// The host's store `id` for one call, its index loaded (its format read).
@@ -73,7 +73,7 @@ pub const WasmStore = struct {
         .source = sourceFn,
     };
 
-    /// Another source's store (the chain slice): read only, by the host's id; null: no such source.
+    /// The chain area's store (the chain slice): read only, by the host's id; null: no such source.
     fn sourceFn(_: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?index.Backend {
         const n = shim.source(name.ptr, name.len);
         if (n < 0) return null;

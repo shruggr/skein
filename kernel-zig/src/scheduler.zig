@@ -1,13 +1,13 @@
 // The scheduler (skein next). An instance is
 // its settled steps, a store, a route table with roles, and programs. ONE ENTRY POINT (plan-ka-stage5,
 // `enter`): one call is one arrival — a request, a due thread, an answer (the chain's status, or a
-// ping: `sub`), an image — and builds at most ONE step, handed out with its answer; the kernel writes
+// subscription's delivery: `sub`), an image — and builds at most ONE step, handed out with its answer; the kernel writes
 // nothing. An arrival is admitted in one of two ways — its SENDER is proven (a signed request: the
 // kernel verifies the signature itself) or its CONTENT is proven (the row's checks):
 //
 //   the pass        reads (the store the host bound for the call: a view, or the instance's
 //                   writer): the request's signature verified if it has one (door.zig), its row
-//                   matched (dispatch.zig: by path; a ping by its route), the row's role gated
+//                   matched (dispatch.zig: by path; a delivery by its route), the row's role gated
 //                   (grants.zig), the row's checks run in order (programs' functions as
 //                   deterministic calls). A refusal is answered (`response`, its body the kernel's)
 //                   and NOTHING is built; a read row's handler answers as a read-only call; a
@@ -17,7 +17,7 @@
 //                   record, its door (a block), the transaction it names — its blocks put to the
 //                   host's buffer of the call, the step handed out (`commit`, with the step).
 //   the host's write the call's buffer and its one step, in ONE WRITE, held to every read the pass
-//                   made — the instance's own keys exactly as another source's or the chain's (the
+//                   made — the instance's own keys exactly as the chain's (the
 //                   host notes them; the store reads them again at the commit). One changed: nothing
 //                   written; the host calls again with the same arrival and time, and that call's
 //                   answer is the truth. The admitting step leaves its thread due: the handler's step
@@ -36,8 +36,9 @@
 // route's `kernel.beef` check: the admitting step), its reads that write's conditions. That step
 // states the instance's follow fact, `kernel/chain/tx/<txid hex>`: submitting is following. A
 // rejection is the kernel operation `reject`, honoured only in the chain instance (handle `chain`),
-// through the same host function. Every event row is a ping route: the host's word only wakes it; the
-// kernel's own check reads the fact from its source.
+// through the same host function. Every event row is a subscription's route. A fact of another
+// instance arrives WHOLE (the host delivers its name, version and content; no instance reads another);
+// the chain area's facts are read by the kernel itself (the host's word only wakes the route).
 //
 // Design 2e and stage S2: every step is a fact — one per write, handed to the store, which settles
 // it at the commit (Part B: {parent?, tick, thread, facts, ended, client?, kernel: <this kernel's
@@ -64,7 +65,7 @@
 // check, no answer, no thread). Both are listed in the step's record and land with its write; the
 // kernel hands nothing to the host — the host's store indexes what a write saves (plan-host-events.md
 // section 9). An app's step asks nothing outside. A subscription is the service request `sub`:
-// `kernel/srv/sub/<source>/<fact>` {route}, each statement one subscription of its own (pingCheck).
+// `kernel/srv/sub/<source>/<fact>` {route}, each statement one subscription of its own (enterSub).
 // Key work (design 6; kernel-app stage 8, the wallet as host calls) is a launched thread:
 // `sign(frame)` opens a signing thread whose one step `kernel.sign` asks the instance's wallet (the
 // host's `wallet` call, mid-step) and ends done with the answer and the kernel's verdict on it (a
@@ -452,9 +453,9 @@ pub const Runtime = struct {
         /// and nodes it was taken apart into), its subject's txid, and the subject's status after the
         /// chain's half (its version and word). Only the kernel's check sets it.
         tx: ?Tx = null,
-        /// The chain slice: what a ping read (only the kernel's own ping check sets it).
+        /// What a subscription's arrival took (only the kernel's own check of it sets it).
         read: ?Read = null,
-        /// Every fact row a check read from another source (plan-chain-module 5.3.5 `door.relied`,
+        /// Every fact row a check read from the chain area (plan-chain-module 5.3.5 `door.relied`,
         /// Q-D): what the decision stood on.
         relied: std.ArrayListUnmanaged(Read) = .empty,
         /// What an app check's `submit`s passed (plan-ka-chain 8): the admitting step
@@ -494,8 +495,8 @@ pub const Runtime = struct {
     /// the follow fact's first content (followStatement).
     const Tx = struct { beef: []const u8, txid: []const u8, version: u64, status: []const u8 };
 
-    /// What a ping read (door.read): the source, the fact's name, its version (opaque
-    /// bytes, newer sorts after) and its record's CID.
+    /// What a subscription's arrival took (door.read): the source, the fact's name, its version
+    /// (opaque bytes, newer sorts after) and its record's CID.
     const Read = struct { source: []const u8, name: []const u8, version: []const u8, cid: []const u8 };
 
     fn readValue(a: std.mem.Allocator, r: Read) !Value {
@@ -523,49 +524,66 @@ pub const Runtime = struct {
         };
     }
 
-    /// The chain slice (I-10): every event arrival is a ping — {source, fact}, nothing else: the
-    /// source one path segment (a handle, or `chain`), the fact a name. Null: malformed.
-    const Ping = struct { source: []const u8, fact: []const u8 };
-    fn pingOf(rec: Value) ?Ping {
-        if (rec != .map or rec.map.len != 2) return null;
-        const src = Value.str(rec.get("source")) orelse return null;
-        const fact = Value.str(rec.get("fact")) orelse return null;
-        if (src.len == 0 or std.mem.indexOfScalar(u8, src, '/') != null or !dispatch.isBox(src)) return null;
+    /// A subscription's arrival (`sub`), as `enterSub` reads it: the source (one path segment) and the
+    /// fact (a name) its name `kernel/srv/sub/<source>/<fact>` names; from an instance source, the
+    /// fact itself as the host delivered it — its version (opaque bytes, newer sorts after) and its
+    /// record (the content, inline). From the chain area (source `chain`) nothing else: the kernel
+    /// reads the chain's fact itself (pingCheck).
+    const Delivery = struct { source: []const u8, fact: []const u8, version: ?[]const u8 = null, record: ?Value = null };
+
+    /// The source and the fact a subscription's name names, or null: malformed.
+    fn deliveryOf(name: []const u8) ?Delivery {
+        const prefix = logm.SRV_FACTS ++ logm.SUB_SERVICE ++ "/";
+        if (!std.mem.startsWith(u8, name, prefix)) return null;
+        const tail = name[prefix.len..];
+        const slash = std.mem.indexOfScalar(u8, tail, '/') orelse return null;
+        const src = tail[0..slash];
+        const fact = tail[slash + 1 ..];
+        if (src.len == 0 or !dispatch.isBox(src)) return null;
         if (fact.len == 0 or !dispatch.isBox(fact)) return null;
         return .{ .source = src, .fact = fact };
     }
 
     const PingOut = union(enum) { ok: Read, refused: Refusal };
 
-    /// The chain slice: the kernel's own check of a ping (I-11: before the app's checks; it cannot be
-    /// skipped). The host's word only wakes the route; the kernel reads the rest itself:
-    /// - the subscription: every statement in this instance under `kernel/srv/sub/<source>/<fact>`
-    ///   (log.zig subFactName; each statement a subscription of its own, never "the latest replaces
-    ///   the older"). Of those made by the app of the route's handler (`from`), the latest that names
-    ///   `route` = the arrival's name is a live one (log.zig subOf) — else 403 ERR_NOT_SUBSCRIBED
-    ///   (none, or that one ends the route);
-    /// - the version it delivers, read from its source (`events` with `source`): the version AFTER the
-    ///   one this route took last (its latest `kernel/taken/<source>/<fact>/<route>`), so every version is
-    ///   taken by each route, in order, each its own arrival (plan-chain-module 5.1 D73); with none
-    ///   taken, the fact's latest (Q-E) — none, or no such source: 404 ERR_NO_FACT; no version after
-    ///   the one taken: 409 ERR_NOT_NEWER.
-    /// The package the app's checks and the handler get: {source, name, version, cid, record} (the
-    /// record inline); the record's block is kept with the admitting step (door.blocks).
-    fn pingCheck(a: std.mem.Allocator, store: Store, row: dispatch.Row, route: []const u8, p: Ping, pkg: *Pkg) !PingOut {
-        const app = (dispatch.fnRef(row.handler) orelse return .{ .refused = refusal(500, "ERR_CHECK", "the event row names no handler of an app") }).app;
-        const sub = try logm.subFactName(a, p.source, p.fact);
+    /// The kernel's own check of a subscription's arrival (I-11: before the app's checks; it cannot
+    /// be skipped), part one: the subscription — every statement in this instance under
+    /// `kernel/srv/sub/<source>/<fact>` (log.zig subFactName; each statement a subscription of its
+    /// own, never "the latest replaces the older"). Of those made by the app of the route's handler
+    /// (`from`), the latest that names `route` = the arrival's name is a live one (log.zig subOf) —
+    /// else 403 ERR_NOT_SUBSCRIBED (none, or that one ends the route). Null: live.
+    fn subscribed(a: std.mem.Allocator, store: Store, row: dispatch.Row, route: []const u8, d: Delivery) !?Refusal {
+        const app = (dispatch.fnRef(row.handler) orelse return refusal(500, "ERR_CHECK", "the event row names no handler of an app")).app;
+        const sub = try logm.subFactName(a, d.source, d.fact);
         var live: ?bool = null;
         for (try store.events(a, .{ .name = sub })) |r| {
             const s = logm.subOf((try store.get(a, r.record)) orelse return error.NotFound) orelse continue;
             if (std.mem.eql(u8, s.from, app) and std.mem.eql(u8, s.route, route)) live = !s.end;
         }
-        const not = struct {
-            fn f(al: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !PingOut {
-                return .{ .refused = refusal(403, "ERR_NOT_SUBSCRIBED", try std.fmt.allocPrint(al, fmt, args)) };
-            }
-        }.f;
-        if (live == null) return not(a, "{s}: no subscription {s} of {s} names it", .{ route, sub, app });
-        if (!live.?) return not(a, "{s}: the subscription {s} of {s} is ended", .{ route, sub, app });
+        if (live == null) return refusal(403, "ERR_NOT_SUBSCRIBED", try std.fmt.allocPrint(a, "{s}: no subscription {s} of {s} names it", .{ route, sub, app }));
+        if (!live.?) return refusal(403, "ERR_NOT_SUBSCRIBED", try std.fmt.allocPrint(a, "{s}: the subscription {s} of {s} is ended", .{ route, sub, app }));
+        return null;
+    }
+
+    /// Part two for a fact an instance delivered: its version newer than the one this route took last
+    /// (its latest `kernel/taken/<source>/<fact>/<route>`; none taken: any) — else 409
+    /// ERR_NOT_NEWER. Nothing of the source is read: what was delivered is the host's word, its
+    /// content judged by the route's own checks. What it takes (door.read).
+    fn deliveredCheck(a: std.mem.Allocator, store: Store, route: []const u8, d: Delivery, cid: []const u8) !PingOut {
+        const version = d.version.?;
+        if (try takenVersion(a, store, d.source, d.fact, route)) |t| if (std.mem.order(u8, version, t) != .gt)
+            return .{ .refused = refusal(409, "ERR_NOT_NEWER", try std.fmt.allocPrint(a, "{s}: {s} {s}: not newer than the version taken", .{ route, d.source, d.fact })) };
+        return .{ .ok = .{ .source = d.source, .name = d.fact, .version = version, .cid = cid } };
+    }
+
+    /// Part two for the chain area (source `chain`; the chain slice): the host's word only wakes the
+    /// route and the kernel reads the chain's fact itself (`events` with source `chain`): the version
+    /// AFTER the one this route took last, so every version is taken by each route, in order, each its
+    /// own arrival (plan-chain-module 5.1 D73); with none taken, the fact's latest (Q-E) — none, or no
+    /// chain: 404 ERR_NO_FACT; no version after the one taken: 409 ERR_NOT_NEWER. The package the
+    /// app's checks and the handler get: {source, name, version, cid, record} (the record inline); the
+    /// record's block is kept with the admitting step (door.blocks).
+    fn pingCheck(a: std.mem.Allocator, store: Store, route: []const u8, p: Delivery, pkg: *Pkg) !PingOut {
         const taken = try takenVersion(a, store, p.source, p.fact, route);
         const rows = if (taken) |t|
             try store.sourceEvents(a, .{ .source = p.source, .name = p.fact, .after_version = t, .limit = 1 })
@@ -590,7 +608,7 @@ pub const Runtime = struct {
     }
 
     /// The version of `source`'s `fact` the route took last (LATEST(`kernel/taken/…`): the `read`
-    /// block a ping's commit step linked), or null: none taken.
+    /// block a delivery's commit step linked), or null: none taken.
     fn takenVersion(a: std.mem.Allocator, store: Store, source: []const u8, fact: []const u8, route: []const u8) !?[]const u8 {
         const c = (try program.latestRecord(a, store, try logm.takenFactName(a, source, fact, route), null)) orelse return null;
         const r = (try store.get(a, c)) orelse return error.NotFound;
@@ -736,41 +754,70 @@ pub const Runtime = struct {
         return rt.admit(a, rec, null, row, &pkg, time);
     }
 
-    /// A ping (the chain slice, I-10): {from: "sub", name: "kernel/srv/sub/<source>/<fact>", body:
-    /// {route}} — the host's word that `source`'s `fact` changed, for the event row `route`. The
-    /// kernel reads the rest itself (pingCheck), runs the row's checks and admits it (admit).
+    /// A subscription's arrival, the `sub` answer {from: "sub", name: "kernel/srv/sub/<source>/<fact>",
+    /// body}, for the event row `body.route`:
+    /// - from an instance (any source but `chain`): body {route, version, record} — the fact itself
+    ///   as the host delivered it, its version and its content. The arrival is the package {source,
+    ///   name, version, cid, record} (the cid the kernel's own of the record): checked (subscribed,
+    ///   deliveredCheck: newer than the route's taken version), then the row's checks on it, then
+    ///   admitted. Nothing of the source instance is read;
+    /// - from the chain area (source `chain`): body {route} — the host's word only wakes the route;
+    ///   the kernel reads the chain's fact itself (pingCheck), as the chain slice built it.
     fn enterSub(rt: *Runtime, a: std.mem.Allocator, g: Self, ans: Value, time: syscalls.Stamp) !EnterOut {
-        const want = "enter: a ping is {from: \"sub\", name: \"kernel/srv/sub/<source>/<fact>\", body: {route}}";
+        const want = "enter: a subscription's arrival is {from: \"sub\", name: \"kernel/srv/sub/<source>/<fact>\", body: {route, version, record}} (from an instance) or body {route} (source chain)";
         const at = time.ms();
         const store = rt.store;
-        const full = Value.str(ans.get("name")) orelse return .{ .invalid = want };
-        const prefix = logm.SRV_FACTS ++ logm.SUB_SERVICE ++ "/";
-        if (!std.mem.startsWith(u8, full, prefix)) return .{ .invalid = want };
-        const tail = full[prefix.len..];
-        const slash = std.mem.indexOfScalar(u8, tail, '/') orelse return .{ .invalid = want };
-        var e = cbor.MapBuilder.init(a);
-        try e.put("source", cbor.string(tail[0..slash]));
-        try e.put("fact", cbor.string(tail[slash + 1 ..]));
-        const rec = e.value();
-        const ping = pingOf(rec) orelse return .{ .invalid = want };
+        var d = deliveryOf(Value.str(ans.get("name")) orelse return .{ .invalid = want }) orelse return .{ .invalid = want };
         const body = ans.get("body") orelse return .{ .invalid = want };
-        if (body != .map or body.map.len != 1) return .{ .invalid = want };
+        if (body != .map) return .{ .invalid = want };
         const name = Value.str(body.get("route")) orelse return .{ .invalid = want };
-        if (!dispatch.isBox(name)) return .{ .invalid = "enter: a ping's route is not empty and has no space or NUL" };
+        if (!dispatch.isBox(name)) return .{ .invalid = "enter: a subscription's route is not empty and has no space or NUL" };
+        const chain = std.mem.eql(u8, d.source, storem.CHAIN_SOURCE);
+        var rec: Value = undefined;
+        var record_block: ?cbor.Block = null;
+        if (chain) {
+            if (body.map.len != 1) return .{ .invalid = want };
+            var e = cbor.MapBuilder.init(a);
+            try e.put("source", cbor.string(d.source));
+            try e.put("fact", cbor.string(d.fact));
+            rec = e.value();
+        } else {
+            if (body.map.len != 3) return .{ .invalid = want };
+            const version = Value.bytesOf(body.get("version")) orelse return .{ .invalid = want };
+            if (version.len == 0) return .{ .invalid = want };
+            const record = body.get("record") orelse return .{ .invalid = want };
+            d.version = version;
+            d.record = record;
+            const b = try cbor.block(a, record);
+            record_block = b;
+            var m = cbor.MapBuilder.init(a);
+            try m.put("source", cbor.string(d.source));
+            try m.put("name", cbor.string(d.fact));
+            try m.put("version", .{ .bytes = version });
+            try m.put("cid", cbor.cidv(b.cid));
+            try m.put("record", record);
+            rec = m.value();
+        }
         const rows = try dispatch.current(a, store, null);
         const ec = try cbor.cidOfValue(a, rec);
         const row = dispatch.forName(rows, name) orelse return refused(a, refusal(404, "ERR_NOT_FOUND", try std.fmt.allocPrint(a, "no event row for {s}", .{name})));
         var pkg = Pkg{ .record = rec, .name = name, .ran = .init(a) };
-        pkg.read = switch (try pingCheck(a, store, row, name, ping, &pkg)) {
+        if (try subscribed(a, store, row, name, d)) |x| {
+            rt.say("enter: a delivery {s} refused: {s}", .{ name, x.reason });
+            return refused(a, x);
+        }
+        const took = if (record_block) |b| try deliveredCheck(a, store, name, d, b.cid) else try pingCheck(a, store, name, d, &pkg);
+        pkg.read = switch (took) {
             .ok => |r| r,
             .refused => |x| {
-                rt.say("enter: a ping {s} refused: {s}", .{ name, x.reason });
+                rt.say("enter: a delivery {s} refused: {s}", .{ name, x.reason });
                 return refused(a, x);
             },
         };
+        if (record_block) |b| try pkg.blocks.put(a, b.cid, b.bytes);
         for (row.checks) |c| {
             if (try rt.runCheck(a, store, g, rows, c.string, row, &pkg, ec, at)) |no| {
-                rt.say("enter: a ping {s} refused by {s}: {s}", .{ name, c.string, no.reason });
+                rt.say("enter: a delivery {s} refused by {s}: {s}", .{ name, c.string, no.reason });
                 return refused(a, no);
             }
         }
@@ -1089,7 +1136,7 @@ pub const Runtime = struct {
 
     // ------------------------------------------------------------ ADMIT
 
-    /// THE ADMITTING STEP of what the call admitted (a request, or a ping with `name` its route),
+    /// THE ADMITTING STEP of what the call admitted (a request, or a delivery with `name` its route),
     /// built from what its checks handed on (`pkg`), in the same call: the blocks they named, the
     /// package as handed back, its door (a block), the transaction it names, the admitting step
     /// (commitStep). Nothing is written here: the host writes the call's buffer and its step, held
@@ -1125,7 +1172,8 @@ pub const Runtime = struct {
         try d.put("passed", .{ .array = pkg.passed.items });
         if (blocks.items.len > 0) try d.put("blocks", .{ .array = blocks.items });
         if (pkg.tx) |t| try d.put("tx", try txValue(a, t));
-        // The ping's read, a block of its own (linked by its commit step's `kernel/taken/…`).
+        // The delivery's read (the version taken), a block of its own (linked by its commit step's
+        // `kernel/taken/…`).
         if (pkg.read) |r| try d.put("read", cbor.cidv(try store.put(a, try readValue(a, r))));
         if (pkg.relied.items.len > 0) try d.put("relied", try reliedValue(a, pkg.relied.items));
         if (handed != null) try d.put("received", cbor.cidv(rc));
@@ -1262,7 +1310,7 @@ pub const Runtime = struct {
     }
 
     /// What the admitting call built for its step (kernel-app stage 4): the call's time and what the step
-    /// admits — a request (its stored record) or a ping (its event record and route name) — with the
+    /// admits — a request (its stored record) or a delivery (its event record and route name) — with the
     /// door it was admitted by (its block's link and the value).
     const Admit = struct {
         time: syscalls.Stamp,
@@ -1281,7 +1329,7 @@ pub const Runtime = struct {
     /// now: that thread's handler step fails; a kernel command's, no program). Its kernel part links
     /// the stored request (`request`) and the door (`door`), carried by the thread's steps after it.
     /// It states `kernel/request/<route>`, `kernel/unique/<hex>` (a signed request: → this kernel
-    /// part) and `kernel/taken/…` (a ping), and ends "continue, wait for nothing", naming the
+    /// part) and `kernel/taken/…` (a delivery), and ends "continue, wait for nothing", naming the
     /// handler's method (`start`, `kernel.<op>`). The thread it opened.
     fn commitStep(rt: *Runtime, a: std.mem.Allocator, adm: Admit) ![]const u8 {
         const at = adm.time.ms();
@@ -1296,8 +1344,8 @@ pub const Runtime = struct {
         // request thread's steps are handed).
         const req: ?[]const u8 = adm.request;
         // Kernel-app stage 1: the opening names what runs and what caused it — no entry, no tick. A
-        // request: its record as received (requestThread); a ping: the fact's record and the
-        // version read (`read`).
+        // request: its record as received (requestThread); a delivery: the fact's record and the
+        // version taken (`read`).
         var arr = cbor.MapBuilder.init(a);
         if (adm.request) |pc| {
             try arr.put("request", .{ .bytes = Value.cidOf(door.get("received")) orelse pc });
@@ -3404,7 +3452,7 @@ pub const Runtime = struct {
 
     const CallOut = struct {
         result: CallResult,
-        /// Every fact row the call read from another source (a check's: door.relied, Q-D).
+        /// Every fact row the call read from the chain area (a check's: door.relied, Q-D).
         relied: []const Read = &.{},
         /// A check's `submit`s that passed (the admitting step's `follow`), in order.
         follows: []const Follow = &.{},
@@ -3478,7 +3526,7 @@ pub const Runtime = struct {
         /// The program running now (the call's, and under it each nested callee): who makes a named
         /// call (call permissions).
         progs: std.array_list.Managed(Running),
-        /// Every fact row it read from another source (`facts` with a source), in order.
+        /// Every fact row it read from the chain area (`facts` with source `chain`), in order.
         relied: std.ArrayListUnmanaged(Read) = .empty,
         /// A check's call (CallMode.seed): `submit` is bound (its half rides the admitting step); in
         /// a read row or a plain call it is not (they write nothing).
@@ -3594,7 +3642,8 @@ pub const Runtime = struct {
             .bad => |why| return imp.failWith(why),
         };
         const src = q.source orelse return eventsAnswer(imp, cs.a, cs.store, query, null);
-        // Another source's facts: each row read is one the call stood on (door.relied, Q-D).
+        // The chain area's facts (the only source): each row read is one the call stood on
+        // (door.relied, Q-D).
         const rows = (cs.store.sourceEvents(cs.a, q) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return imp.failFmt("facts: {s}", .{@errorName(err)}),

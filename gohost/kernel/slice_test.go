@@ -19,18 +19,14 @@ import (
 
 // The chain slice through the embedded kernel (plan-chain-slice-answers.md boundary 1-4, 6-9).
 
-// sourcesOf: Peers.Source over se as the pool gives it — the chain, or an instance (store.Made).
+// sourcesOf: Peers.Source over se as the pool gives it — the chain area; no other name (no instance
+// reads another).
 func sourcesOf(se store.Engine) func(string) (store.View, error) {
 	return func(name string) (store.View, error) {
-		v, err := store.Source(se, name)
-		if err != nil || name == store.ChainSource {
-			return v, err
+		if name != store.ChainSource {
+			return nil, nil
 		}
-		if ok, err := store.Made(v); err != nil || !ok {
-			v.Close()
-			return nil, err
-		}
-		return v, nil
+		return se.ChainView()
 	}
 }
 
@@ -81,9 +77,13 @@ func post(path string, body []byte) map[string]any { return request("POST", path
 
 // THE PIN of the chain's facts layout (one writer, Go; one reader, the kernel): facts the Go chain
 // service wrote, read by the embedded kernel with source `chain` — every version of one fact in
-// order, its latest, a prefix — exactly as the service reads them back; another instance's facts by
-// its handle; an unknown source refused; every source id released when the call returns. Each read
+// order, its latest, a prefix — exactly as the service reads them back; a handle as source (an
+// instance's that is there, or none) a malformed query, as the kernel's parsing refuses one (no
+// instance reads another); every source id released when the call returns. Each read
 // is one call: a read row whose program (next.wasm `srcevents`) reads with the row's `frame`.
+// eventsWant: the kernel's refusal of a malformed `facts` query (kernel-zig/src/program.zig EVENTS_WANT).
+const eventsWant = `facts: want {name: <a name> | prefix: <a name prefix>, after?: {tick, i}, limit?: <n > 0>, latest?: bool, source?: "chain"} (with the source, after: <a version: bytes>)`
+
 func TestTheOneRead(t *testing.T) {
 	next := readFile(t, "kernel-zig/test/call/next.wasm")
 	eachEngine(t, func(t *testing.T, e *Engine) {
@@ -200,12 +200,11 @@ func TestTheOneRead(t *testing.T) {
 				}
 				same(h, r)
 			}
-			// Another instance by its handle: b's facts (none under this name), read as a source.
-			if got := list("/b"); len(got) != 0 {
-				t.Fatalf("%v", got)
-			}
-			if m := seen("/nobody"); m["error"] == nil {
-				t.Fatalf("an unknown source: %v", m)
+			// A handle is no source: b, an instance that is there, and nobody, alike — the query's shape.
+			for _, p := range []string{"/b", "/nobody"} {
+				if m := seen(p); m["error"] != eventsWant {
+					t.Fatalf("%s: %v, want the query's shape", p, m)
+				}
 			}
 		})
 	})

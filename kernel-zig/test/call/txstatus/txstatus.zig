@@ -2,9 +2,10 @@
 //! committed; README.md says how a host boots it). The smallest app that proves the chain stage: a
 //! submit whose BEEF the host's chain validates (kernel.beef; the instance follows the transaction from
 //! then on, `kernel/chain/tx/<txid hex>`), a subscription (`on`) to that follow fact, the step that
-//! records each status the instance takes, and a read of what it recorded. And, for a read of ANOTHER instance
-//! as a condition of the commit: a route that states a fact (say) and one whose check reads another
-//! instance's latest fact through the one read with a source (peek), recorded and read back. Written against the raw `skein`
+//! records each status the instance takes, and a read of what it recorded. And, for a read of the
+//! chain area as a condition of the commit: a route whose check reads a chain fact's latest version
+//! through the one read with a source (peek; no instance reads another: the source is `chain`),
+//! recorded and read back; and a route that states a fact of the instance's own (say). Written against the raw `skein`
 //! imports and the SDK's dag-cbor codec only, as test/call/next.zig.
 //!
 //! And the chain call `submit` (plan-ka-chain 8): a handler hands the BEEF to the chain itself (make,
@@ -25,7 +26,7 @@
 //!              latest: true} (the one read with a source); the newest row {name, version, cid,
 //!              record}, with the source, handed on to the handler: {pass: {source, name, version,
 //!              cid, record}}; no row: {refuse: {status: 404, code: "ERR_NO_FACT", reason}}; the read
-//!              failed (no such source, …): {refuse: {status: 404, code: "ERR_NO_SOURCE", reason: <the
+//!              failed (a source other than `chain`, …): {refuse: {status: 404, code: "ERR_NO_SOURCE", reason: <the
 //!              import's error>}}; a body not {source, name}: {refuse: {status: 400, code:
 //!              "ERR_PEEK_BODY", reason}}
 //!   peekedRead the read row /txstatus/peeked/<source>/<name>: {status: 200, body: dag-cbor {source,

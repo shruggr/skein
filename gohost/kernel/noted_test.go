@@ -11,11 +11,12 @@ import (
 	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
-// A call's read of another source across facts is not noted (plan-chain-instance.md section 9, the
+// A call's read of the chain area across facts is not noted (plan-chain-instance.md section 9, the
 // owner: "Dependant atomic writes dependant on a fact must read that fact explicitly. Ranges can be
 // used to locate which facts are present."): its commit is not refused when a new fact appears under
 // the prefix. A read of one fact by name is noted, and its commit is refused when that fact moves.
-// The instance's own reads are noted at any width.
+// The instance's own reads are noted at any width. (No instance reads another: the chain area is the
+// one other source.)
 func TestPrefixReadOfAnotherSourceIsNotNoted(t *testing.T) {
 	e, err := pebble.Open(filepath.Join(t.TempDir(), "db"), pebble.Options{})
 	if err != nil {
@@ -38,21 +39,19 @@ func TestPrefixReadOfAnotherSourceIsNotNoted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	put("b", fk("b/item/1", 1))
+	chainPut(fk("chain/item/1", 1))
 	chainPut(fk("chain/tx/1", 1))
 
-	// check: what a call on instance a reads through the host (another set, the chain, its own),
-	// noted as the kernel notes them; the reads it noted.
-	check := func(reads func(b, ch, own store.Store)) []store.Range {
+	// check: what a call on instance a reads through the host (the chain, its own), noted as the
+	// kernel notes them; the reads it noted.
+	check := func(reads func(ch, own store.Store)) []store.Range {
 		t.Helper()
 		k := &Kernel{}
-		bv, _ := e.View("b")
 		cv, _ := e.ChainView()
 		ov, _ := e.View("a")
-		defer bv.Close()
 		defer cv.Close()
 		defer ov.Close()
-		reads(&noted{Store: bv, k: k, name: "b"}, &noted{Store: cv, k: k, name: store.ChainSource}, &noted{Store: ov, k: k, own: true})
+		reads(&noted{Store: cv, k: k, name: store.ChainSource}, &noted{Store: ov, k: k, own: true})
 		return k.reads
 	}
 	commit := func(rs []store.Range) error {
@@ -71,25 +70,24 @@ func TestPrefixReadOfAnotherSourceIsNotNoted(t *testing.T) {
 		}
 	}
 
-	// Prefix reads of another set and of the chain: not noted; a new fact under each prefix refuses
-	// nothing.
-	prefix := check(func(b, ch, _ store.Store) {
-		keys(b, store.FactPrefix("b/item/", false), append(store.FactPrefix("b/item/", false), 0xff))
+	// Prefix reads of the chain: not noted; a new fact under each prefix refuses nothing.
+	prefix := check(func(ch, _ store.Store) {
+		keys(ch, store.FactPrefix("chain/item/", false), append(store.FactPrefix("chain/item/", false), 0xff))
 		keys(ch, store.FactPrefix("chain/tx/", false), append(store.FactPrefix("chain/tx/", false), 0xff))
 	})
 	if len(prefix) != 0 {
 		t.Fatalf("prefix reads of another source noted: %+v", prefix)
 	}
-	put("b", fk("b/item/2", 1))
+	chainPut(fk("chain/item/2", 1))
 	chainPut(fk("chain/tx/2", 1))
 	if err := commit(prefix); err != nil {
 		t.Fatalf("a check that read only prefixes of other sources: %v", err)
 	}
 
-	// A Key read of another source that is no fact's key: not noted either (the same rule), so its
-	// commit is not turned away as a read the store cannot hold.
-	stray := check(func(b, ch, _ store.Store) {
-		if _, _, err := b.Key([]byte("l")); err != nil {
+	// A Key read of the chain that is no fact's key: not noted either (the same rule), so its commit
+	// is not turned away as a read the store cannot hold.
+	stray := check(func(ch, _ store.Store) {
+		if _, _, err := ch.Key([]byte("l")); err != nil {
 			t.Fatal(err)
 		}
 		if _, _, err := ch.Key([]byte("o\x00note")); err != nil {
@@ -105,21 +103,21 @@ func TestPrefixReadOfAnotherSourceIsNotNoted(t *testing.T) {
 
 	// A by-name read (every version of one fact; the latest by Key): noted, and refused when the fact
 	// moves.
-	byName := check(func(b, ch, _ store.Store) {
-		keys(b, store.FactPrefix("b/item/1", true), append(store.FactPrefix("b/item/1", false), 1))
+	byName := check(func(ch, _ store.Store) {
+		keys(ch, store.FactPrefix("chain/item/1", true), append(store.FactPrefix("chain/item/1", false), 1))
 		if _, _, err := ch.Key(fk("chain/tx/1", 2)); err != nil {
 			t.Fatal(err)
 		}
 	})
-	if len(byName) != 2 || byName[0].Source != "b" || byName[1].Source != store.ChainSource || byName[0].Own || byName[1].Own {
+	if len(byName) != 2 || byName[0].Source != store.ChainSource || byName[1].Source != store.ChainSource || byName[0].Own || byName[1].Own {
 		t.Fatalf("by-name reads noted: %+v", byName)
 	}
-	put("b", fk("b/item/1", 2))
+	chainPut(fk("chain/item/1", 2))
 	var r *store.Refused
-	if err := commit(byName); !errors.As(err, &r) || r.Source != "b" {
-		t.Fatalf("a by-name read whose fact moved: %v, want refused (b)", err)
+	if err := commit(byName); !errors.As(err, &r) || r.Source != store.ChainSource {
+		t.Fatalf("a by-name read whose fact moved: %v, want refused (chain)", err)
 	}
-	byChain := check(func(_, ch, _ store.Store) {
+	byChain := check(func(ch, _ store.Store) {
 		if _, _, err := ch.Key(fk("chain/tx/1", 2)); err != nil {
 			t.Fatal(err)
 		}
@@ -130,7 +128,7 @@ func TestPrefixReadOfAnotherSourceIsNotNoted(t *testing.T) {
 	}
 
 	// The instance's own read, any width: noted as its own; refused when its keys change.
-	own := check(func(_, _, o store.Store) { keys(o, nil, nil) })
+	own := check(func(_, o store.Store) { keys(o, nil, nil) })
 	if len(own) != 1 || !own[0].Own || own[0].Source != "" {
 		t.Fatalf("own read noted: %+v", own)
 	}
@@ -150,22 +148,25 @@ func TestReadsAreNotedByTheVersionsFound(t *testing.T) {
 	}
 	defer e.Close()
 	fk := func(name string, v uint64) []byte { return store.FactKey(name, v) }
-	for _, set := range []string{"a", "b"} {
-		w, _ := e.Writer(set)
-		w.Begin()
-		for _, k := range [][]byte{fk("f", 1), fk("f", 2), fk("x/a", 1), fk("x/b", 3)} {
-			w.PutKey(k, []byte("record"))
-		}
-		if err := w.Commit(); err != nil {
-			t.Fatal(err)
-		}
+	var puts []store.KV
+	w, _ := e.Writer("a")
+	w.Begin()
+	for _, k := range [][]byte{fk("f", 1), fk("f", 2), fk("x/a", 1), fk("x/b", 3)} {
+		w.PutKey(k, []byte("record"))
+		puts = append(puts, store.KV{Key: k, Value: []byte("record")})
+	}
+	if err := w.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ChainCommit(store.ChainPart{Puts: puts}); err != nil {
+		t.Fatal(err)
 	}
 	k := &Kernel{}
-	bv, _ := e.View("b")
+	bv, _ := e.ChainView()
 	ov, _ := e.View("a")
 	defer bv.Close()
 	defer ov.Close()
-	b, own := &noted{Store: bv, k: k, name: "b"}, &noted{Store: ov, k: k, own: true}
+	b, own := &noted{Store: bv, k: k, name: store.ChainSource}, &noted{Store: ov, k: k, own: true}
 	f, fEnd := store.FactPrefix("f", true), append(store.FactPrefix("f", false), 1)
 	if _, err := b.Keys(f, fEnd, 1, true); err != nil { // the newest of f
 		t.Fatal(err)
@@ -189,8 +190,8 @@ func TestReadsAreNotedByTheVersionsFound(t *testing.T) {
 
 // The reads one call makes are noted over that call (plan-ka-stage5 section 5) and handed out with
 // its answer (Entered.Reads), on a view as on the writer: its own reads (Own), a read of one fact of
-// another source by name (that source's), and not a read of another source across facts; the next
-// call starts with none.
+// the chain area by name (the chain's), and not a read of the chain area across facts; the next call
+// starts with none.
 func TestReadsNotedOverOneEnter(t *testing.T) {
 	next := readFile(t, "kernel-zig/test/call/next.wasm")
 	eachEngine(t, func(t *testing.T, e *Engine) {
@@ -199,11 +200,11 @@ func TestReadsNotedOverOneEnter(t *testing.T) {
 			src := func(path string, frame map[string]any) map[string]any {
 				return map[string]any{"kind": "read", "path": path, "role": "anyone", "handler": "next.main.srcevents", "frame": frame}
 			}
-			rows := []any{row, src("/one", map[string]any{"source": "b", "name": "kernel/handle", "latest": true}), src("/many", map[string]any{"source": "b", "prefix": "kernel/"})}
+			rows := []any{row, src("/one", map[string]any{"source": "chain", "name": "chain/tip", "latest": true}), src("/many", map[string]any{"source": "chain", "prefix": "chain/"})}
+			chainOn(t, e, se) // the chain area: its tip (block 0's) and its header
 			made(t, k, mustWriter(t, se, "a"), spec("a", rows, imagetest.Next(next)), quiet)
-			made(t, k, mustWriter(t, se, "b"), spec("b", []any{row}), quiet)
 			peers := Peers{Notify: quiet.Notify, Source: sourcesOf(se)}
-			// of: the reads a GET of path over st noted — its own, and another source's.
+			// of: the reads a GET of path over st noted — its own, and the chain area's.
 			of := func(st store.Store, path string) (own, other []store.Range) {
 				t.Helper()
 				r := pass(t, k, st, request("GET", path, nil), time.Unix(2, 0), peers)
@@ -226,7 +227,7 @@ func TestReadsNotedOverOneEnter(t *testing.T) {
 			defer v.Close()
 			for name, st := range map[string]store.Store{"view": v, "writer": mustWriter(t, se, "a")} {
 				own, other := of(st, "/one")
-				if len(own) == 0 || len(other) != 1 || other[0].Source != "b" || len(other[0].Got) != 1 {
+				if len(own) == 0 || len(other) != 1 || other[0].Source != store.ChainSource || len(other[0].Got) != 1 {
 					t.Fatalf("%s /one: own %+v, other %+v", name, own, other)
 				}
 				own, other = of(st, "/many")

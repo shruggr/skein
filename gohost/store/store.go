@@ -6,7 +6,8 @@
 // An instance is its settled steps (Made: a `kernel/step` key); nothing else marks it.
 //
 // A store id (a Writer or a View of a set) reads the set's own blocks and keys only; a writer writes
-// the set's. Another set, or the chain area, is read through a view of its own (Source).
+// the set's. The chain area is read through a view of its own (Engine.ChainView); no instance reads
+// another's set (an instance's facts reach a subscriber only as deliveries, gohost/follow).
 //
 // The index operations (plan-facts-index R-b): each set also has ordered KEYS of its own (the
 // kernel's index), read by Key and Keys and written by PutKey. Reads read
@@ -34,15 +35,13 @@
 // FACTS (the kernel's events layout, kernel-zig/src/index.zig Map.events): a key
 // `v ‖ name ‖ 0x00 ‖ version` is a version of the fact `name`, in a set's keys and in the chain
 // area's alike; a fact's keys are only ever added (a version is never changed or deleted, but by a
-// whole set's DeleteSet). A commit's HOLDS are per fact (plan-chain-instance.md
-// section 8): exclusive on each fact it writes (its batch's keys, its chain part's puts and
-// deletes), shared on each fact it only relied on (a Range of another source inside one fact, a
-// chain condition it does not write), from its compare through its synced write. So no other write
-// of a fact it compared lands between its compare and its write, and nothing wider than the facts
-// is held: not the chain, not another instance.
-//
-// Source (boundary item 1, plan-chain-slice-answers.md): a read-only view of another instance's
-// committed state (by handle) or of the chain area (the reserved name ChainSource).
+// whole set's DeleteSet). A commit's HOLDS are per chain fact (plan-chain-instance.md
+// section 8): exclusive on each chain fact it writes (its chain part's puts and deletes), shared on
+// each it only relied on (a Range of the chain area inside one fact, a chain condition it does not
+// write), from its compare through its synced write. So no other write of a fact it compared lands
+// between its compare and its write, and nothing wider than the facts is held. A set's own facts
+// take no hold: its commit lock covers them, and no other set reads them. A Range of any source
+// but the chain area is an error.
 //
 // THE SAVE INDEX (plan-host-events.md sections 2 and 9). A SAVE is a set writer's Commit or a
 // ChainCommit that puts at least one fact version. It takes ONE number from the engine's counter,
@@ -82,11 +81,12 @@ var (
 	// ErrNotRecord: a host record key that is empty or starts with a block, member, key, chain or
 	// save index tag.
 	ErrNotRecord = errors.New("store: not a host record key")
-	// ErrRefused: a read the write depends on changed — a chain condition, or a read of another
-	// source (Range); nothing of the batch was written. The error is a *Refused naming it.
+	// ErrRefused: a read the write depends on changed — a chain condition, or a read of the chain
+	// area or of the writer's own keys (Range); nothing of the batch was written. The error is a
+	// *Refused naming it.
 	ErrRefused = errors.New("store: refused by the chain")
-	// ErrNotOneFact: a commit holds a read of another source (a set, or the chain area) that is not
-	// inside one fact (FactOf): there is no fact to hold it by. A caller's fault; nothing written.
+	// ErrNotOneFact: a commit holds a read of the chain area that is not inside one fact (FactOf):
+	// there is no fact to hold it by. A caller's fault; nothing written.
 	ErrNotOneFact = errors.New("store: a held read of another source is not of one fact")
 	// ErrOneStep: a second step handed to one batch (a batch settles one step).
 	ErrOneStep = errors.New("store: a batch settles one step")
@@ -94,7 +94,7 @@ var (
 
 // Refused: the read that changed (errors.Is(err, ErrRefused)).
 type Refused struct {
-	Source string // "" a chain condition, or (Own) the writer's own read; else the Range's source (a set, or ChainSource)
+	Source string // "" a chain condition, or (Own) the writer's own read; else the Range's source (ChainSource)
 	Own    bool   // a read of the writer's own set (Range.Own)
 	Key    []byte // the chain key whose value was not the one relied on; a Range: its Lo
 }
@@ -207,15 +207,15 @@ func JoinChain(earlier, later *ChainPart) (*ChainPart, error) {
 
 // Range: a read a write relies on, noted as what it found (design-agreed-2026-12-05 section 2b-2;
 // kernel-app-agreed-2026-12-10 section 3: "its version was x"): the query Keys(Lo, Hi, Limit,
-// Reverse) — of the writer's own set (Own), of another set (Source: its name) or of the chain area
-// (Source: ChainSource) — and Got, the keys it answered, in the order answered: each a fact's key
+// Reverse) — of the writer's own set (Own) or of the chain area (Source: ChainSource; any other
+// Source is an error at the commit: no instance reads another) — and Got, the keys it answered, in the order answered: each a fact's key
 // `v ‖ name ‖ 0 ‖ version`, a name and a version (none: nothing was there). A read by name of the
 // newest version (Reverse, Limit 1, inside the fact) is "its newest version was x" or "there was
 // none"; a range or prefix read is the names and versions it returned. At the commit the same Keys
 // are read again from the committed state; another list of keys refuses the write (ErrRefused): a
 // new name under it, a newer version of a name it returned, a name gone. A version of a fact never
 // changes once written, so its value is not compared. A single key's read (Key) is the range
-// [k, k‖0x00) with Limit 1. A read of another source must lie inside one fact (FactOf; else
+// [k, k‖0x00) with Limit 1. A read of the chain area must lie inside one fact (FactOf; else
 // ErrNotOneFact): it is held by that fact. An own read may be of any keys: the writer's own set lock
 // holds it.
 type Range struct {
@@ -279,15 +279,6 @@ type Writer interface {
 
 // ChainSource: the reserved source name of the chain area.
 const ChainSource = "chain"
-
-// Source: a read-only view of a source's committed state: the chain area (name ChainSource) or the
-// set of that handle.
-func Source(e Engine, name string) (View, error) {
-	if name == ChainSource {
-		return e.ChainView()
-	}
-	return e.View(name)
-}
 
 // Made: whether the set s reads holds an instance — a settled step, a `kernel/step` fact key
 // (`v‖kernel/step‖0x00‖…`; kernel-app stage 4: an instance is its steps), as committed (a view: at

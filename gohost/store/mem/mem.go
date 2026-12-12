@@ -416,23 +416,24 @@ func (w *writer) Hold(rs ...store.Range) error {
 }
 
 // checkReadsLocked: with e.mu held, every read relied on by a writer of set, read again from the
-// committed keys: its own (Own), another set's or the chain area's. A read of another source not
-// inside one fact: store.ErrNotOneFact (as the Pebble engine: no fact to hold it by).
+// committed keys: its own (Own) or the chain area's. A read of the chain area not inside one fact:
+// store.ErrNotOneFact (as the Pebble engine: no fact to hold it by); a read of any other source: an
+// error (no instance reads another).
 func (e *Engine) checkReadsLocked(set string, rs []store.Range) error {
 	for _, r := range rs {
 		if !r.Own {
+			if r.Source != store.ChainSource {
+				return fmt.Errorf("store: a read of %q: no source is read but the chain area", r.Source)
+			}
 			if _, ok := store.FactOf(r); !ok {
 				return fmt.Errorf("%w: %s from %q", store.ErrNotOneFact, r.Source, r.Lo)
 			}
 		}
 	}
 	for _, r := range rs {
-		m := e.keys[r.Source]
-		switch {
-		case r.Own:
+		m := e.chainKeys
+		if r.Own {
 			m = e.keys[set]
-		case r.Source == store.ChainSource:
-			m = e.chainKeys
 		}
 		if !r.Holds(keyRange(m, r.Lo, r.Hi, r.Limit, r.Reverse)) {
 			if r.Own {

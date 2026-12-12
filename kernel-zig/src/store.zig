@@ -42,9 +42,9 @@ pub fn versionValue(a: std.mem.Allocator, v: Version) !Value {
 /// that starts with it; only those strictly after `after`; with `latest`, the last per name; at
 /// most `limit` (the first, in log order).
 ///
-/// The chain slice (the one read): `source` names another source — another instance by its handle,
-/// or `chain` (one path segment) — read through that source's gate (I-4); its facts' versions are
-/// opaque bytes (I-2: "newer" sorts after), and `after_version` stands for `after`.
+/// The chain slice (the one read): `source` names the chain area, `chain` (CHAIN_SOURCE), read
+/// through its gate (I-4); its facts' versions are opaque bytes (I-2: "newer" sorts after), and
+/// `after_version` stands for `after`. No instance reads another: no handle is a source.
 pub const EventsQuery = struct {
     name: []const u8,
     prefix: bool = false,
@@ -58,7 +58,10 @@ pub const EventsQuery = struct {
 /// The newest step: its tick (the version of the newest `kernel/step`) and its settled record's CID.
 pub const StepAt = struct { tick: i64, cid: []u8 };
 
-/// One fact of another source (the chain slice): its name, its version (opaque bytes, the key's
+/// The one source a read may name: the chain area's facts (the chain slice).
+pub const CHAIN_SOURCE = "chain";
+
+/// One fact of the chain area (the chain slice): its name, its version (opaque bytes, the key's
 /// tail after `name ‖ 0`), its record's CID and the record's bytes (read through the source).
 pub const SourceRow = struct { name: []u8, version: []u8, cid: []u8, record: []u8 };
 
@@ -110,8 +113,8 @@ pub const Store = struct {
     pub fn events(s: Store, a: std.mem.Allocator, q: EventsQuery) ![]EventRow {
         return s.ix.eventsRead(a, q);
     }
-    /// The chain slice: the event index read of another source (`q.source`), in key order (name, then
-    /// version); null: no such source.
+    /// The chain slice: the event index read of the chain area (`q.source`), in key order (name, then
+    /// version); null: the host serves no chain.
     pub fn sourceEvents(s: Store, a: std.mem.Allocator, q: EventsQuery) !?[]SourceRow {
         const b = (try s.ix.backend.vt.source(s.ix.backend.ctx, a, q.source orelse return error.NoSource)) orelse return null;
         return try Index.sourceRead(a, b, q);

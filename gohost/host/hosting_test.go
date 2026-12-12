@@ -348,8 +348,7 @@ func TestHostCreateFinishedAtStart(t *testing.T) {
 
 // Section 8: "Removing deletes an instance's data and frees its handle". Remove, then the list and
 // "root of": the instance gone from both; its set holds nothing (no step); a request to it is
-// 404 ERR_NO_INSTANCE; a reader of it from another instance (the one read with a source) meets
-// ERR_NO_SOURCE. The handle created again is a new instance (another genesis) whose facts' versions
+// 404 ERR_NO_INSTANCE. The handle created again is a new instance (another genesis) whose facts' versions
 // start again: a fact it states again has a version that sorts BEFORE the version the removed instance
 // had given the same name (what a subscriber's taken version then meets: see the build report).
 func TestHostRemove(t *testing.T) {
@@ -365,22 +364,22 @@ func TestHostRemove(t *testing.T) {
 				}
 			}
 		}
-		// `/txstatus/peek` polls a's state; the same request again would be the first peek's thread
-		// (kernel-app stage 1), so each peek carries a field the app ignores, `n`.
-		peeks := 0
-		peek := func() reply {
-			peeks++
-			return v.post("/@b/txstatus/peek", dagcbor.MustEncode(map[string]any{"source": "a", "name": "txstatus/x", "n": peeks}))
-		}
-		versionOf := func(r reply) []byte {
-			m, err := dagcbor.Map(r.body)
-			if err != nil || r.status != 200 {
-				t.Fatalf("peek: %s", r)
+		// latest: the version of a's latest txstatus/x, read from the store (its key tail).
+		latest := func() []byte {
+			sv, err := v.h.Store().View("a")
+			if err != nil {
+				t.Fatal(err)
 			}
-			return m["version"].([]byte)
+			defer sv.Close()
+			p := store.FactPrefix("txstatus/x", true)
+			rows, err := sv.Keys(p, append(store.FactPrefix("txstatus/x", false), 1), 1, true)
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("txstatus/x of a: %d %v", len(rows), err)
+			}
+			return bytes.Clone(rows[0].Key[len(p):])
 		}
 		say(3)
-		old := versionOf(peek())
+		old := latest()
 		ina := v.logOf("a")
 		if l := v.listed(root, "/host/roots/"+root.keyHex()); len(l) != 2 {
 			t.Fatalf("root of, before: %v", l)
@@ -406,9 +405,6 @@ func TestHostRemove(t *testing.T) {
 			t.Fatalf("a view of the removed instance: %v", err)
 		}
 		wantErr(t, v.get("/@a/txstatus/tx/"+hex.EncodeToString(make([]byte, 32))), 404, "ERR_NO_INSTANCE")
-		if r := peek(); r.status != 404 || !has(r.body, "ERR_NO_SOURCE") {
-			t.Fatalf("a reader of the removed instance: %s", r)
-		}
 		wantErr(t, v.hostReq(root, "/host/stop", `{"handle":"a"}`), 404, "ERR_NO_INSTANCE")
 
 		// the handle again: a new instance; its facts' versions start again
@@ -418,7 +414,7 @@ func TestHostRemove(t *testing.T) {
 			t.Fatal("the same log: not made again")
 		}
 		say(1)
-		fresh := versionOf(peek())
+		fresh := latest()
 		t.Logf("txstatus/x of a: version %x before the remove, %x after it was created again", old, fresh)
 		if bytes.Compare(fresh, old) >= 0 {
 			t.Fatalf("the version after the re-create (%x) does not sort before the removed instance's (%x)", fresh, old)
