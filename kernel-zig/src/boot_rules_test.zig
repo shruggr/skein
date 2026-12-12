@@ -195,8 +195,8 @@ test "boot: the default image alone — its git tree, the five kernel rows, no a
     var mem = Mem.init(a);
     var img = try image(a, &mem, null);
     const p = try ok(try boot(a, &mem, img.items(), &.{}));
-    // git rev-parse ec76a87:images/default (the image is unchanged since).
-    try testing.expectEqualStrings("d626899d22cf53741fbf0b2a937d5bc82d57d96d", try hexCid(a, p.tree));
+    // The git tree id of images/default (git rev-parse HEAD:images/default while the image is unchanged).
+    try testing.expectEqualStrings("4858612cd8a8cdaba475994220dcf2a8fc351b22", try hexCid(a, p.tree));
     try expectKeys(a, p, &kernel_rows);
     for ([_][]const u8{ "grants", "calls", "services", "heads", "defaults" }) |k| try testing.expect(p.genesis.get(k) == null);
     try testing.expect(logm.isGenesis(p.genesis));

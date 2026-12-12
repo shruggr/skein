@@ -4468,7 +4468,7 @@ test "K6b-1 the {image} call: the default image alone, and the overlay — boote
     var img = try bt.image(a, &src, null);
     const x1 = try booted(try bootInto(a, k.run, &d1, &src, try bootArgs(a, img.items(), &.{})));
     try testing.expectEqual(@as(usize, 0), x1.apps.len);
-    try testing.expectEqualStrings("d626899d22cf53741fbf0b2a937d5bc82d57d96d", try std.fmt.allocPrint(a, "{x}", .{@import("tree.zig").gitDigest(x1.tree).?}));
+    try testing.expectEqualStrings("4858612cd8a8cdaba475994220dcf2a8fc351b22", try std.fmt.allocPrint(a, "{x}", .{@import("tree.zig").gitDigest(x1.tree).?}));
     try testing.expectEqual(@as(usize, 1), d1.arrived.items.len); // one write: the first step
     try expectWriterAt(a, &k, &d1, x1);
     const want1 = [_][]const u8{ "request /kernel/objects", "request /kernel/head", "request /kernel/route", "request /kernel/grant", "request /kernel/claim" };
