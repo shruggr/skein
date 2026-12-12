@@ -1,0 +1,229 @@
+# The host
+
+A host runs instances: it keeps their store, calls the kernel for each arrival, writes what the kernel
+built, and serves HTTP. Part 1 runs skein's own host, the binary `skein` built from `gohost/`. Part 2
+is for building another host from the same parts. The model is in [MODEL.md](MODEL.md); the kernel's
+call and records are in [`kernel-zig/README.md`](../kernel-zig/README.md).
+
+# Part 1: running skein's host
+
+## Build
+
+Go 1.27.2 and Zig 0.16.0 (the repository's `mise.toml` names both).
+
+```
+cd gohost
+go build -o skein ./cmd/skein
+./skein version
+```
+
+The binary carries the kernel and the other wasm modules it needs. `skein version` prints the commit,
+the kernel's sha256, the wasm engine and the Go version. The binary has two commands, `run` and
+`version`.
+<!-- gohost/cmd/skein/main.go; run: skein a2d2cae, "kernel sha256 f2e122e6…", "engine wazero v1.12.0" -->
+
+## The home
+
+A host keeps everything in one folder, its **home** (`-home`, or `SKEIN_HOME`; `~/.skein` by default):
+
+- `store/`: the database (Pebble) with every instance's steps, facts and blocks, and the chain's data.
+- `master.key`: the key every instance's key is derived from. The host makes it on first start, readable
+  by its owner only. Each instance's key is a BRC-42 child of it (protocol `[2, "skein instance"]`, key
+  ID the instance's handle). With `-key-name <name>`, every instance gets the one key that name derives
+  instead: a shared host with one identity. Host services derive their own keys from it under
+  `[2, "skein provider"]`.
+
+Anyone who has `master.key` has every instance's key. Back it up the way you back up a wallet; never
+copy it anywhere else.
+<!-- gohost/keys/keys.go:1-30; gohost/host/host.go -->
+
+A new home needs a network: `-network main`, `test` or `regtest`. The chain writes that network's
+block 0 as its first header, and from then on the home is that network's. A later start may leave the
+flag out or give the same network.
+
+## First start
+
+```
+skein run -home ./home -network regtest -listen 127.0.0.1:8080
+```
+
+On a new home the host makes two instances:
+
+- **`host`, the host instance**: its app (`gohost/hostimage`) is how instances are made, stopped,
+  started and removed.
+- **`chain`, the chain instance**: the one place a signed rejection of a transaction is taken
+  (CHAIN.md).
+
+Both are born **unclaimed**: nobody is root. The first signed `POST /kernel/claim` to an instance makes
+its sender root, and removes the claim row in the same step. Claim the host instance before you expose
+the host: until then, anyone may.
+<!-- gohost/host/hosting.go:1-25, chaininst.go:1-20; images/default/etc/routes.json -->
+
+## Making instances
+
+Instances come from images (see [`images/README.md`](../images/README.md)). The host knows images by
+name: `-image <name>=<folder>`, as many as you like. Root of the host instance asks for an instance with
+signed requests to it:
+
+| request | body | does |
+|---|---|---|
+| `POST /host/create` | `{"handle", "image"}` | make an instance from the named image; its root is the key that signed the create |
+| `POST /host/stop` | `{"handle"}` | stop serving it; its data stays |
+| `POST /host/start` | `{"handle"}` | serve it again |
+| `POST /host/remove` | `{"handle"}` | delete it; the handle is free again |
+| `GET /host/instances` | | every instance and its state |
+| `GET /host/roots/<key hex>` | | the instances that key is root of |
+
+Each is role `root` of the host instance. The host instance states one fact per handle,
+`host/instance/<handle>` `{handle, state, image, root, at}`, and the host makes what runs match those
+facts. A create naming an image the host was not started with is recorded, logged and not made. The
+handles `host` and `chain` are taken.
+<!-- gohost/hostimage/app/etc/app.json; hostimage/app/src/main.zig:1-30; host/hosting.go:57-58, :175 -->
+
+The [README's quick start](../README.md#quick-start) does all of this with a short Go client.
+
+## How a request finds its instance
+
+In order:
+
+1. a path starting `/@<handle>/`: that instance, and the rest of the path is the request's path;
+2. a host name given with `-host-name <name>=<handle>`;
+3. the host name's first label: `demo.localhost:8080` is `demo`;
+4. `-default-instance <handle>`, when set, for a request none of the above names.
+
+A request that names no running instance is answered `404 ERR_NO_INSTANCE`.
+<!-- gohost/front/signed.go:19-42 InstanceOf -->
+
+`GET /.well-known/skein` at an instance answers its **card**, `{handle, identity, origin}`, without
+calling the kernel. An instance's origin is `-instance-origin` (default `http://{handle}.localhost:{port}`);
+`-origin` is the host's own (default `http://127.0.0.1:{port}`).
+<!-- gohost/front/card.go; hostflags -->
+
+## Requests and answers
+
+A request is unsigned or signed.
+
+- **Unsigned**: plain HTTP. The same unsigned request is the same thread (MODEL.md).
+- **BRC-104**: the client shakes hands at the instance's `POST /.well-known/auth` and signs each request
+  with BRC-104 headers (go-sdk's `authhttp.AuthFetch`, ts-sdk's `AuthFetch`). The host checks the request
+  names a live session and an unused nonce (`401 ERR_SESSION`, `409 ERR_REPLAYED`); the kernel checks the
+  signature itself. Every answer after that gate is signed for the client.
+- **`signed`**: a request record a host service hands in (not over HTTP), signed by its sender under
+  `[2, "metanet handles envelope"]`, key ID `send`, counterparty anyone, over dag-cbor
+  `{sender, recipient, nonce, payload}` (`gohost/signed`). The kernel checks it.
+
+The kernel's refusals and the host's own errors are JSON `{"status":"error","code","description"}`. The
+host's codes: `ERR_NO_INSTANCE` 404, `ERR_BAD_REQUEST` 400, `ERR_TOO_LARGE` 413, `ERR_BUSY` 503,
+`ERR_STOPPING` 503, `ERR_SIGNED` 401 (a host started without BRC-104), `ERR_HOST` 500.
+<!-- gohost/front/front.go:176-189, 263, 343-355; record.go:145-155; signed.go:141-189 -->
+
+A request that starts a thread waits for the thread's answer up to `-answer-wait` (30 s). If the
+thread has not ended by then, the client gets `202 {"status":"accepted","description","thread"}`. An
+unsigned client gets the answer later by sending the identical request again: it is the same thread.
+A signed client has no way today to fetch that thread's answer (README, "State of things").
+<!-- gohost/front/wait.go; reply.go:88-95 -->
+
+Every answer carries `Access-Control-Allow-*: *` headers; a browser's preflight `OPTIONS` is answered
+`204` by the host.
+
+## Flags
+
+Home and network:
+
+- `-home` (`SKEIN_HOME`), `-network`, `-key-name` (`SKEIN_KEY_NAME`), `-listen` (default `127.0.0.1:8080`).
+
+Images and naming:
+
+- `-image name=folder` (repeatable), `-host-instance` (default `host`), `-host-image <folder>` (an image
+  for the host instance in place of the built-in one), `-host-name name=handle` (repeatable),
+  `-default-instance`, `-origin`, `-instance-origin`.
+
+The chain and peers:
+
+- `-headers <url>`: a chaintracks service to follow headers from.
+- `-arc <url>` with `-arc-events <url>`: an ARC / Arcade broadcaster and its status stream.
+  `-arc-token`: the token the broadcaster scopes its stream by; without it, one is derived from the
+  home's keys.
+- `-p2p-listen <multiaddr>` (repeatable), `-p2p-bootstrap <multiaddr>` (repeatable), `-p2p-dht
+  off|client|server|auto`: a libp2p node that serves the same front to other hosts at the protocol
+  `/skein/front/1` (`/@<handle>/…` paths only).
+
+Limits:
+
+- `-max-body` (4 MiB), `-request-timeout` (60 s), `-answer-wait` (30 s);
+- `-max-sessions` (65,536), `-max-sessions-per-instance` (1,024), `-session-idle` (1 h): BRC-104
+  sessions;
+- `-kernels` (16): kernel calls running at once; `-kernel-memory` (256 MiB): a kernel copy whose memory
+  grew past this is not reused; `-cache` (128 MiB): the store's block cache;
+- `-log-level` (`info`).
+<!-- gohost/hostflags/hostflags.go:81-115; `skein run -h` at a2d2cae -->
+
+Stop the host with SIGINT or SIGTERM; a second signal exits at once.
+
+# Part 2: building another host
+
+Everything an instance's answers depend on is in the kernel and the wasm modules beside it. A host is
+wiring: a store, the one kernel call, the wallet, the chain, and whatever it serves on. The Go packages
+under `gohost/` are importable (`github.com/shruggr/skein/gohost/...`).
+
+## The contract
+
+For each arrival, the host:
+
+1. reads `kernel/code` of the instance and gets a kernel of that code;
+2. calls `skein_enter` with dag-cbor `{arrival, time}` over a view of the instance's store, answering
+   the kernel's questions as they come (store reads, the wallet, the chain, running app code), and
+   noting every read;
+3. gets back `{commit: {thread, batch?}}` or `{response}`;
+4. for a commit with a step, writes what the call put and the step **in one write, held to every read
+   the call made** (and the chain's half). If a read changed, it calls again with the same arrival and
+   the same time.
+
+In Go, that is `kernel.Kernel.Enter(st, in, given, peers)`, which answers `Entered` with the output, the
+reads, the chain's half and the writes. `kernel.Peers` is what the host answers mid-call:
+
+- `Wallet`: a BRC-100 request frame → a result frame, for the instance's key (skein's signer module
+  answers it: `gohost/signer` over `gohost/signerwasm`);
+- `ChainCheck`: `chain.check` (`gohost/chain` over `gohost/chainwasm`);
+- `BRC104`: signs the kernel's answers to BRC-104 requests (`gohost/auth` over `gohost/authwasm`);
+- `Source`: a read-only view of another source (the chain's records);
+- `Notify`: the kernel's log lines.
+
+A nil peer answers "this host has none": a call that needs it fails or is refused.
+<!-- gohost/kernel/kernel.go:11-50, :270-300 -->
+
+Then the host must also:
+
+- make a **due call** `{due: <thread>}` for every thread a written step made due: each write states
+  `kernel/thread/<T>` for each such thread;
+- deliver chain statuses to followers (`{answer: {from: "chain", …}}`) and, if it offers subscriptions,
+  facts to subscribers (`{answer: {from: "sub", …}}`);
+- make an instance with one `{image}` call (`gohost/boot` reads an image folder and makes it).
+
+Order is the host's to choose. Nothing the kernel answers depends on it, because every write is held
+to its reads.
+
+## What to reuse
+
+General wiring, useful to any host:
+
+- `kernel`, `engine` (wazero): the kernel call;
+- `store`, `store/pebble`: the store with held writes;
+- `boot`: making an instance from an image folder;
+- `chain`, `signer`, `fuel`, `auth`, `keys`, `dagcbor`;
+- the wasm modules: `kernelwasm`, `chainwasm`, `signerwasm`, `fuelwasm`, `authwasm`.
+
+Skein's host's own choices, which another host may do differently:
+
+- `pool` (ready kernel copies, a view pass then one writer job per step, one step per instance at a
+  time), `due`, `follow` (subscriptions), `chain/status`, `front` (HTTP), `tell` (the save stream its
+  services read), `host`, `hostflags`, `hostimage`, `chainimage`, `broadcast`, `headers`, `p2p`, and
+  `importer` (used by the overlay).
+
+Two settings a host built from these parts must give: `boot.Config.Kernel` (the kernel added to an image
+that carries none; without it such an image has no kernel), and `pool.Config.BRC104` (without it,
+answers to BRC-104 requests stand unsigned and the front answers `500 ERR_HOST`).
+<!-- gohost/boot/boot.go:66-77, :318-337; gohost/pool/pool.go:68-100 -->
+
+Today the services in `due`, `follow` and `chain/status` take a `*pool.Pool`, so they come with skein's
+host's own queue (README, "State of things").
