@@ -118,6 +118,12 @@ func shake(t testing.TB, p *Pool, h string, from *ec.PrivateKey) string {
 // requestId (base64), the signer's request_id. your: the session's nonce (shake).
 func brc104To(t testing.TB, from, to *ec.PrivateKey, your, path string, body []byte) (arrival, string) {
 	t.Helper()
+	return brc104Typed(t, from, to, your, path, "application/octet-stream", body)
+}
+
+// brc104Typed: brc104To with the body's content type.
+func brc104Typed(t testing.TB, from, to *ec.PrivateKey, your, path, ctype string, body []byte) (arrival, string) {
+	t.Helper()
 	ctx := context.Background()
 	rid := rand32(t)
 	nonce := base64.StdEncoding.EncodeToString(rand32(t))
@@ -125,7 +131,7 @@ func brc104To(t testing.TB, from, to *ec.PrivateKey, your, path string, body []b
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Content-Type", ctype)
 	data, err := authpayload.FromHTTPRequest(rid, req)
 	if err != nil {
 		t.Fatal(err)
@@ -145,7 +151,7 @@ func brc104To(t testing.TB, from, to *ec.PrivateKey, your, path string, body []b
 	r := base64.StdEncoding.EncodeToString(rid)
 	sig := map[string]any{"scheme": "brc104", "version": "0.1", "identityKey": from.PubKey().Compressed(), "nonce": nonce,
 		"yourNonce": your, "requestId": r, "signature": s.Signature.Serialize()}
-	payload := map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{"content-type": "application/octet-stream"}, "body": body}
+	payload := map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{"content-type": ctype}, "body": body}
 	return requestOf(map[string]any{"kind": "request", "payload": payload, "signature": sig}), r
 }
 
