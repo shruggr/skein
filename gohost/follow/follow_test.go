@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
 
@@ -26,6 +28,7 @@ import (
 	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/signed"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
 	"github.com/shruggr/skein/gohost/store/pebble"
@@ -915,7 +918,11 @@ var twoRows = []any{
 	map[string]any{"kind": "request", "path": "/follow", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
 	map[string]any{"kind": "request", "path": "/listen-follow", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "listen.listen.follow"},
 	map[string]any{"kind": "event", "name": "next/heard", "handler": "next.main.event"},
-	map[string]any{"kind": "event", "name": "next/heardno", "checks": []any{"next.main.reject"}, "handler": "next.main.event"},
+	// A delivery from an instance is passed in as a request to its route: request rows.
+	map[string]any{"kind": "request", "path": "/heard", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.event"},
+	map[string]any{"kind": "request", "path": "/heardno", "role": "anyone", "checks": []any{"next.main.reject"}, "handler": "next.main.event"},
+	map[string]any{"kind": "request", "path": "/heardu", "role": "user", "checks": []any{"next.main.pass"}, "handler": "next.main.event"},
+	map[string]any{"kind": "request", "path": "/listen-heard", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "listen.listen.heard"},
 	map[string]any{"kind": "event", "name": "listen/heard", "handler": "listen.listen.heard"},
 }
 
@@ -955,19 +962,19 @@ func TestTwoAppsEachTakeEveryVersionOnce(t *testing.T) {
 		follow := func(path, route string) {
 			w.commit("two", path, dagcbor.MustEncode(map[string]any{"source": "two", "fact": "next/ping", "route": route}))
 		}
-		follow("/follow", "next/heard")
-		follow("/listen-follow", "listen/heard")
+		follow("/follow", "/heard")
+		follow("/listen-follow", "/listen-heard")
 		w.quiet()
-		w.wantVersions("two", "next/heard", "two", "next/ping", 1)
-		w.wantVersions("two", "listen/heard", "two", "next/ping", 1)
+		w.wantVersions("two", "/heard", "two", "next/ping", 1)
+		w.wantVersions("two", "/listen-heard", "two", "next/ping", 1)
 		// Three more /ping requests, each its own body: the same request again is one thread
 		// (kernel-app stage 1), and the test wants three new versions.
 		for i := 0; i < 3; i++ {
 			w.commit("two", "/ping", []byte(fmt.Sprintf("p%d", i)))
 		}
 		w.quiet()
-		w.wantVersions("two", "next/heard", "two", "next/ping", 4)
-		w.wantVersions("two", "listen/heard", "two", "next/ping", 4)
+		w.wantVersions("two", "/heard", "two", "next/ping", 4)
+		w.wantVersions("two", "/listen-heard", "two", "next/ping", 4)
 		// A repeat: every save told again from the start of the index (the progress set back), each
 		// delivery refused as not newer; nothing more taken.
 		n := w.logLen("two")
@@ -980,8 +987,8 @@ func TestTwoAppsEachTakeEveryVersionOnce(t *testing.T) {
 		if w.logLen("two") != n {
 			t.Fatalf("a repeat logged %d entries", w.logLen("two")-n)
 		}
-		w.wantVersions("two", "next/heard", "two", "next/ping", 4)
-		w.wantVersions("two", "listen/heard", "two", "next/ping", 4)
+		w.wantVersions("two", "/heard", "two", "next/ping", 4)
+		w.wantVersions("two", "/listen-heard", "two", "next/ping", 4)
 	})
 }
 
@@ -1147,24 +1154,24 @@ func (w *world) followSrc(routes ...string) {
 func TestARefusedDeliveryIsNotOfferedAgain(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
-		w.followSrc("next/heard", "next/heardno")
+		w.followSrc("/heard", "/heardno")
 		putFact(t, s, "src", "next/ping", 1, map[string]any{"n": 1})
 		w.quiet()
-		if got := w.handedTo("x", "next/heardno"); fmt.Sprint(got) != fmt.Sprint([]string{"<> -", v8(1) + " ERR_NO"}) {
+		if got := w.handedTo("x", "/heardno"); fmt.Sprint(got) != fmt.Sprint([]string{"<> -", v8(1) + " ERR_NO"}) {
 			t.Fatalf("%v", got)
 		}
 		putFact(t, s, "src", "next/ping", 2, map[string]any{"n": 2})
 		w.quiet()
 		w.follower() // a restart: nothing is told again (every save handled)
 		w.quiet()
-		if got := w.handedTo("x", "next/heardno"); fmt.Sprint(got) != fmt.Sprint([]string{"<> -", v8(1) + " ERR_NO", v8(2) + " ERR_NO"}) {
+		if got := w.handedTo("x", "/heardno"); fmt.Sprint(got) != fmt.Sprint([]string{"<> -", v8(1) + " ERR_NO", v8(2) + " ERR_NO"}) {
 			t.Fatalf("%v", got)
 		}
-		if got := w.handedTo("x", "next/heard"); fmt.Sprint(got) != fmt.Sprint([]string{"<> -", v8(1), v8(2)}) {
+		if got := w.handedTo("x", "/heard"); fmt.Sprint(got) != fmt.Sprint([]string{"<> -", v8(1), v8(2)}) {
 			t.Fatalf("%v", got)
 		}
-		w.wantVersions("x", "next/heard", "src", "next/ping", 2)
-		if got := w.takenBy("x", "next/heardno", "src", "next/ping"); len(got) != 0 {
+		w.wantVersions("x", "/heard", "src", "next/ping", 2)
+		if got := w.takenBy("x", "/heardno", "src", "next/ping"); len(got) != 0 {
 			t.Fatalf("a refusing route took %x", got)
 		}
 		if n := w.hostErrors(); n != 0 {
@@ -1178,7 +1185,7 @@ func TestARefusedDeliveryIsNotOfferedAgain(t *testing.T) {
 func TestAHostFaultIsRetriedAndLandsOnce(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
-		w.followSrc("next/heard")
+		w.followSrc("/heard")
 		n := w.logLen("x")
 		w.s.arm("x", 0, 1)
 		putFact(t, s, "src", "next/ping", 1, map[string]any{"n": 1})
@@ -1186,10 +1193,10 @@ func TestAHostFaultIsRetriedAndLandsOnce(t *testing.T) {
 		if w.hostErrors() == 0 {
 			t.Fatal("the armed write did not fail")
 		}
-		if got := w.handedTo("x", "next/heard"); fmt.Sprint(got) != fmt.Sprint([]string{"<> -", v8(1)}) {
+		if got := w.handedTo("x", "/heard"); fmt.Sprint(got) != fmt.Sprint([]string{"<> -", v8(1)}) {
 			t.Fatalf("%v", got)
 		}
-		w.wantVersions("x", "next/heard", "src", "next/ping", 1)
+		w.wantVersions("x", "/heard", "src", "next/ping", 1)
 		if got := w.logLen("x"); got != n+1 {
 			t.Fatalf("log %d → %d, want one admitting step", n, got)
 		}
@@ -1201,7 +1208,7 @@ func TestAHostFaultIsRetriedAndLandsOnce(t *testing.T) {
 func TestAnOlderVersionGets409AndIsDone(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
-		w.followSrc("next/heard")
+		w.followSrc("/heard")
 		release := w.hold("x")
 		putFact(t, s, "src", "next/ping", 1, map[string]any{"n": 1})
 		eventually(t, "v1's delivery waiting on x's turn", func() bool {
@@ -1225,10 +1232,10 @@ func TestAnOlderVersionGets409AndIsDone(t *testing.T) {
 		if w.hostErrors() == 0 {
 			t.Fatal("the armed write did not fail")
 		}
-		if got := w.handedTo("x", "next/heard"); fmt.Sprint(got) != fmt.Sprint([]string{"<> -", v8(2), v8(1) + " ERR_NOT_NEWER"}) {
+		if got := w.handedTo("x", "/heard"); fmt.Sprint(got) != fmt.Sprint([]string{"<> -", v8(2), v8(1) + " ERR_NOT_NEWER"}) {
 			t.Fatalf("%v", got)
 		}
-		if got := w.takenBy("x", "next/heard", "src", "next/ping"); len(got) != 1 || hex.EncodeToString(got[0]) != v8(2) {
+		if got := w.takenBy("x", "/heard", "src", "next/ping"); len(got) != 1 || hex.EncodeToString(got[0]) != v8(2) {
 			t.Fatalf("taken %x", got)
 		}
 	})
@@ -1243,17 +1250,17 @@ func TestNoPathReadsTheSourceSet(t *testing.T) {
 		w.s.mu.Lock()
 		w.s.shut = "src"
 		w.s.mu.Unlock()
-		w.followSrc("next/heard")
+		w.followSrc("/heard")
 		putFact(t, s, "src", "next/ping", 1, map[string]any{"n": 1})
 		w.quiet()
-		w.wantVersions("x", "next/heard", "src", "next/ping", 1)
+		w.wantVersions("x", "/heard", "src", "next/ping", 1)
 		if n := w.s.opened.Load(); n != 0 {
 			t.Fatalf("the source's set was opened %d times", n)
 		}
 		// What was taken is the source's record: the taken read's cid is its block's.
 		hs, _ := mh.Sum(dagcbor.MustEncode(map[string]any{"n": 1}), mh.SHA2_256, -1)
 		want := cid.NewCidV1(cid.DagCBOR, hs)
-		taken := "kernel/taken/src/" + hex.EncodeToString([]byte("next/ping")) + "/" + hex.EncodeToString([]byte("next/heard"))
+		taken := "kernel/taken/src/" + hex.EncodeToString([]byte("next/ping")) + "/" + hex.EncodeToString([]byte("/heard"))
 		if err := w.p.View(w.ctx, "x", func(v store.View) error {
 			f, ok, err := store.Latest(v, taken)
 			if err != nil || !ok {
@@ -1278,20 +1285,66 @@ func TestNoPathReadsTheSourceSet(t *testing.T) {
 func TestStoppedSubscriberTakesEachVersionAtItsStart(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
-		w.followSrc("next/heard")
+		w.followSrc("/heard")
 		w.stop("x")
 		for v := uint64(1); v <= 3; v++ {
 			putFact(t, s, "src", "next/ping", v, map[string]any{"n": int64(v)})
 		}
 		w.quiet()
-		if got := w.handedTo("x", "next/heard"); fmt.Sprint(got) != "[<> -]" {
+		if got := w.handedTo("x", "/heard"); fmt.Sprint(got) != "[<> -]" {
 			t.Fatalf("delivered to a stopped instance: %v", got)
 		}
 		w.start("x")
 		w.quiet()
-		if got := w.handedTo("x", "next/heard"); fmt.Sprint(got) != fmt.Sprint([]string{"<> -", v8(1), v8(2), v8(3)}) {
+		if got := w.handedTo("x", "/heard"); fmt.Sprint(got) != fmt.Sprint([]string{"<> -", v8(1), v8(2), v8(3)}) {
 			t.Fatalf("%v", got)
 		}
-		w.wantVersions("x", "next/heard", "src", "next/ping", 3)
+		w.wantVersions("x", "/heard", "src", "next/ping", 3)
+	})
+}
+
+// signedRecord: a request record signed by k under the `signed` scheme, addressed to recipient.
+func signedRecord(t *testing.T, k *ec.PrivateKey, recipient []byte, body string) map[string]any {
+	t.Helper()
+	w, err := wallet.NewCompletedProtoWallet(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := map[string]any{"method": "POST", "path": "/messagebox/sendMessage", "query": "", "headers": map[string]any{}, "body": []byte(body)}
+	sig, err := signed.Signature(context.Background(), w, recipient, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[string]any{"kind": "request", "payload": payload, "signature": sig}
+}
+
+// A delivery meets the request door, end to end: src's facts are request records or plain data;
+// x's route /heardu names role `user`. A record signed and addressed to x is taken (its signer
+// proven by the kernel); one addressed to another key is refused by `signed`'s own rule (401); plain
+// data has no proven sender (401); the first record again is the replay key's 409. Each refusal is
+// answered once and never offered again (not after a restart either).
+func TestADeliveryMeetsTheRequestDoor(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		w.followSrc("/heardu")
+		k, _ := ec.PrivateKeyFromBytes(bytes.Repeat([]byte{0x33}, 32))
+		mine := signedRecord(t, k, fixture.Identity, "hello")
+		putFact(t, s, "src", "next/ping", 1, mine)
+		putFact(t, s, "src", "next/ping", 2, signedRecord(t, k, k.PubKey().Compressed(), "elsewhere"))
+		putFact(t, s, "src", "next/ping", 3, map[string]any{"text": "plain"})
+		putFact(t, s, "src", "next/ping", 4, mine)
+		w.quiet()
+		w.follower()
+		w.quiet()
+		want := []string{"<> -", v8(1), v8(2) + " ERR_AUTH_FAILED", v8(3) + " ERR_UNAUTHORIZED", v8(4) + " ERR_REPLAYED"}
+		if got := w.handedTo("x", "/heardu"); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("%v, want %v", got, want)
+		}
+		if got := w.takenBy("x", "/heardu", "src", "next/ping"); len(got) != 1 || hex.EncodeToString(got[0]) != v8(1) {
+			t.Fatalf("taken %x", got)
+		}
+		if n := w.hostErrors(); n != 0 {
+			t.Fatalf("%d host errors", n)
+		}
 	})
 }

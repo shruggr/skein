@@ -16,8 +16,12 @@ door.zig) or its CONTENT is proven (its row's checks: the kernel's `kernel.beef`
 host's chain; a proof check). ONE KERNEL CALL (plan-ka-stage5): `skein_enter(store, {arrival,
 time})` — the arrival a request `{request: {record, base}}`, a due call `{due: <thread>}`, an answer
 `{answer: {from: "chain" | "sub", name, body}}` (the chain's status for a followed transaction; a
-delivery of a subscribed fact: from an instance the fact itself, body `{route, version, record}`; from
-the chain area `{route}`, the kernel reading the chain's fact), or an image `{image: <the boot input>}` — answers `{commit: {thread,
+delivery of a subscribed fact: from an instance the fact itself, body `{route, version, record}`,
+passed in AS A REQUEST TO `route` (a request row): after bookkeeping that proves nothing (the route
+subscribed, 403; the version newer than the one it took, 409) it meets the door a request meets — a
+fact that is a signed request record is admitted once and its signature verified here (`signed`: only
+what is addressed to this instance), anything else has no proven sender; the row's role; its checks;
+from the chain area `{route}` to an event row, the kernel reading the chain's fact), or an image `{image: <the boot input>}` — answers `{commit: {thread,
 batch?}}` (`batch`: the ONE step the call built; none: the thread followed, e.g. the same request's
 thread there already) or `{response: {status, type, headers, body}}` (a read row's answer, a
 refusal — its JSON body `{"status":"error","code","description"}` rendered by the kernel — a due

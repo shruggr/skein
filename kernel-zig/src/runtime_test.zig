@@ -1630,12 +1630,17 @@ fn signedBy(a: std.mem.Allocator, k: Key, path: []const u8, body: []const u8, no
 
 /// A request signed by `k` under the `signed` scheme over the payload `p` as it is.
 fn signedOver(a: std.mem.Allocator, k: Key, p: Value, nonce: []const u8) !Value {
-    const pre = try doorm.signedPreimage(a, &k.public, &kk().instance.public, nonce, p);
+    return signedOverTo(a, k, &kk().instance.public, p, nonce);
+}
+
+/// The same, addressed to `recipient`.
+fn signedOverTo(a: std.mem.Allocator, k: Key, recipient: []const u8, p: Value, nonce: []const u8) !Value {
+    const pre = try doorm.signedPreimage(a, &k.public, recipient, nonce, p);
     const der = try k.signAnyone(a, doorm.MESSAGE_PROTOCOL, doorm.MESSAGE_KEY_ID, pre);
     var sig = cbor.MapBuilder.init(a);
     try sig.put("scheme", cbor.string("signed"));
     try sig.put("sender", .{ .bytes = try a.dupe(u8, &k.public) });
-    try sig.put("recipient", .{ .bytes = &kk().instance.public });
+    try sig.put("recipient", .{ .bytes = recipient });
     try sig.put("nonce", .{ .bytes = nonce });
     try sig.put("signature", .{ .bytes = der });
     var m = cbor.MapBuilder.init(a);
@@ -5149,6 +5154,12 @@ fn readRows(a: std.mem.Allocator) ![]const Value {
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/follow") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/heard") }, .{ "handler", S("next.main.event") } }),
         try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/heardno") }, .{ "checks", try strs(a, &.{"next.main.reject"}) }, .{ "handler", S("next.main.event") } }),
+        // A delivery from an instance is passed in as a request to its route: request rows.
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/heard") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.event") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/heard2") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.event") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/heardno") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.reject"}) }, .{ "handler", S("next.main.event") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/heardu") }, .{ "role", S("user") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.event") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/hearda") }, .{ "role", S("next.admin") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.event") } }),
     });
     return rs.items;
 }
@@ -5963,13 +5974,13 @@ test "a delivery from another instance: the fact arrives whole — not subscribe
     _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "", "dp1"));
     // Not subscribed: 403, nothing written.
     const tip0 = try w.tip();
-    try refusedAs(try w.enter(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", null)), 403, "ERR_NOT_SUBSCRIBED");
+    try refusedAs(try w.enter(try deliveryOf(w, r.peer, "/heard", "peer", "next/ping", null)), 403, "ERR_NOT_SUBSCRIBED");
     try testing.expectEqualSlices(u8, tip0, try w.tip());
-    try follow(w, "peer", "next/ping", "next/heard", "dfp1");
+    try follow(w, "peer", "next/ping", "/heard", "dfp1");
     // Version 1, delivered: taken; what was taken is what arrived.
     const h1 = try handed(a, r.peer, "next/ping", null);
     try testing.expectEqual(@as(usize, 16), h1.version.len); // tick ‖ i
-    const c1 = try w.enter(try deliveryArrival(w, "next/heard", "peer", "next/ping", h1.version, h1.record));
+    const c1 = try w.enter(try deliveryArrival(w, "/heard", "peer", "next/ping", h1.version, h1.record));
     try testing.expect(c1 == .ready);
     const rd = try c1.ready.block(a, Value.cidOf((try c1.ready.door(a)).get("read")).?);
     try testing.expectEqualStrings("peer", rd.get("source").?.string);
@@ -5983,7 +5994,7 @@ test "a delivery from another instance: the fact arrives whole — not subscribe
     try testing.expect(try w.store().has(h1.cid));
     // The arrival is the package itself: no `received` (no check rewrote it).
     try testing.expect(d1.get("received") == null);
-    const tk1 = (try takenOf(a, w.store(), "peer", "next/ping", "next/heard")).?;
+    const tk1 = (try takenOf(a, w.store(), "peer", "next/ping", "/heard")).?;
     try testing.expectEqualSlices(u8, h1.version, tk1.version);
     // The handler: handed the package {source, name, version, cid, record}.
     const pkg = try cbor.decode(a, (try w.fileAt("next/event/v")).?);
@@ -5992,27 +6003,27 @@ test "a delivery from another instance: the fact arrives whole — not subscribe
     try testing.expectEqualSlices(u8, try cbor.encode(a, h1.record), try cbor.encode(a, pkg.get("record").?));
     // The same version again: 409, nothing written.
     const tip1 = try w.tip();
-    try refusedAs(try w.enter(try deliveryArrival(w, "next/heard", "peer", "next/ping", h1.version, h1.record)), 409, "ERR_NOT_NEWER");
+    try refusedAs(try w.enter(try deliveryArrival(w, "/heard", "peer", "next/ping", h1.version, h1.record)), 409, "ERR_NOT_NEWER");
     try testing.expectEqualSlices(u8, tip1, try w.tip());
     // Versions 2 and 3 of the peer's fact; 3 delivered first (taken), then 2: older than the one taken, 409.
     _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "x", "dp2"));
     _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "y", "dp3"));
-    try land(w, try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", 2));
-    try refusedAs(try w.enter(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", 1)), 409, "ERR_NOT_NEWER");
-    try testing.expectEqualSlices(u8, (try handed(a, r.peer, "next/ping", 2)).version, (try takenOf(a, w.store(), "peer", "next/ping", "next/heard")).?.version);
+    try land(w, try deliveryOf(w, r.peer, "/heard", "peer", "next/ping", 2));
+    try refusedAs(try w.enter(try deliveryOf(w, r.peer, "/heard", "peer", "next/ping", 1)), 409, "ERR_NOT_NEWER");
+    try testing.expectEqualSlices(u8, (try handed(a, r.peer, "next/ping", 2)).version, (try takenOf(a, w.store(), "peer", "next/ping", "/heard")).?.version);
     // A route whose check refuses: nothing written, its taken mark unchanged; the next change is
     // checked on its own (here refused again by the same check: it refuses every firing).
-    try follow(w, "peer", "next/ping", "next/heardno", "dfp2");
+    try follow(w, "peer", "next/ping", "/heardno", "dfp2");
     const tip3 = try w.tip();
-    try refusedAs(try w.enter(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", 2)), 409, "ERR_NOT_NEWER");
-    try refusedAs(try w.enter(try deliveryOf(w, r.peer, "next/heardno", "peer", "next/ping", 2)), 418, "ERR_NO");
+    try refusedAs(try w.enter(try deliveryOf(w, r.peer, "/heard", "peer", "next/ping", 2)), 409, "ERR_NOT_NEWER");
+    try refusedAs(try w.enter(try deliveryOf(w, r.peer, "/heardno", "peer", "next/ping", 2)), 418, "ERR_NO");
     try testing.expectEqualSlices(u8, tip3, try w.tip());
-    try testing.expect((try takenOf(a, w.store(), "peer", "next/ping", "next/heardno")) == null);
+    try testing.expect((try takenOf(a, w.store(), "peer", "next/ping", "/heardno")) == null);
     // Nothing of the source is read: `peer` is no source this world's host serves (ReadWorld); every
     // version above was taken from its arrival alone.
     _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "z", "dp4"));
-    try land(w, try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", null));
-    try testing.expectEqualSlices(u8, (try handed(a, r.peer, "next/ping", null)).version, (try takenOf(a, w.store(), "peer", "next/ping", "next/heard")).?.version);
+    try land(w, try deliveryOf(w, r.peer, "/heard", "peer", "next/ping", null));
+    try testing.expectEqualSlices(u8, (try handed(a, r.peer, "next/ping", null)).version, (try takenOf(a, w.store(), "peer", "next/ping", "/heard")).?.version);
 }
 
 test "a delivery from another instance, two writers sharing no queue: v1 and v2 passed at one state — v2's write lands first, v1's write is refused on its read of kernel/taken/… and its rerun answers 409 (v1 never taken); v1 first, v2's rerun takes v2; the same version twice: one lands, the other's rerun 409; an ending statement landing between a delivery's pass and its write: the rerun answers 403" {
@@ -6024,12 +6035,12 @@ test "a delivery from another instance, two writers sharing no queue: v1 and v2 
     defer kb.close();
     const ha = w.host();
     const hb = kb.host();
-    const taken = try logm.takenFactName(a, "peer", "next/ping", "next/heard");
-    try follow(w, "peer", "next/ping", "next/heard", "rw0");
+    const taken = try logm.takenFactName(a, "peer", "next/ping", "/heard");
+    try follow(w, "peer", "next/ping", "/heard", "rw0");
     for ([_][]const u8{ "a", "b", "c", "d", "e" }, 0..) |b, i| _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", b, try std.fmt.allocPrint(a, "rwp{d}", .{i})));
     // Round 1: v1 on A, v2 on B, both passed at one state; B's write first, then A's.
-    var p1 = try ha.pass(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", 0));
-    var p2 = try hb.pass(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", 1));
+    var p1 = try ha.pass(try deliveryOf(w, r.peer, "/heard", "peer", "next/ping", 0));
+    var p2 = try hb.pass(try deliveryOf(w, r.peer, "/heard", "peer", "next/ping", 1));
     try testing.expect(p1.out == .commit and p1.out.commit.step != null);
     try testing.expect(p2.out == .commit and p2.out.commit.step != null);
     try testing.expect(holdsOn(p1, taken) and holdsOn(p2, taken));
@@ -6038,17 +6049,17 @@ test "a delivery from another instance, two writers sharing no queue: v1 and v2 
     try testing.expectEqual(@as(usize, 1), try ha.write(&p1));
     try refusedAs(try checkedOf(a, p1), 409, "ERR_NOT_NEWER");
     try after2.same(&w.mem);
-    try testing.expectEqualSlices(u8, (try handed(a, r.peer, "next/ping", 1)).version, (try takenOf(a, w.store(), "peer", "next/ping", "next/heard")).?.version);
+    try testing.expectEqualSlices(u8, (try handed(a, r.peer, "next/ping", 1)).version, (try takenOf(a, w.store(), "peer", "next/ping", "/heard")).?.version);
     // Round 2: v3 on A, v4 on B; A's write first: B's write refused on its taken read, its rerun takes v4.
-    var p3 = try ha.pass(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", 2));
-    var p4 = try hb.pass(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", 3));
+    var p3 = try ha.pass(try deliveryOf(w, r.peer, "/heard", "peer", "next/ping", 2));
+    var p4 = try hb.pass(try deliveryOf(w, r.peer, "/heard", "peer", "next/ping", 3));
     try testing.expectEqual(@as(usize, 0), try ha.write(&p3));
     try testing.expectEqual(@as(usize, 1), try hb.write(&p4));
     try testing.expect(p4.out == .commit and p4.out.commit.step != null);
-    try testing.expectEqualSlices(u8, (try handed(a, r.peer, "next/ping", 3)).version, (try takenOf(a, w.store(), "peer", "next/ping", "next/heard")).?.version);
+    try testing.expectEqualSlices(u8, (try handed(a, r.peer, "next/ping", 3)).version, (try takenOf(a, w.store(), "peer", "next/ping", "/heard")).?.version);
     // Round 3: v5 twice, on A and on B; one lands, the other's rerun answers 409.
-    var p5a = try ha.pass(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", 4));
-    var p5b = try hb.pass(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", 4));
+    var p5a = try ha.pass(try deliveryOf(w, r.peer, "/heard", "peer", "next/ping", 4));
+    var p5b = try hb.pass(try deliveryOf(w, r.peer, "/heard", "peer", "next/ping", 4));
     try testing.expectEqual(@as(usize, 0), try ha.write(&p5a));
     const after5 = Saved.of(&w.mem);
     try testing.expectEqual(@as(usize, 1), try hb.write(&p5b));
@@ -6057,13 +6068,131 @@ test "a delivery from another instance, two writers sharing no queue: v1 and v2 
     try testing.expectEqual(@as(usize, 4), (try w.store().events(a, .{ .name = taken })).len);
     // Round 4: a delivery passed on B; the route's subscription ended on A before B's write: B's rerun 403.
     _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "f", "rwp9"));
-    var p6 = try hb.pass(try deliveryOf(w, r.peer, "next/heard", "peer", "next/ping", null));
+    var p6 = try hb.pass(try deliveryOf(w, r.peer, "/heard", "peer", "next/ping", null));
     try testing.expect(p6.out == .commit and p6.out.commit.step != null);
-    try followAs(w, "peer", "next/ping", "next/heard", true, "rw1");
+    try followAs(w, "peer", "next/ping", "/heard", true, "rw1");
     const ended = Saved.of(&w.mem);
     try testing.expectEqual(@as(usize, 1), try hb.write(&p6));
     try refusedAs(try checkedOf(a, p6), 403, "ERR_NOT_SUBSCRIBED");
     try ended.same(&w.mem);
+}
+
+// ---------------------------------------------------------------- a delivery meets the request door
+//
+// A fact delivered from another instance is passed in as a request to the subscriber's route (a
+// request row): after the bookkeeping (subscribed, newer than taken: they prove nothing), THE DOOR a
+// request meets — a fact that is a signed request record is admitted once (its replay key) and its
+// signature verified by the kernel (`signed`: only what is addressed to this instance's key);
+// anything else has no proven sender — then the row's role, then its checks. What passes today: a
+// signed request record addressed to this instance, at a row whose role its signer holds; an
+// unsigned fact (plain data) only at a row whose role is `anyone`, judged by that row's checks.
+
+/// A delivery of `record` at `version` (8 bytes, n) of the peer's fact next/msg to `route`.
+fn msgDelivery(w: *World, route: []const u8, n: u64, record: Value) !Value {
+    return deliveryArrival(w, route, "peer", "next/msg", try be8(w.a(), n), record);
+}
+
+test "a delivery meets the request door: (i) a signed request record addressed to this instance at a `user` row with a check — admitted, its signer the door's principal, its replay key stated; (ii) at a row whose role the signer lacks — 403 by the gate; (iii) an unsigned plain fact at an `anyone` row — admitted (no principal), and refused by a row's check; (iv) at a `user` row — 401; (v) signed but addressed to another key — 401 by `signed`'s own rule; (vi) the same signed record again — the replay key's 409, at the same route and another; a read row is no delivery's row (404); each refusal writes nothing" {
+    var r = try ReadWorld.init();
+    defer r.deinit();
+    const w = r.w;
+    const a = w.a();
+    for ([_][]const u8{ "/heard", "/heard2", "/heardno", "/heardu", "/hearda", "/srcread" }, 0..) |route, i|
+        try follow(w, "peer", "next/msg", route, try std.fmt.allocPrint(a, "md{d}", .{i}));
+    const signed = try signedBy(a, kk().stranger, "/messagebox/sendMessage", "hello", "msg1");
+    const data = try row(a, &.{.{ "text", S("hello") }});
+    const nothing = struct {
+        fn refusedNothing(ww: *World, in: Value, status: i128, code: []const u8) !void {
+            const tip = try ww.tip();
+            try refusedAs(try ww.enter(in), status, code);
+            try testing.expectEqualSlices(u8, tip, try ww.tip());
+        }
+    }.refusedNothing;
+    // (i) Signed, addressed here, at /heardu (role user, a check): admitted.
+    const c = try w.enter(try msgDelivery(w, "/heardu", 1, signed));
+    try testing.expect(c == .ready);
+    const o = try w.commit(c.ready);
+    try testing.expect(o == .committed);
+    const d = try admDoor(w.store(), a, o.committed.admitted);
+    try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf(d.get("principal")).?);
+    try testing.expectEqualStrings("signed", d.get("scheme").?.string);
+    const uk = Value.cidOf(d.get("unique")).?;
+    try testing.expectEqualSlices(u8, (try doorm.replayKey(a, signed)).?, uk);
+    try testing.expect((try w.store().events(a, .{ .name = try logm.uniqueFactName(a, uk) })).len == 1);
+    try testing.expectEqualSlices(u8, try be8(a, 1), (try takenOf(a, w.store(), "peer", "next/msg", "/heardu")).?.version);
+    // (ii) Signed by the same sender (another message), at /hearda (role next.admin, not held): 403.
+    const signed2 = try signedBy(a, kk().stranger, "/messagebox/sendMessage", "again", "msg2");
+    try nothing(w, try msgDelivery(w, "/hearda", 1, signed2), 403, "ERR_FORBIDDEN");
+    try testing.expect((try takenOf(a, w.store(), "peer", "next/msg", "/hearda")) == null);
+    // (iii) Unsigned plain data at /heard (anyone, a passing check): admitted, no principal; at
+    // /heardno (anyone, a refusing check): refused by the check.
+    const p = try w.enter(try msgDelivery(w, "/heard", 1, data));
+    try testing.expect(p == .ready);
+    const po = try w.commit(p.ready);
+    const pd = try admDoor(w.store(), a, po.committed.admitted);
+    try testing.expect(pd.get("principal") == null and pd.get("unique") == null);
+    try nothing(w, try msgDelivery(w, "/heardno", 1, data), 418, "ERR_NO");
+    // (iv) Unsigned at /heardu (user): no proven sender, 401 — a request record unsigned the same.
+    try nothing(w, try msgDelivery(w, "/heardu", 2, data), 401, "ERR_UNAUTHORIZED");
+    try nothing(w, try msgDelivery(w, "/heardu", 2, try plain(a, "/messagebox/sendMessage", "x")), 401, "ERR_UNAUTHORIZED");
+    // (v) Signed by the stranger but addressed to another key: `signed` refuses it, 401.
+    const elsewhere = try signedOverTo(a, kk().stranger, &kk().admin.public, try payload(a, "/messagebox/sendMessage", "hi"), "msg3");
+    const ev = try w.enter(try msgDelivery(w, "/heardu", 2, elsewhere));
+    try refusedAs(ev, 401, "ERR_AUTH_FAILED");
+    try testing.expectEqualStrings("signed: the request is addressed to another key", ev.refused.reason);
+    // (vi) The signed record of (i) again: as a newer version at /heardu, and at /heard2 — the replay
+    // key's 409; the same version at /heardu — the taken mark's 409, before the door.
+    try nothing(w, try msgDelivery(w, "/heardu", 3, signed), 409, "ERR_REPLAYED");
+    try nothing(w, try msgDelivery(w, "/heard2", 1, signed), 409, "ERR_REPLAYED");
+    try nothing(w, try msgDelivery(w, "/heardu", 1, signed), 409, "ERR_NOT_NEWER");
+    // A read row (and no row) is no delivery's row: 404.
+    try nothing(w, try msgDelivery(w, "/srcread", 1, data), 404, "ERR_NOT_FOUND");
+    try nothing(w, try msgDelivery(w, "/nowhere", 1, data), 404, "ERR_NOT_FOUND");
+    // A request record the kept form refuses is no request record: no proven sender (401 at user).
+    var bad = cbor.MapBuilder.init(a);
+    for (signed.map) |e| try bad.put(e.key, e.value);
+    var pl = cbor.MapBuilder.init(a);
+    for (signed.get("payload").?.map) |e| try pl.put(e.key, if (std.mem.eql(u8, e.key, "headers")) try row(a, &.{.{ "x-bsv-auth-nonce", S("n") }}) else e.value);
+    try bad.put("payload", pl.value());
+    if (logm.isRequest(bad.value())) switch (try logm.keptRequest(a, bad.value())) {
+        .bad => try nothing(w, try msgDelivery(w, "/heardu", 4, bad.value()), 401, "ERR_UNAUTHORIZED"),
+        .ok => {},
+    };
+}
+
+test "a delivery's door from two writers sharing no queue: the signer's role revoked between the pass and its write — the write is refused on the grant it read and the rerun answers 403; one signed record at two routes passed at one state — one lands, the other's rerun answers the replay key's 409" {
+    var r = try ReadWorld.init();
+    defer r.deinit();
+    const w = r.w;
+    const a = w.a();
+    var kb = try Kern.writer(try Kern.fresh(), w);
+    defer kb.close();
+    const ha = w.host();
+    const hb = kb.host();
+    for ([_][]const u8{ "/hearda", "/heard", "/heard2" }, 0..) |route, i|
+        try follow(w, "peer", "next/msg", route, try std.fmt.allocPrint(a, "dr{d}", .{i}));
+    try testing.expect(try grantRoleBy(w, kk().root, "add", "next.admin", &kk().stranger.public, "drg1"));
+    // Round 1: B passes the delivery (the gate reads the grant); A removes the grant; B's write.
+    const s1 = try signedBy(a, kk().stranger, "/messagebox/sendMessage", "one", "drm1");
+    var pb = try hb.pass(try msgDelivery(w, "/hearda", 1, s1));
+    try testing.expect(pb.out == .commit and pb.out.commit.step != null);
+    try testing.expect(try grantRoleBy(w, kk().root, "remove", "next.admin", &kk().stranger.public, "drg2"));
+    const removed = Saved.of(&w.mem);
+    try testing.expectEqual(@as(usize, 1), try hb.write(&pb));
+    try refusedAs(try checkedOf(a, pb), 403, "ERR_FORBIDDEN");
+    try removed.same(&w.mem);
+    // Round 2: one signed record at /heard on A and at /heard2 on B, both passed at one state.
+    const s2 = try signedBy(a, kk().stranger, "/messagebox/sendMessage", "two", "drm2");
+    var qa = try ha.pass(try msgDelivery(w, "/heard", 1, s2));
+    var qb = try hb.pass(try msgDelivery(w, "/heard2", 1, s2));
+    try testing.expect(qa.out == .commit and qa.out.commit.step != null);
+    try testing.expect(qb.out == .commit and qb.out.commit.step != null);
+    try testing.expectEqual(@as(usize, 0), try ha.write(&qa));
+    const landed = Saved.of(&w.mem);
+    try testing.expectEqual(@as(usize, 1), try hb.write(&qb));
+    try refusedAs(try checkedOf(a, qb), 409, "ERR_REPLAYED");
+    try landed.same(&w.mem);
+    try testing.expect((try takenOf(a, w.store(), "peer", "next/msg", "/heard2")) == null);
 }
 
 test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, a subscription's arrival that is not {from: \"sub\", name: kernel/srv/sub/<source>/<fact>, body: {route}} (source chain) or body {route, version, record} (an instance); FORMAT 31 written" {

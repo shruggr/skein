@@ -25,10 +25,14 @@
 // {answer: {from: "sub", name: "kernel/srv/sub/<source>/<fact>", body: {route, version, record}}},
 // the version and record read here, on the host's side, from the source's set — THAT save's version
 // (each change is delivered once, when it happens; a statement's delivery: the latest). One call and
-// its write in a job of its own (pool.Writer.Enter). The kernel takes it when the route is subscribed
-// and the version is newer than the one the route took last (its `taken` mark); the route's checks
-// judge the content. AN ANSWER ENDS IT — taken, or any refusal (409 not newer, 403, a check's): an
-// actual rejection is terminal, as a web request's; nothing is offered again. Nothing to hand (the
+// its write in a job of its own (pool.Writer.Enter). The kernel passes it in AS A REQUEST TO THE
+// ROUTE (a request row): after bookkeeping that proves nothing (the route subscribed, 403; the version
+// newer than the one it took last, its `taken` mark, 409), it meets the door a request meets — a fact
+// that is a signed request record is admitted once and its signature verified by the kernel
+// (`signed`: only what is addressed to that instance); anything else has no proven sender — then the
+// row's role, then its checks (scheduler.zig enterSub, doorOf). Nothing is signed at delivery: a
+// signature is part of the fact as it was stated. AN ANSWER ENDS IT — taken, or any refusal (409, 403,
+// 401, a check's): an actual rejection is terminal, as a web request's; nothing is offered again. Nothing to hand (the
 // source holds no such version, or its record is no dag-cbor record) ends it too.
 //
 // A DELIVERY FROM THE CHAIN AREA (source `chain`) is the `sub` answer {…, body: {route}}: the host's

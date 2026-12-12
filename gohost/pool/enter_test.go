@@ -611,20 +611,20 @@ func TestBufferDropped(t *testing.T) {
 
 // ------------------------------------------------------------------ race (e): a ping's version
 
-// pingRows: the test rows, /follow (next.wasm: states the subscription its body names) and the event
-// row next/heard (a ping's route).
+// pingRows: the test rows, /follow (next.wasm: states the subscription its body names) and the
+// request row /heard (a delivery's route: a delivery is passed in as a request to it).
 var pingRows = append(append([]any{}, rows...),
 	map[string]any{"kind": "request", "path": "/follow", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
-	map[string]any{"kind": "event", "name": "next/heard", "handler": "next.main.event"},
+	map[string]any{"kind": "request", "path": "/heard", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.event"},
 )
 
 // following: instance h of pingRows, next/ping stated once (version 1), and h following its own
-// next/ping with the route next/heard (/follow's step stated the subscription).
+// next/ping with the route /heard (/follow's step stated the subscription).
 func following(t testing.TB, p *Pool, h string) {
 	t.Helper()
 	makeInstanceWith(t, p, h, pingRows)
 	commit(t, p, h, "/ping")
-	body := dagcbor.MustEncode(map[string]any{"source": h, "fact": "next/ping", "route": "next/heard"})
+	body := dagcbor.MustEncode(map[string]any{"source": h, "fact": "next/ping", "route": "/heard"})
 	if c, err := enter(t, p, h, request("/follow", body)); err != nil || !committed(c) {
 		t.Fatalf("/follow: %+v %v", c, err)
 	}
@@ -634,7 +634,7 @@ func following(t testing.TB, p *Pool, h string) {
 }
 
 // deliveryOf: the delivery of h's next/ping, its version nth (from 0; -1 the latest), to h's route
-// next/heard — the `sub` answer {from: "sub", name: "kernel/srv/sub/<h>/next/ping", body: {route,
+// /heard — the `sub` answer {from: "sub", name: "kernel/srv/sub/<h>/next/ping", body: {route,
 // version, record}}, the version and record read from h's set on the host's side, as follow hands it.
 func deliveryOf(t testing.TB, s store.Engine, h string, nth int) arrival {
 	t.Helper()
@@ -659,7 +659,7 @@ func deliveryOf(t testing.TB, s store.Engine, h string, nth int) arrival {
 	if err != nil || !ok {
 		t.Fatalf("the record: %v %v", ok, err)
 	}
-	body := map[string]any{"route": "next/heard", "version": bytes.Clone(rows[nth].Key[len(p):]), "record": dagcbor.Raw(b)}
+	body := map[string]any{"route": "/heard", "version": bytes.Clone(rows[nth].Key[len(p):]), "record": dagcbor.Raw(b)}
 	return arrival{map[string]any{"answer": map[string]any{"from": "sub", "name": "kernel/srv/sub/" + h + "/next/ping", "body": body}}, tick()}
 }
 
@@ -669,7 +669,7 @@ func takenFact(source, fact, route string) string {
 	return "kernel/taken/" + source + "/" + hex.EncodeToString([]byte(fact)) + "/" + hex.EncodeToString([]byte(route))
 }
 
-// Race (e) for a delivery (plan-ka-no-cross-read): instance a's route next/heard (a follows its own
+// Race (e) for a delivery (plan-ka-no-cross-read): instance a's route /heard (a follows its own
 // next/ping) handed versions of the fact, each pass on its own writer below the queue (two writers
 // sharing no queue), both passes made at one state. THE INTERLEAVING: pass on wa, pass on wb, wa's
 // write lands (it takes its version), then wb's write: refused — the route's taken mark
@@ -685,7 +685,7 @@ func TestPingRacing(t *testing.T) {
 			ws := &watched{Engine: s}
 			p, _ := newPool(t, e, ws, Config{})
 			following(t, p, "a")
-			taken := takenFact("a", "next/ping", "next/heard")
+			taken := takenFact("a", "next/ping", "/heard")
 			race := func(name string, nx, ny int, want func(c Entered) bool) {
 				t.Helper()
 				x, y := deliveryOf(t, s, "a", nx), deliveryOf(t, s, "a", ny)

@@ -440,6 +440,9 @@ pub const Runtime = struct {
         principal: ?[]const u8 = null,
         /// The scheme the request's signature was verified under (with `principal`).
         scheme: ?[]const u8 = null,
+        /// The replay key a signed request record is admitted once by (the door's: doorOf), written as
+        /// the admitting step's `door.unique` and `kernel/unique/<key>`; null: no signature.
+        unique: ?[]const u8 = null,
         /// An event's name (the route): its firing's.
         name: ?[]const u8 = null,
         /// What each check of the row passed on, in row order (a kernel check's: null): the
@@ -553,7 +556,7 @@ pub const Runtime = struct {
     /// (`from`), the latest that names `route` = the arrival's name is a live one (log.zig subOf) —
     /// else 403 ERR_NOT_SUBSCRIBED (none, or that one ends the route). Null: live.
     fn subscribed(a: std.mem.Allocator, store: Store, row: dispatch.Row, route: []const u8, d: Delivery) !?Refusal {
-        const app = (dispatch.fnRef(row.handler) orelse return refusal(500, "ERR_CHECK", "the event row names no handler of an app")).app;
+        const app = (dispatch.fnRef(row.handler) orelse return refusal(500, "ERR_CHECK", "the route's row names no handler of an app")).app;
         const sub = try logm.subFactName(a, d.source, d.fact);
         var live: ?bool = null;
         for (try store.events(a, .{ .name = sub })) |r| {
@@ -706,31 +709,13 @@ pub const Runtime = struct {
         };
         const rows = try dispatch.current(a, store, null);
         const rc = try cbor.cidOfValue(a, rec);
-        var principal: ?[]const u8 = null;
-        var scheme: ?[]const u8 = null;
-        if (logm.isSigned(rec)) {
-            // WP-K12: a signed request admitted already — keyed on what its signature covers
-            // (door.zig replayKey), so a re-encoded copy is the same request: refused (its
-            // `kernel/unique/<key>`; the read is the write's condition: a copy admitted between this
-            // call and its write refuses the write, and the call again answers this).
-            const uk = (try doorm.replayKey(a, rec)) orelse rc;
-            if (try program.latestRecord(a, store, try logm.uniqueFactName(a, uk), null)) |_| return refused(a, refusal(409, "ERR_REPLAYED", "this signed request is admitted already (a request signed once is admitted once)"));
-            const w: ?doorm.Signer = if (rt.peers.wallet) |f| .{ .ctx = rt.peers.ctx, .call = f } else null;
-            switch (try doorm.verify(a, w, g.identity, rec)) {
-                .refused => |x| return refused(a, .{ .status = x.status, .code = x.code, .reason = x.reason }),
-                .ok => |x| {
-                    principal = x.principal;
-                    scheme = x.scheme;
-                },
-            }
-        }
-        const path = routeOf(signed_path, base).?;
-        const row = dispatch.forPath(rows, path) orelse return refused(a, refusal(404, "ERR_NOT_FOUND", "no row for this path"));
-        switch (try grants.gate(a, store, row.role.?, principal)) {
-            .pass => {},
-            .no_principal => return refused(a, refusal(401, "ERR_UNAUTHORIZED", try std.fmt.allocPrint(a, "{s} names role {s}: the request names no proven sender (sign it)", .{ row.key, row.role.? }))),
-            .not_granted => return refused(a, refusal(403, "ERR_FORBIDDEN", try std.fmt.allocPrint(a, "{s} names role {s}, which the sender does not hold", .{ row.key, row.role.? }))),
-        }
+        const d = switch (try rt.doorOf(a, g, rec, rows, routeOf(signed_path, base).?)) {
+            .refused => |x| return refused(a, x),
+            .ok => |o| o,
+        };
+        const row = d.row;
+        const principal = d.principal;
+        const scheme = d.scheme;
         if (row.isRead()) return .{ .response = try rt.readRow(a, store, g, row, rec, rc, principal, scheme, base, at) };
         // Kernel-app stage 1: the same request is the same thread (requestThread), found before
         // any check runs — a copy fulfils the same item and is never judged again. The read is the
@@ -747,22 +732,71 @@ pub const Runtime = struct {
             } else if (try kernelOpProblem(a, store, op, rec.get("payload").?, principal)) |why|
                 return refused(a, refusal(400, "ERR_KERNEL_OP", why));
         }
-        var pkg = Pkg{ .record = rec, .principal = principal, .scheme = scheme, .base = base, .ran = .init(a) };
+        var pkg = Pkg{ .record = rec, .principal = principal, .scheme = scheme, .unique = d.unique, .base = base, .ran = .init(a) };
         for (row.checks) |c| {
             if (try rt.runCheck(a, store, g, rows, c.string, row, &pkg, rc, at)) |no| return refused(a, no);
         }
         return rt.admit(a, rec, null, row, &pkg, time);
     }
 
+    /// What the door let in: the row, the proven sender (none: no signature), its scheme, and the
+    /// replay key it is admitted once by.
+    const Door = union(enum) {
+        ok: struct { row: dispatch.Row, principal: ?[]const u8 = null, scheme: ?[]const u8 = null, unique: ?[]const u8 = null },
+        refused: Refusal,
+    };
+
+    /// THE DOOR — one, a request's and a subscription's delivery alike: a signed request record
+    /// (`rec`; null, or one with no signature: no proven sender) admitted once — keyed on what its
+    /// signature covers (WP-K12, door.zig replayKey), so a re-encoded copy is the same request: 409
+    /// (its `kernel/unique/<key>`; the read is the write's condition: a copy admitted between this
+    /// call and its write refuses the write, and the call again answers this) — and its signature
+    /// verified HERE, by scheme (door.zig verify: `signed` takes only what is addressed to this
+    /// instance's key; `brc104` only its own sessions); then the row of `route` (404), and the row's
+    /// role gated with the proven sender, or none (grants.gate: no sender passes only `anyone`).
+    fn doorOf(rt: *Runtime, a: std.mem.Allocator, g: Self, rec: ?Value, rows: []const dispatch.Row, route: []const u8) !Door {
+        const store = rt.store;
+        var principal: ?[]const u8 = null;
+        var scheme: ?[]const u8 = null;
+        var unique: ?[]const u8 = null;
+        if (rec) |r| if (logm.isSigned(r)) {
+            const uk = (try doorm.replayKey(a, r)) orelse try cbor.cidOfValue(a, r);
+            if (try program.latestRecord(a, store, try logm.uniqueFactName(a, uk), null)) |_| return .{ .refused = refusal(409, "ERR_REPLAYED", "this signed request is admitted already (a request signed once is admitted once)") };
+            const w: ?doorm.Signer = if (rt.peers.wallet) |f| .{ .ctx = rt.peers.ctx, .call = f } else null;
+            switch (try doorm.verify(a, w, g.identity, r)) {
+                .refused => |x| return .{ .refused = .{ .status = x.status, .code = x.code, .reason = x.reason } },
+                .ok => |x| {
+                    principal = x.principal;
+                    scheme = x.scheme;
+                },
+            }
+            unique = uk;
+        };
+        const row = dispatch.forPath(rows, route) orelse return .{ .refused = refusal(404, "ERR_NOT_FOUND", "no row for this path") };
+        switch (try grants.gate(a, store, row.role.?, principal)) {
+            .pass => {},
+            .no_principal => return .{ .refused = refusal(401, "ERR_UNAUTHORIZED", try std.fmt.allocPrint(a, "{s} names role {s}: the request names no proven sender (sign it)", .{ row.key, row.role.? })) },
+            .not_granted => return .{ .refused = refusal(403, "ERR_FORBIDDEN", try std.fmt.allocPrint(a, "{s} names role {s}, which the sender does not hold", .{ row.key, row.role.? })) },
+        }
+        return .{ .ok = .{ .row = row, .principal = principal, .scheme = scheme, .unique = unique } };
+    }
+
     /// A subscription's arrival, the `sub` answer {from: "sub", name: "kernel/srv/sub/<source>/<fact>",
-    /// body}, for the event row `body.route`:
+    /// body}:
     /// - from an instance (any source but `chain`): body {route, version, record} — the fact itself
-    ///   as the host delivered it, its version and its content. The arrival is the package {source,
-    ///   name, version, cid, record} (the cid the kernel's own of the record): checked (subscribed,
-    ///   deliveredCheck: newer than the route's taken version), then the row's checks on it, then
-    ///   admitted. Nothing of the source instance is read;
-    /// - from the chain area (source `chain`): body {route} — the host's word only wakes the route;
-    ///   the kernel reads the chain's fact itself (pingCheck), as the chain slice built it.
+    ///   as the host delivered it, its version and its content — passed in AS A REQUEST TO THE ROUTE:
+    ///   the request row `route` (dispatch.forPath; a read row or a kernel operation's is no delivery's:
+    ///   404); then BOOKKEEPING that proves nothing about the fact — the subscription live (403: what
+    ///   made the host deliver it) and the version newer than the route took last (409, the taken
+    ///   mark) — then THE DOOR a request meets (doorOf): a record that is a request record (log.zig
+    ///   isRequest; its kept form, keptRequest — refused there: no request record) and signed is
+    ///   admitted once (its replay key) and its signature verified here; anything else has no proven
+    ///   sender; the row's role gated with the sender or none; then the row's checks over the package
+    ///   {source, name, version, cid, record} (the cid the kernel's own of the record) and the sender;
+    ///   then admitted. The signed path does not choose the row: the subscription's route does. Nothing
+    ///   of the source instance is read;
+    /// - from the chain area (source `chain`): body {route} — the host's word only wakes the event row
+    ///   `route`; the kernel reads the chain's fact itself (pingCheck), as the chain slice built it.
     fn enterSub(rt: *Runtime, a: std.mem.Allocator, g: Self, ans: Value, time: syscalls.Stamp) !EnterOut {
         const want = "enter: a subscription's arrival is {from: \"sub\", name: \"kernel/srv/sub/<source>/<fact>\", body: {route, version, record}} (from an instance) or body {route} (source chain)";
         const at = time.ms();
@@ -772,56 +806,91 @@ pub const Runtime = struct {
         if (body != .map) return .{ .invalid = want };
         const name = Value.str(body.get("route")) orelse return .{ .invalid = want };
         if (!dispatch.isBox(name)) return .{ .invalid = "enter: a subscription's route is not empty and has no space or NUL" };
-        const chain = std.mem.eql(u8, d.source, storem.CHAIN_SOURCE);
-        var rec: Value = undefined;
-        var record_block: ?cbor.Block = null;
-        if (chain) {
+        const rows = try dispatch.current(a, store, null);
+        if (std.mem.eql(u8, d.source, storem.CHAIN_SOURCE)) {
             if (body.map.len != 1) return .{ .invalid = want };
             var e = cbor.MapBuilder.init(a);
             try e.put("source", cbor.string(d.source));
             try e.put("fact", cbor.string(d.fact));
-            rec = e.value();
-        } else {
-            if (body.map.len != 3) return .{ .invalid = want };
-            const version = Value.bytesOf(body.get("version")) orelse return .{ .invalid = want };
-            if (version.len == 0) return .{ .invalid = want };
-            const record = body.get("record") orelse return .{ .invalid = want };
-            d.version = version;
-            d.record = record;
-            const b = try cbor.block(a, record);
-            record_block = b;
-            var m = cbor.MapBuilder.init(a);
-            try m.put("source", cbor.string(d.source));
-            try m.put("name", cbor.string(d.fact));
-            try m.put("version", .{ .bytes = version });
-            try m.put("cid", cbor.cidv(b.cid));
-            try m.put("record", record);
-            rec = m.value();
+            const rec = e.value();
+            const ec = try cbor.cidOfValue(a, rec);
+            const row = dispatch.forName(rows, name) orelse return refused(a, refusal(404, "ERR_NOT_FOUND", try std.fmt.allocPrint(a, "no event row for {s}", .{name})));
+            var pkg = Pkg{ .record = rec, .name = name, .ran = .init(a) };
+            if (try subscribed(a, store, row, name, d)) |x| {
+                rt.say("enter: a delivery {s} refused: {s}", .{ name, x.reason });
+                return refused(a, x);
+            }
+            pkg.read = switch (try pingCheck(a, store, name, d, &pkg)) {
+                .ok => |r| r,
+                .refused => |x| {
+                    rt.say("enter: a delivery {s} refused: {s}", .{ name, x.reason });
+                    return refused(a, x);
+                },
+            };
+            return rt.subChecked(a, store, g, rows, row, rec, &pkg, ec, name, time, at);
         }
-        const rows = try dispatch.current(a, store, null);
+        if (body.map.len != 3) return .{ .invalid = want };
+        const version = Value.bytesOf(body.get("version")) orelse return .{ .invalid = want };
+        if (version.len == 0) return .{ .invalid = want };
+        const record = body.get("record") orelse return .{ .invalid = want };
+        d.version = version;
+        d.record = record;
+        const b = try cbor.block(a, record);
+        var m = cbor.MapBuilder.init(a);
+        try m.put("source", cbor.string(d.source));
+        try m.put("name", cbor.string(d.fact));
+        try m.put("version", .{ .bytes = version });
+        try m.put("cid", cbor.cidv(b.cid));
+        try m.put("record", record);
+        const rec = m.value();
         const ec = try cbor.cidOfValue(a, rec);
-        const row = dispatch.forName(rows, name) orelse return refused(a, refusal(404, "ERR_NOT_FOUND", try std.fmt.allocPrint(a, "no event row for {s}", .{name})));
+        const no_row = refusal(404, "ERR_NOT_FOUND", "no row for this path");
+        const row = dispatch.forPath(rows, name) orelse return refused(a, no_row);
+        if (row.isRead() or row.op != null) return refused(a, no_row);
         var pkg = Pkg{ .record = rec, .name = name, .ran = .init(a) };
+        // Bookkeeping, not trust: whether this instance asked for the fact, and whether the route took
+        // this version already. The door and the checks below decide whether it is let in.
         if (try subscribed(a, store, row, name, d)) |x| {
             rt.say("enter: a delivery {s} refused: {s}", .{ name, x.reason });
             return refused(a, x);
         }
-        const took = if (record_block) |b| try deliveredCheck(a, store, name, d, b.cid) else try pingCheck(a, store, name, d, &pkg);
-        pkg.read = switch (took) {
+        pkg.read = switch (try deliveredCheck(a, store, name, d, b.cid)) {
             .ok => |r| r,
             .refused => |x| {
                 rt.say("enter: a delivery {s} refused: {s}", .{ name, x.reason });
                 return refused(a, x);
             },
         };
-        if (record_block) |b| try pkg.blocks.put(a, b.cid, b.bytes);
+        // The door a request meets: a request record, signed, proves its sender; anything else
+        // proves none (a request record the kept form refuses is no request record).
+        const as_request: ?Value = if (logm.isRequest(record)) switch (try logm.keptRequest(a, record)) {
+            .ok => |r| r,
+            .bad => null,
+        } else null;
+        const dr = switch (try rt.doorOf(a, g, as_request, rows, name)) {
+            .refused => |x| {
+                rt.say("enter: a delivery {s} refused at the door: {s}", .{ name, x.reason });
+                return refused(a, x);
+            },
+            .ok => |o| o,
+        };
+        pkg.principal = dr.principal;
+        pkg.scheme = dr.scheme;
+        pkg.unique = dr.unique;
+        try pkg.blocks.put(a, b.cid, b.bytes);
+        return rt.subChecked(a, store, g, rows, row, rec, &pkg, ec, name, time, at);
+    }
+
+    /// A subscription's arrival (`rec`, as it arrived) past its own checks: the row's checks over the
+    /// package, then admitted.
+    fn subChecked(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Self, rows: []const dispatch.Row, row: dispatch.Row, rec: Value, pkg: *Pkg, ec: []const u8, name: []const u8, time: syscalls.Stamp, at: i64) !EnterOut {
         for (row.checks) |c| {
-            if (try rt.runCheck(a, store, g, rows, c.string, row, &pkg, ec, at)) |no| {
+            if (try rt.runCheck(a, store, g, rows, c.string, row, pkg, ec, at)) |no| {
                 rt.say("enter: a delivery {s} refused by {s}: {s}", .{ name, c.string, no.reason });
                 return refused(a, no);
             }
         }
-        return rt.admit(a, rec, name, row, &pkg, time);
+        return rt.admit(a, rec, name, row, pkg, time);
     }
 
     /// One check of the row over the package:
@@ -1039,14 +1108,17 @@ pub const Runtime = struct {
     /// What a check is called with (input kind "call", `check: true`; arg dag-cbor): a request's
     /// {row, method, path, query, headers, body, sender?: {key, scheme}} (the payload's fields as the
     /// package stands; the sender the signature proved); an event's {row, firing: {name, record}}
-    /// (the record as it stands).
+    /// (the record as it stands); a delivery at a request row's {row, firing: {name, record: the
+    /// package, sender: {key, scheme} | null}} (who its door proved).
     fn checkArg(a: std.mem.Allocator, row: dispatch.Row, pkg: *const Pkg) !Value {
         var m = cbor.MapBuilder.init(a);
         try m.put("row", row.value);
-        if (row.kind == .event) {
+        if (row.kind == .event or pkg.name != null) {
             var f = cbor.MapBuilder.init(a);
             try f.put("name", cbor.string(pkg.name orelse ""));
             try f.put("record", pkg.record);
+            // A delivery at a request row: who its door proved (null: no one).
+            if (row.kind != .event) try f.put("sender", try senderValue(a, pkg.principal, pkg.scheme));
             try m.put("firing", f.value());
             return m.value();
         }
@@ -1149,9 +1221,9 @@ pub const Runtime = struct {
         // KF3: the package as the checks handed it back, when they rewrote it.
         const same = std.mem.eql(u8, try cbor.encode(a, pkg.record), try cbor.encode(a, rec));
         const handed: ?Value = if (same) null else pkg.record;
-        // WP-K12: a signed request's replay key (keyed on what its signature covers, door.zig
-        // replayKey), written as the door's `unique`.
-        const unique: ?[]const u8 = if (is_request and logm.isSigned(rec)) (try doorm.replayKey(a, rec)) orelse rc else null;
+        // WP-K12: a signed request record's replay key (the door's, doorOf: keyed on what its
+        // signature covers), written as the door's `unique`.
+        const unique: ?[]const u8 = pkg.unique;
         // The blocks the checks named: carried ones put; the others the store held already.
         var blocks = std.array_list.Managed(Value).init(a);
         var it = pkg.blocks.iterator();
@@ -1367,7 +1439,7 @@ pub const Runtime = struct {
                 _ = try said.list(n, try rt.store.put(a, logm.requestFact()));
             } else rt.say("{s}: the route's address {s} makes no fact's name; no fact stated", .{ short(a, thread), r.key });
         }
-        if (uniqueOf(adm.request, door)) |u| _ = try said.list(try logm.uniqueFactName(a, u), kpart);
+        if (uniqueOf(door)) |u| _ = try said.list(try logm.uniqueFactName(a, u), kpart);
         // Kernel-app section 6: the step that carries the chain's half states the follow fact.
         if (door.get("tx")) |t| if (t != .null) try rt.followStatement(a, &said, t);
         for (adm.follow) |f| try rt.followStatement(a, &said, f);
@@ -1502,14 +1574,12 @@ pub const Runtime = struct {
         return cbor.cidOfValue(a, try openingFor(a, store, row, arr.value()));
     }
 
-    /// The replay key a signed request is admitted once by (`door.unique`, the CID of what its
-    /// signature covers; without one: `door.received`, else the request record). A content-proven
-    /// arrival: none.
-    fn uniqueOf(request: ?[]const u8, d: Value) ?[]const u8 {
-        const rc = request orelse return null;
+    /// The replay key a signed request record is admitted once by (`door.unique`, the CID of what its
+    /// signature covers: a request's, or a delivered fact's that is a signed request record). An
+    /// arrival with no proven sender: none.
+    fn uniqueOf(d: Value) ?[]const u8 {
         if (d != .map or Value.str(d.get("scheme")) == null) return null;
-        if (Value.cidOf(d.get("unique"))) |u| return u;
-        return Value.cidOf(d.get("received")) orelse rc;
+        return Value.cidOf(d.get("unique"));
     }
 
     // ------------------------------------------------------------ the loop
@@ -2270,6 +2340,8 @@ pub const Runtime = struct {
             const vc = Value.cidOf(fv.get("value")) orelse try rt.heardStep(a, o.get("cause") orelse return rt.failf(a, "the thread's firing names no value", .{}));
             try m.put("name", cbor.string(name));
             try m.put("record", rt.store.getOpt(a, vc) orelse .null);
+            // A delivery whose door proved a sender: who (a request row's delivery, doorOf).
+            if (answers) if (Value.bytesOf(door.get("principal"))) |p| try m.put("sender", try senderValue(a, p, Value.str(door.get("scheme"))));
             try m.put("passed", if (answers) door.get("passed") orelse no_passed else no_passed);
             try m.put("id", cbor.cidv(vc));
         }
