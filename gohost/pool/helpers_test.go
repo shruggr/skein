@@ -22,7 +22,6 @@ import (
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernel"
-	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/signer"
 	"github.com/shruggr/skein/gohost/signerwasm"
 	"github.com/shruggr/skein/gohost/store"
@@ -50,7 +49,7 @@ func allEngines(t testing.TB) ([]*kernel.Engine, []string) {
 	enginesOnce.Do(func() {
 		for _, b := range enginetest.Backends() {
 			rt := b.New()
-			e, err := kernel.NewEngine(rt, kernelwasm.Bytes(), fuelwasm.Bytes())
+			e, err := kernel.NewEngine(rt, fuelwasm.Bytes())
 			if err != nil {
 				enginesErr = fmt.Errorf("%s: %w", b.Name, err)
 				return
@@ -509,7 +508,7 @@ func makeInstanceWith(t testing.TB, p *Pool, h string, rows []any) progs {
 func makeImage(t testing.TB, p *Pool, h string, spec imagetest.Spec) {
 	t.Helper()
 	b := imagetest.MustBuild(t, spec)
-	out, err := p.Image(context.Background(), h, b.Given, b.Input, time.Unix(1, 0))
+	out, err := p.Image(context.Background(), h, b.Kernel, b.Given, b.Input, time.Unix(1, 0))
 	if err != nil || !out.Wrote {
 		t.Fatalf("the image of %s: %+v %s %v", h, out, bodyOf(out.Response), err)
 	}

@@ -23,7 +23,6 @@ import (
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernel"
-	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/pool"
 	signedreq "github.com/shruggr/skein/gohost/signed"
 	"github.com/shruggr/skein/gohost/store"
@@ -176,7 +175,7 @@ func waitFrontWith(t *testing.T, b enginetest.Backend, more ...tell.Service) (*F
 	if err != nil {
 		t.Fatal(err)
 	}
-	e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+	e, err := kernel.NewEngine(b.New(), fuelwasm.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +220,7 @@ func waitFrontWith(t *testing.T, b enginetest.Backend, more ...tell.Service) (*F
 	next := imagetest.Next(wasm)
 	next.Services = []string{"signer"}
 	im := imagetest.MustBuild(t, imagetest.Spec{Rows: waitRows, Apps: []imagetest.App{next}, Identity: ik.PubKey().Compressed(), Handle: "a"})
-	out, err := p.Image(context.Background(), "a", im.Given, im.Input, time.Unix(1, 0))
+	out, err := p.Image(context.Background(), "a", im.Kernel, im.Given, im.Input, time.Unix(1, 0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -687,7 +686,7 @@ func TestIdenticalUnsignedTwiceAtOnce(t *testing.T) {
 				w.Done()
 			}}
 			f1, fs, _ := waitFrontWith(t, b, front2, saved)
-			e2, err := kernel.NewEngine(b.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+			e2, err := kernel.NewEngine(b.New(), fuelwasm.Bytes())
 			if err != nil {
 				t.Fatal(err)
 			}

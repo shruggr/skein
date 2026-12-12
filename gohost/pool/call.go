@@ -9,6 +9,7 @@ import (
 	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/fuel"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/store"
 )
@@ -39,11 +40,31 @@ func (p *Pool) peers(ctx context.Context, handle string) kernel.Peers {
 	return ps
 }
 
-// call: ONE CALL on its own borrowed kernel (plan-ka-stage5 S5-b): borrow, skein_enter over st,
-// give back. The call's notes leave with its answer. A panic inside discards the kernel and is
-// raised again.
-func (p *Pool) call(ctx context.Context, handle string, st store.Store, in []byte, given map[string][]byte) (e kernel.Entered, err error) {
-	k, err := p.borrow()
+// call: ONE CALL on its own borrowed kernel (plan-ka-stage5 S5-b): the kernel it runs read on st
+// (codeOf; image: the {image} call's own, nothing read), a copy of it borrowed, skein_enter over st,
+// given back. The call's notes leave with its answer, the `kernel/code` read among its reads (held at
+// its write, plan-ka-kernelcode 2.4). A panic inside discards the kernel and is raised again.
+func (p *Pool) call(ctx context.Context, handle string, st store.Store, in []byte, given map[string][]byte, image []byte) (e kernel.Entered, err error) {
+	var code []byte
+	var bytes func() ([]byte, error)
+	var read *store.Range
+	if image != nil {
+		code, bytes = fuel.RawCID(image), func() ([]byte, error) { return image, nil }
+	} else {
+		r, c, err := p.codeOf(st)
+		if err != nil {
+			return kernel.Entered{}, err
+		}
+		code, read = c, &r
+		bytes = func() ([]byte, error) {
+			b, ok, err := st.Get(c)
+			if err == nil && !ok {
+				err = fmt.Errorf("the block %x is not in the instance", c)
+			}
+			return b, err
+		}
+	}
+	k, err := p.borrow(code, bytes)
 	if err != nil {
 		return kernel.Entered{}, err
 	}
@@ -51,7 +72,56 @@ func (p *Pool) call(ctx context.Context, handle string, st store.Store, in []byt
 	defer func() { p.giveBack(k, broken) }()
 	e, err = k.Enter(st, in, given, p.peers(ctx, handle))
 	broken = false
+	if err == nil && read != nil {
+		e.Reads = append(e.Reads, *read)
+	}
 	return e, err
+}
+
+// CodeFact: the fact that names the kernel an instance runs, `kernel/code` → {code: <link to the
+// kernel's wasm module>} (kernel-zig/src/log.zig CODE_FACT).
+const CodeFact = "kernel/code"
+
+// codeOf: the code (raw CID bytes) of the newest `kernel/code` on st, and that read as a Range of st's
+// own keys; ErrNoKernel: none. The record's answer is kept (a block never changes; plan 2.4 step 3).
+func (p *Pool) codeOf(st store.Store) (store.Range, []byte, error) {
+	lo, hi := store.FactPrefix(CodeFact, true), append(store.FactPrefix(CodeFact, false), 1)
+	kvs, err := st.Keys(lo, hi, 1, true)
+	if err != nil {
+		return store.Range{}, nil, err
+	}
+	if len(kvs) == 0 {
+		return store.Range{}, nil, ErrNoKernel
+	}
+	r := store.Range{Own: true, Lo: lo, Hi: hi, Limit: 1, Reverse: true, Got: store.Found(kvs)}
+	v, err := dagcbor.Decode(kvs[0].Value)
+	if err != nil {
+		return store.Range{}, nil, err
+	}
+	rec, ok := v.(cid.Cid)
+	if !ok {
+		return store.Range{}, nil, errors.New("pool: kernel/code links no record")
+	}
+	if c, ok := p.codes.Load(string(rec.Bytes())); ok {
+		return r, c.([]byte), nil
+	}
+	b, ok, err := st.Get(rec.Bytes())
+	if err != nil {
+		return store.Range{}, nil, err
+	}
+	if !ok {
+		return store.Range{}, nil, fmt.Errorf("pool: the kernel/code record %s is not in the instance", rec)
+	}
+	m, err := dagcbor.Map(b)
+	if err != nil {
+		return store.Range{}, nil, fmt.Errorf("pool: the kernel/code record %s: %w", rec, err)
+	}
+	c, ok := m["code"].(cid.Cid)
+	if !ok {
+		return store.Range{}, nil, fmt.Errorf("pool: the kernel/code record %s names no code", rec)
+	}
+	p.codes.Store(string(rec.Bytes()), c.Bytes())
+	return r, c.Bytes(), nil
 }
 
 // frame: an arrival as skein_enter takes it, {arrival, time} (time: the host's clock for the call,
@@ -95,6 +165,7 @@ type Writer struct {
 	handle string
 	st     store.Store
 	done   bool
+	kernel []byte // the {image} call's kernel (Pool.Image); nil: the instance's `kernel/code`
 }
 
 // Handle: the instance written.
@@ -121,7 +192,7 @@ func (w *Writer) run(in []byte, given map[string][]byte, max int) (Entered, erro
 		if err := w.ctx.Err(); err != nil {
 			return Entered{}, err
 		}
-		e, err := w.p.call(w.ctx, w.handle, w.st, in, given)
+		e, err := w.p.call(w.ctx, w.handle, w.st, in, given, w.kernel)
 		if err != nil {
 			return Entered{}, err
 		}

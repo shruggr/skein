@@ -309,7 +309,7 @@ func (v *env) app(h string, start bool) {
 	}
 	im := imagetest.MustBuild(t, imagetest.Spec{Rows: appRows, Apps: []imagetest.App{imagetest.Next(wasm)}, Identity: identity, Handle: h})
 	v.h.setRunning(h, true, nil)
-	out, err := v.h.Pool().Image(context.Background(), h, im.Given, im.Input, time.Unix(1, 0))
+	out, err := v.h.Pool().Image(context.Background(), h, im.Kernel, im.Given, im.Input, time.Unix(1, 0))
 	if err != nil {
 		t.Fatal(err)
 	}

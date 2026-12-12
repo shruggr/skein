@@ -572,7 +572,7 @@ func TestBufferDropped(t *testing.T) {
 			below(t, p, "c", func(w *Writer) { tp = commitAlone(t, w, request("/pings", []byte("a"))) })
 			due := arrival{map[string]any{"due": tp}, tick()}
 			below(t, p, "c", func(wb *Writer) {
-				e1, err := wb.p.call(wb.ctx, wb.handle, wb.st, due.in(t), nil)
+				e1, err := wb.p.call(wb.ctx, wb.handle, wb.st, due.in(t), nil, nil)
 				if err != nil || e1.Step == nil {
 					t.Fatalf("the handler's pass: %+v %v", e1.Out, err)
 				}
@@ -586,7 +586,7 @@ func TestBufferDropped(t *testing.T) {
 				}
 				gone := absentIn(t, s, "c", e1.Writes.Blocks)
 				refusedOn(t, wb.Commit(e1), "next/ping")
-				e2, err := wb.p.call(wb.ctx, wb.handle, wb.st, due.in(t), nil)
+				e2, err := wb.p.call(wb.ctx, wb.handle, wb.st, due.in(t), nil, nil)
 				if err != nil || e2.Step == nil {
 					t.Fatalf("the rerun: %+v %s %v", e2.Out, bodyOf(e2.Response), err)
 				}

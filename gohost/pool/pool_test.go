@@ -326,6 +326,12 @@ func TestKernelDies(t *testing.T) {
 		f := &faulty{Engine: mem.New()}
 		p, _ := newPool(t, e, f, Config{Size: 1})
 		makeInstance(t, p, "a")
+		// The host's own read of the instance's kernel (`kernel/code`, its record's answer kept:
+		// pool.codeOf) comes before the kernel runs; one call first, so the read that fails below is
+		// the kernel's.
+		if _, err := enter(t, p, "a", request("/r", nil)); err != nil {
+			t.Fatal(err)
+		}
 		fail := func(set string) error {
 			if set == "a" {
 				return errDisk

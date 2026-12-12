@@ -1,6 +1,7 @@
 // Package kernel runs skein's wasm kernel (kernel-zig, `zig build wasm`) as Go values, to the
-// kernel's own interface (kernel-zig/src/wasm.zig, wasm_store.zig, engine_host.zig): an Engine is the
-// kernel compiled once with its 23 imports defined once; a Kernel is one instance of it, used for
+// kernel's own interface (kernel-zig/src/wasm.zig, wasm_store.zig, engine_host.zig): an Engine defines
+// the kernel's 23 imports once and compiles each kernel it is handed once per code ID (plan-ka-kernelcode:
+// an instance runs the kernel its `kernel/code` names); a Kernel is one instance of one of them, used for
 // one call at a time (Enter: skein_enter over the store the host binds for that call, a view or the
 // instance's writer) and holding nothing of an instance between calls. Every import finds the Kernel
 // it serves from the call itself (engine.Caller.Data), and the Kernel holds what the call is bound
@@ -26,17 +27,18 @@ import (
 	"github.com/shruggr/skein/gohost/fuel"
 )
 
-// Engine: the kernel compiled once. Safe for concurrent use.
+// Engine: the kernel's imports defined once, each kernel compiled once per code. Safe for concurrent
+// use.
 type Engine struct {
-	rt     engine.Runtime
-	kernel engine.Module
-	hosts  engine.Hosts
-	t0     time.Time
+	rt    engine.Runtime
+	hosts engine.Hosts // the kernel's import definitions: one for every kernel module
+	t0    time.Time
 	// The fuel compilers this Engine has, by name (raw CID).
 	compilers map[string]*fuel.Compiler
 
-	mu    sync.Mutex
-	progs map[progKey]*program
+	mu      sync.Mutex
+	progs   map[progKey]*program
+	kernels map[string]*kernelMod // by code (raw CID bytes), for the life of the Engine (K-D2)
 
 	compiled atomic.Int64 // program modules compiled
 	live     atomic.Int64 // program instances not yet closed
@@ -57,26 +59,24 @@ type program struct {
 	fault error  // the compiler itself failed: a host fault
 }
 
-// NewEngine compiles the kernel and defines its imports, and compiles the fuel compilers this
-// Engine has (each a compiler module's bytes; gohost/fuelwasm is skein's). The kernel's import list
-// must be exactly the table this package defines (imports.go): a kernel whose imports differ is
-// refused, the import named.
-func NewEngine(rt engine.Runtime, wasm []byte, compilers ...[]byte) (*Engine, error) {
-	m, err := rt.Compile(wasm)
+// kernelMod: one kernel module, compiled once per code; a failure (the engine's, or imports that are
+// not this host's) kept as its answer.
+type kernelMod struct {
+	once sync.Once
+	mod  engine.Module
+	err  error
+}
+
+// NewEngine defines the kernel's imports and compiles the fuel compilers this Engine has (each a
+// compiler module's bytes; gohost/fuelwasm is skein's). No kernel is compiled here: each is compiled
+// at its first use (NewKernel), and one whose import list is not exactly the table this package
+// defines (imports.go) is refused there, the import named.
+func NewEngine(rt engine.Runtime, compilers ...[]byte) (*Engine, error) {
+	h, err := rt.Hosts(imports())
 	if err != nil {
-		return nil, fmt.Errorf("kernel: compiling the kernel: %w", err)
-	}
-	defs := imports()
-	if err := sameImports(m.FuncImports(), defs); err != nil {
-		m.Close()
-		return nil, err
-	}
-	h, err := rt.Hosts(defs)
-	if err != nil {
-		m.Close()
 		return nil, fmt.Errorf("kernel: defining the kernel's imports: %w", err)
 	}
-	e := &Engine{rt: rt, kernel: m, hosts: h, t0: time.Now(), compilers: map[string]*fuel.Compiler{}, progs: map[progKey]*program{}}
+	e := &Engine{rt: rt, hosts: h, t0: time.Now(), compilers: map[string]*fuel.Compiler{}, progs: map[progKey]*program{}, kernels: map[string]*kernelMod{}}
 	for _, b := range compilers {
 		c, err := fuel.New(rt, b)
 		if err != nil {
@@ -136,7 +136,38 @@ func (e *Engine) Name() string { return e.rt.Name() }
 // chain.Config.Runtime).
 func (e *Engine) Runtime() engine.Runtime { return e.rt }
 
-// Close frees the compiled kernel and programs. Every Kernel must be discarded first.
+// kernelModule: the kernel module of code (its raw CID bytes), compiled once from bytes() — asked only
+// when it is not compiled yet — and its imports checked against this host's table.
+func (e *Engine) kernelModule(code []byte, bytes func() ([]byte, error)) *kernelMod {
+	e.mu.Lock()
+	km := e.kernels[string(code)]
+	if km == nil {
+		km = &kernelMod{}
+		e.kernels[string(code)] = km
+	}
+	e.mu.Unlock()
+	km.once.Do(func() {
+		b, err := bytes()
+		if err != nil {
+			km.err = fmt.Errorf("kernel: the kernel's code: %w", err)
+			return
+		}
+		m, err := e.rt.Compile(b)
+		if err != nil {
+			km.err = fmt.Errorf("kernel: compiling the kernel: %w", err)
+			return
+		}
+		if err := sameImports(m.FuncImports(), imports()); err != nil {
+			m.Close()
+			km.err = err
+			return
+		}
+		km.mod = m
+	})
+	return km
+}
+
+// Close frees the compiled kernels and programs. Every Kernel must be discarded first.
 func (e *Engine) Close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -153,8 +184,19 @@ func (e *Engine) Close() error {
 		c.Close()
 	}
 	e.compilers = nil
-	e.hosts.Close()
-	return e.kernel.Close()
+	var err error
+	for _, km := range e.kernels {
+		if km.mod != nil {
+			if cerr := km.mod.Close(); err == nil {
+				err = cerr
+			}
+		}
+	}
+	e.kernels = nil
+	if cerr := e.hosts.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 // program: the module for code counted by compiler c, counted and compiled once per {content,

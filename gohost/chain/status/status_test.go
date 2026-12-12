@@ -41,7 +41,7 @@ var (
 
 func engine(t testing.TB) *kernel.Engine {
 	engOnce.Do(func() {
-		eng, engErr = kernel.NewEngine(enginetest.Backends()[0].New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+		eng, engErr = kernel.NewEngine(enginetest.Backends()[0].New(), fuelwasm.Bytes())
 	})
 	if engErr != nil {
 		t.Fatal(engErr)
@@ -171,7 +171,7 @@ func (w *world) deliveries(h string, txid chainhash.Hash, vout int64) []delivere
 func (w *world) boot(h string) {
 	w.t.Helper()
 	given, in := txstatusImage(w.t, h)
-	if out, err := w.p.Image(w.ctx, h, given, in, time.Unix(1764547200, 0)); err != nil || !out.Wrote {
+	if out, err := w.p.Image(w.ctx, h, kernelwasm.Bytes(), given, in, time.Unix(1764547200, 0)); err != nil || !out.Wrote {
 		w.t.Fatalf("the image of %s: %+v %v", h, out, err)
 	}
 }
@@ -223,6 +223,7 @@ func txstatusImage(t testing.TB, handle string) (map[string][]byte, cid.Cid) {
 	}
 	img := files(filepath.Join(fixture.Root(), "images", "default"))
 	img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": blob([]byte(`{"install": ["../txstatus"]}`))})
+	img, _ = imagetest.WithKernel(given, img) // the shipped kernel, as the stock host adds it
 	apps := map[string]any{"../txstatus": files(fixture.Txstatus())}
 	b := dagcbor.MustEncode(map[string]any{"image": img, "apps": apps, "identity": fixture.Identity, "handle": handle})
 	in, err := cid.Prefix{Version: 1, Codec: cid.DagCBOR, MhType: mh.SHA2_256, MhLength: -1}.Sum(b)
@@ -712,7 +713,7 @@ func (w *world) bootNext(h string) {
 	}
 	rows := []any{map[string]any{"kind": "request", "path": "/srv", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.srvstep"}}
 	im := imagetest.MustBuild(t, imagetest.Spec{Rows: rows, Apps: []imagetest.App{imagetest.Next(b)}, Identity: fixture.Identity, Handle: h})
-	if out, err := w.p.Image(w.ctx, h, im.Given, im.Input, time.Unix(1, 0)); err != nil || !out.Wrote {
+	if out, err := w.p.Image(w.ctx, h, im.Kernel, im.Given, im.Input, time.Unix(1, 0)); err != nil || !out.Wrote {
 		t.Fatalf("the image of %s: %+v %v", h, shown(out), err)
 	}
 }

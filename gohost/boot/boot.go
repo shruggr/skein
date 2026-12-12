@@ -21,6 +21,7 @@
 package boot
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,6 +33,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
@@ -51,6 +54,9 @@ var (
 	// ErrAskedAgain: the kernel answered a second need after every entry it named was given (a
 	// kernel defect guard; a need writes nothing).
 	ErrAskedAgain = errors.New("boot: the kernel asked again for install entries")
+	// ErrNoKernel: the image carries no etc/kernel.wasm and this host adds none (Config.Kernel nil):
+	// nothing to run the boot with (plan-ka-kernelcode 3.2).
+	ErrNoKernel = errors.New("boot: the image names no kernel and this host adds none")
 	// ErrKey: the instance key could not be had for the handle (in master mode go-sdk refuses an
 	// empty key ID or one over 800 bytes); asked before the kernel.
 	ErrKey = errors.New("boot: the instance key")
@@ -183,7 +189,8 @@ func (m *Maker) boot(ctx context.Context, handle string, im Image, grants map[st
 			return Instance{}, err
 		}
 	}
-	if files, err = m.withKernel(src, files); err != nil {
+	files, kern, err := m.withKernel(src, files)
+	if err != nil {
 		return Instance{}, err
 	}
 	now := time.Now()
@@ -198,7 +205,7 @@ func (m *Maker) boot(ctx context.Context, handle string, im Image, grants map[st
 		if err != nil {
 			return Instance{}, err
 		}
-		e, err := m.c.Pool.Image(ctx, handle, given, in, now)
+		e, err := m.c.Pool.Image(ctx, handle, kern, given, in, now)
 		if err != nil {
 			return Instance{}, err
 		}
@@ -307,21 +314,31 @@ func granted(src *source, im Image, files []any, grants map[string][]string) ([]
 const kernelPath = "etc/kernel.wasm"
 
 // withKernel: the walked image's file list with the host's shipped kernel (Config.Kernel) added as
-// etc/kernel.wasm when the image carries none; as walked otherwise, or when the host adds none.
-func (m *Maker) withKernel(src *source, files []any) ([]any, error) {
-	if m.c.Kernel == nil {
-		return files, nil
-	}
+// etc/kernel.wasm when the image carries none, and the kernel's bytes: the code that runs the {image}
+// call (pool.Pool.Image). ErrNoKernel: the image carries none and this host adds none.
+func (m *Maker) withKernel(src *source, files []any) ([]any, []byte, error) {
 	for _, f := range files {
-		if p, _ := f.(map[string]any)["path"].(string); p == kernelPath {
-			return files, nil
+		fm := f.(map[string]any)
+		if p, _ := fm["path"].(string); p == kernelPath {
+			c, _ := fm["blob"].(cid.Cid)
+			obj, ok, err := src.Get(c.Bytes())
+			if err != nil {
+				return nil, nil, err
+			}
+			if !ok {
+				return nil, nil, fmt.Errorf("boot: %s is not walked", kernelPath)
+			}
+			return files, obj[bytes.IndexByte(obj, 0)+1:], nil
 		}
+	}
+	if m.c.Kernel == nil {
+		return nil, nil, ErrNoKernel
 	}
 	c, err := src.addBytes(m.c.Kernel)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return place(files, map[string]any{"path": kernelPath, "mode": "100644", "blob": c}), nil
+	return place(files, map[string]any{"path": kernelPath, "mode": "100644", "blob": c}), m.c.Kernel, nil
 }
 
 // place: files with entry in its path's place in the walk's order, replacing a file of that path.

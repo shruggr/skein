@@ -10,7 +10,6 @@ import (
 	"github.com/shruggr/skein/gohost/fuel"
 	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernel"
-	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
 )
@@ -30,12 +29,12 @@ func TestFuelCompilerRedeclared(t *testing.T) {
 	other := append(append([]byte(nil), fuelwasm.Bytes()...), 0, 12, 10, 's', 'k', 'e', 'i', 'n', '-', 't', 'e', 's', 't', 1)
 	for _, b := range enginetest.Backends() {
 		t.Run(b.Name, func(t *testing.T) {
-			both, err := kernel.NewEngine(b.New(), kernelwasm.Bytes(), fuelwasm.Bytes(), other)
+			both, err := kernel.NewEngine(b.New(), fuelwasm.Bytes(), other)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer both.Close()
-			onlyA, err := kernel.NewEngine(b.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+			onlyA, err := kernel.NewEngine(b.New(), fuelwasm.Bytes())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -83,7 +82,7 @@ func TestTwoHostsOneCount(t *testing.T) {
 			arrival := request("/c", []byte("two hosts"))
 			var steps, parts []map[string]any
 			for range 2 {
-				e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+				e, err := kernel.NewEngine(b.New(), fuelwasm.Bytes())
 				if err != nil {
 					t.Fatal(err)
 				}

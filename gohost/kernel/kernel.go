@@ -56,6 +56,7 @@ func (r *Refusal) Error() string { return "kernel: " + r.Text }
 type Kernel struct {
 	e    *Engine
 	inst engine.Instance
+	code []byte // the kernel's code: its raw CID bytes (Code)
 
 	// THE CALL'S NOTES (plan-ka-stage5 section 5), set by Enter for its one call and handed out with
 	// its answer (Entered): the store it reads (id 1) and the sources it opened, the reads it made, the
@@ -82,16 +83,25 @@ type Kernel struct {
 	discarded bool
 }
 
-// NewKernel: one instance of the kernel. Cheap; nothing is open on it.
-func (e *Engine) NewKernel() (*Kernel, error) {
-	k := &Kernel{e: e, guests: map[int32]engine.Instance{}, next: 1}
-	inst, err := e.kernel.Instantiate(e.hosts, k)
+// NewKernel: one instance of the kernel whose code is code (its raw CID bytes), compiled from bytes()
+// once per code per Engine (bytes is asked only then). Cheap once compiled; nothing is open on it. A
+// kernel this host cannot compile, or whose imports are not this host's, is refused here, named.
+func (e *Engine) NewKernel(code []byte, bytes func() ([]byte, error)) (*Kernel, error) {
+	km := e.kernelModule(code, bytes)
+	if km.err != nil {
+		return nil, km.err
+	}
+	k := &Kernel{e: e, code: code, guests: map[int32]engine.Instance{}, next: 1}
+	inst, err := km.mod.Instantiate(e.hosts, k)
 	if err != nil {
 		return nil, fmt.Errorf("kernel: instantiating the kernel: %w", err)
 	}
 	k.inst = inst
 	return k, nil
 }
+
+// Code: the kernel's code, its raw CID bytes (the `kernel/code` it was made for).
+func (k *Kernel) Code() []byte { return k.code }
 
 // Dead: non-nil when the Kernel must be discarded.
 func (k *Kernel) Dead() error {

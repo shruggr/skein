@@ -6,6 +6,12 @@
 // job calls the kernel again with the same arrival and time and writes that call's answer. Each job
 // writes one step. A kernel holds no instance's data between calls.
 //
+// THE KERNEL A CALL RUNS (plan-ka-kernelcode 2.4): the one its instance names, the newest `kernel/code`
+// read on the call's own store before the kernel is borrowed, and held with the call's other reads at
+// its write; a rerun reads it again. So a call that ran a kernel an install replaced is refused and
+// runs again on the new one. Copies of different kernels are kept apart: the idle stack holds copies of
+// any kernel, at most Size in all, and a call borrows a copy of its own kernel's code.
+//
 // NO GUARANTEE RESTS ON THE ORDER THE POOL RUNS THINGS IN: every write is held to what its call read,
 // so two calls that would contradict each other cannot both land, whatever their order. The queue
 // below — one job per instance at a time, first in first out — is this host's own choice (the stock
@@ -53,6 +59,9 @@ var (
 	// ErrNotAppended: a write failed with nothing of it in the store (not a refusal: the store's
 	// error); the arrival may be sent again.
 	ErrNotAppended = errors.New("pool: the write was not appended")
+	// ErrNoKernel: the instance names no kernel (a set with a settled step and no `kernel/code`), or
+	// an {image} call was handed none: the host has nothing to run (plan-ka-kernelcode A4).
+	ErrNoKernel = errors.New("pool: the instance names no kernel (kernel/code)")
 )
 
 // Config of a Pool. Engine and Store are required.
@@ -119,6 +128,8 @@ type Pool struct {
 
 	live, made, discarded atomic.Int64
 	reruns                atomic.Int64 // Stats.Reruns
+
+	codes sync.Map // a `kernel/code` record's CID (string of its bytes) → the code it names: blocks never change (codeOf)
 }
 
 // New: a pool over c.Engine and c.Store. Nothing is made until a call needs it.
@@ -186,18 +197,19 @@ func (p *Pool) takeSlot(ctx context.Context) error {
 
 func (p *Pool) freeSlot() { <-p.slots }
 
-// borrow: an idle kernel, or a new one.
-func (p *Pool) borrow() (*kernel.Kernel, error) {
+// borrow: the newest idle copy of the kernel whose code is code, or a new one (compiled from bytes()
+// once per code per Engine).
+func (p *Pool) borrow(code []byte, bytes func() ([]byte, error)) (*kernel.Kernel, error) {
 	p.mu.Lock()
-	if n := len(p.idle); n > 0 {
-		k := p.idle[n-1]
-		p.idle[n-1] = nil
-		p.idle = p.idle[:n-1]
-		p.mu.Unlock()
-		return k, nil
+	for i := len(p.idle) - 1; i >= 0; i-- {
+		if k := p.idle[i]; string(k.Code()) == string(code) {
+			p.idle = append(p.idle[:i], p.idle[i+1:]...)
+			p.mu.Unlock()
+			return k, nil
+		}
 	}
 	p.mu.Unlock()
-	k, err := p.cfg.Engine.NewKernel()
+	k, err := p.cfg.Engine.NewKernel(code, bytes)
 	if err != nil {
 		return nil, err
 	}
@@ -328,7 +340,7 @@ func (p *Pool) pass(ctx context.Context, handle string, in []byte) (kernel.Enter
 		return kernel.Entered{}, err
 	}
 	defer v.Close()
-	return p.call(ctx, handle, v, in, nil)
+	return p.call(ctx, handle, v, in, nil, nil)
 }
 
 // Job runs fn on handle's queue — after every job of handle queued before it, one at a time — with
@@ -340,16 +352,22 @@ func (p *Pool) Job(ctx context.Context, handle string, fn func(w *Writer) error)
 
 // Image: the {image} arrival into handle's set (it must hold no step), on handle's queue (C-2): input
 // the boot input object's CID, given every block the call may read beside the store (the input
-// object and the files' git blobs, by CID bytes), written only if the kernel puts them. The answer:
-// Wrote (the instance's first step written) or the kernel's Response (409: made already; 400
-// ERR_IMAGE; 200 {need: [...]}). Config.Stopped is not asked: it is of made instances.
-func (p *Pool) Image(ctx context.Context, handle string, given map[string][]byte, input cid.Cid, at time.Time) (Entered, error) {
+// object and the files' git blobs, by CID bytes), written only if the kernel puts them. kernel: the
+// code that runs the call (the image's etc/kernel.wasm, or the host's own the Maker added); nothing of
+// the instance is read for it (nil: ErrNoKernel). The answer: Wrote (the instance's first step
+// written) or the kernel's Response (409: made already; 400 ERR_IMAGE; 200 {need: [...]}).
+// Config.Stopped is not asked: it is of made instances.
+func (p *Pool) Image(ctx context.Context, handle string, kernel []byte, given map[string][]byte, input cid.Cid, at time.Time) (Entered, error) {
+	if kernel == nil {
+		return Entered{}, ErrNoKernel
+	}
 	in, err := frame(map[string]any{"image": input}, at)
 	if err != nil {
 		return Entered{}, err
 	}
 	var out Entered
 	err = p.job(ctx, handle, false, func(w *Writer) error {
+		w.kernel = kernel
 		var err error
 		out, err = w.run(in, given, MaxReruns)
 		return err

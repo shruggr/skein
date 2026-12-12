@@ -19,6 +19,7 @@ import (
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/fuel"
 	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/store"
@@ -46,7 +47,7 @@ var (
 func allEngines(t testing.TB) ([]*Engine, []string) {
 	enginesOnce.Do(func() {
 		for _, b := range enginetest.Backends() {
-			e, err := NewEngine(b.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+			e, err := NewEngine(b.New(), fuelwasm.Bytes())
 			if err != nil {
 				enginesErr = fmt.Errorf("%s: %w", b.Name, err)
 				return
@@ -82,8 +83,13 @@ func eachStore(t *testing.T, f func(t *testing.T, s store.Engine)) {
 	})
 }
 
+// shipped: the shipped kernel as NewKernel takes it: its code (raw CID bytes) and bytes.
+func shipped() ([]byte, func() ([]byte, error)) {
+	return fuel.RawCID(kernelwasm.Bytes()), func() ([]byte, error) { return kernelwasm.Bytes(), nil }
+}
+
 func newKernel(t testing.TB, e *Engine) *Kernel {
-	k, err := e.NewKernel()
+	k, err := e.NewKernel(shipped())
 	if err != nil {
 		t.Fatal(err)
 	}

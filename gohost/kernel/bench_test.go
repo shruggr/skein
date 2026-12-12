@@ -9,7 +9,6 @@ import (
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/fuelwasm"
-	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
 	"github.com/shruggr/skein/gohost/testsupport/imagetest"
@@ -27,7 +26,7 @@ func BenchmarkKernel(b *testing.B) {
 	next := readFile(b, "kernel-zig/test/call/next.wasm")
 	for _, be := range enginetest.Backends() {
 		b.Run(be.Name, func(b *testing.B) {
-			e, err := NewEngine(be.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+			e, err := NewEngine(be.New(), fuelwasm.Bytes())
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -36,7 +35,7 @@ func BenchmarkKernel(b *testing.B) {
 				b.Run(fmt.Sprintf("compile/g=%d", g), func(b *testing.B) {
 					par(b, g, func(int) func() {
 						return func() {
-							e2, err := NewEngine(be.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+							e2, err := NewEngine(be.New(), fuelwasm.Bytes())
 							if err != nil {
 								panic(err)
 							}
@@ -47,7 +46,7 @@ func BenchmarkKernel(b *testing.B) {
 				b.Run(fmt.Sprintf("instantiate/g=%d", g), func(b *testing.B) {
 					par(b, g, func(int) func() {
 						return func() {
-							k, err := e.NewKernel()
+							k, err := e.NewKernel(shipped())
 							if err != nil {
 								panic(err)
 							}

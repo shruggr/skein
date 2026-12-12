@@ -21,7 +21,6 @@ import (
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernel"
-	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/pebble"
@@ -572,7 +571,7 @@ func TestRestartFindsOwedWork(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+		e, err := kernel.NewEngine(b.New(), fuelwasm.Bytes())
 		if err != nil {
 			t.Fatal(err)
 		}

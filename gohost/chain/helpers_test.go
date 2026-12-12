@@ -25,14 +25,16 @@ import (
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/kernel"
+	"github.com/shruggr/skein/gohost/fuel"
 	"github.com/shruggr/skein/gohost/fuelwasm"
+	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
 	"github.com/shruggr/skein/gohost/store/pebble"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
+	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
 // The chain service run as the host runs it: the chain module run by the service (module.go), its
@@ -56,7 +58,7 @@ var (
 func allEngines(t testing.TB) ([]*kernel.Engine, []string) {
 	enginesOnce.Do(func() {
 		for _, b := range enginetest.Backends() {
-			e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+			e, err := kernel.NewEngine(b.New(), fuelwasm.Bytes())
 			if err != nil {
 				enginesErr = fmt.Errorf("%s: %w", b.Name, err)
 				return
@@ -692,13 +694,14 @@ func walk(t testing.TB, given map[string][]byte, dir string) []any {
 // must be written.
 func (e *env) image(h string, given map[string][]byte, image []any, apps map[string]any) {
 	e.t.Helper()
+	image, kern := imagetest.WithKernel(given, image) // the shipped kernel, as the stock host adds it
 	in := dagcbor.MustEncode(map[string]any{"image": image, "apps": apps, "identity": identity, "handle": h})
 	c, err := cid.Prefix{Version: 1, Codec: cid.DagCBOR, MhType: mh.SHA2_256, MhLength: -1}.Sum(in)
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	given[string(c.Bytes())] = in
-	out, err := e.p.Image(e.ctx, h, given, c, time.Unix(1764547200, 0))
+	out, err := e.p.Image(e.ctx, h, kern, given, c, time.Unix(1764547200, 0))
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -765,7 +768,7 @@ func (e *env) checkArrival(h string, a arrival) checked {
 	e.t.Helper()
 	e.boot(h)
 	in := dagcbor.MustEncode(map[string]any{"arrival": a.a, "time": a.at.UnixNano()})
-	k, err := e.eng.NewKernel()
+	k, err := e.eng.NewKernel(fuel.RawCID(kernelwasm.Bytes()), func() ([]byte, error) { return kernelwasm.Bytes(), nil })
 	if err != nil {
 		e.t.Fatal(err)
 	}

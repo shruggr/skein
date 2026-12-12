@@ -13,7 +13,7 @@ import (
 
 // THE TABLE of the kernel's 23 imports (kernel-zig/src/wasm_store.zig `shim`, engine_host.zig `shim`,
 // wasm.zig `peer`): defined once per Engine. An import is added or changed here, and only here;
-// NewEngine refuses a kernel whose import list differs.
+// a kernel whose import list differs is refused at its first use (Engine.NewKernel).
 //
 // Each import finds its Kernel with c.Data(). A failure inside an import (an error returned by
 // `impl`) unwinds the kernel's call and kills the Kernel (ErrDead): store errors where the import

@@ -44,7 +44,7 @@ var (
 func allEngines(t testing.TB) ([]*kernel.Engine, []string) {
 	enginesOnce.Do(func() {
 		for _, b := range enginetest.Backends() {
-			e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+			e, err := kernel.NewEngine(b.New(), fuelwasm.Bytes())
 			if err != nil {
 				enginesErr = fmt.Errorf("%s: %w", b.Name, err)
 				return

@@ -15,6 +15,7 @@ import (
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
+	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
 // bootTxstatus: instance h made from the default image with the chain slice's fixture app txstatus
@@ -25,8 +26,9 @@ func bootTxstatus(t testing.TB, p *Pool, s store.Engine, h string) {
 	given := map[string][]byte{}
 	img := walk(t, given, filepath.Join(root, "images", "default"))
 	img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": gitBlob(given, []byte(`{"install": ["../txstatus"]}`))})
+	img, kern := imagetest.WithKernel(given, img) // the shipped kernel, as the stock host adds it
 	app := walk(t, given, filepath.Join(root, "kernel-zig", "test", "call", "txstatus"))
-	out, err := p.Image(context.Background(), h, given, bootInput(t, given, img, map[string]any{"../txstatus": app}, h), time.Unix(1764547200, 0))
+	out, err := p.Image(context.Background(), h, kern, given, bootInput(t, given, img, map[string]any{"../txstatus": app}, h), time.Unix(1764547200, 0))
 	if err != nil || !out.Wrote {
 		t.Fatalf("not made: %+v %s %v", out, bodyOf(out.Response), err)
 	}

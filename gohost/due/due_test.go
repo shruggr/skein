@@ -52,7 +52,7 @@ type node struct {
 func newNode(t *testing.T, s store.Engine) *node {
 	t.Helper()
 	n := &node{t: t, ctx: context.Background(), s: s}
-	eng, err := kernel.NewEngine(enginetest.Backends()[0].New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+	eng, err := kernel.NewEngine(enginetest.Backends()[0].New(), fuelwasm.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,6 +161,7 @@ func txstatusImage(t testing.TB, handle string) (map[string][]byte, cid.Cid) {
 	}
 	img := files(filepath.Join(fixture.Root(), "images", "default"))
 	img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": blob([]byte(`{"install": ["../txstatus"]}`))})
+	img, _ = imagetest.WithKernel(given, img) // the shipped kernel, as the stock host adds it
 	apps := map[string]any{"../txstatus": files(fixture.Txstatus())}
 	b := dagcbor.MustEncode(map[string]any{"image": img, "apps": apps, "identity": fixture.Identity, "handle": handle})
 	in, err := cid.Prefix{Version: 1, Codec: cid.DagCBOR, MhType: mh.SHA2_256, MhLength: -1}.Sum(b)
@@ -284,7 +285,7 @@ func TestCrashChild(t *testing.T) {
 	s := &exitAt{Engine: base, at: 2}
 	n := newNode(t, s)
 	given, in := txstatusImage(t, h)
-	if out, err := n.p.Image(n.ctx, h, given, in, time.Unix(1764547200, 0)); err != nil || !out.Wrote {
+	if out, err := n.p.Image(n.ctx, h, kernelwasm.Bytes(), given, in, time.Unix(1764547200, 0)); err != nil || !out.Wrote {
 		t.Fatalf("the image: %+v %v", out, err)
 	}
 	// The request's view pass and its one job, which writes its admitting step (the first write armed).

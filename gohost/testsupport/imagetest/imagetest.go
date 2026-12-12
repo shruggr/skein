@@ -68,6 +68,9 @@ type Spec struct {
 type Built struct {
 	Given map[string][]byte // every block the call may read: the files' git blobs and the input object, by CID bytes
 	Input cid.Cid           // the boot input object's CID
+	// Kernel: the image's etc/kernel.wasm, the code that runs the {image} call (pool.Pool.Image's
+	// kernel); nil with Spec.NoKernel.
+	Kernel []byte
 }
 
 // Arrival: the {image} arrival of b.
@@ -143,6 +146,7 @@ func Build(s Spec) (Built, error) {
 		}
 		files["etc/kernel.wasm"] = k
 	}
+	kern := files["etc/kernel.wasm"]
 	for _, p := range sortedKeys(files) {
 		image = append(image, file(p, files[p], "100644"))
 	}
@@ -156,7 +160,16 @@ func Build(s Spec) (Built, error) {
 		return Built{}, err
 	}
 	given[string(c.Bytes())] = b
-	return Built{Given: given, Input: c}, nil
+	return Built{Given: given, Input: c, Kernel: kern}, nil
+}
+
+// WithKernel: an image's walked file list (each {path, mode, blob}) with the shipped kernel as
+// etc/kernel.wasm, its git blob put in given — as the stock host's boot adds it to an image that
+// carries none (plan-ka-kernelcode A1, A6) — and the kernel's bytes, for pool.Pool.Image.
+func WithKernel(given map[string][]byte, files []any) ([]any, []byte) {
+	c, obj := Blob(kernelwasm.Bytes())
+	given[string(c.Bytes())] = obj
+	return append(files, map[string]any{"path": "etc/kernel.wasm", "mode": "100644", "blob": c}), kernelwasm.Bytes()
 }
 
 // MustBuild: Build, or the test fails.

@@ -46,6 +46,10 @@ func TestBootWritesOnlyThePlan(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			files, kern, err := m.withKernel(src, files)
+			if err != nil {
+				t.Fatal(err)
+			}
 			id, err := k.Identity(tsHandle)
 			if err != nil {
 				t.Fatal(err)
@@ -67,7 +71,7 @@ func TestBootWritesOnlyThePlan(t *testing.T) {
 
 			// The first call, as the Maker makes it: 200 {need}, nothing written.
 			low := s.Low()
-			out, err := p.Image(bg, tsHandle, first, firstIn, time.Now())
+			out, err := p.Image(bg, tsHandle, kern, first, firstIn, time.Now())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -135,7 +139,7 @@ func TestBootWritesOnlyThePlan(t *testing.T) {
 			// A third {image}: 409 ERR_MADE, nothing written.
 			commits, puts, keys := s.count(s.commits, tsHandle), s.count(s.puts, tsHandle), dumpSet(t, s, tsHandle)
 			low = s.Low()
-			out, err = p.Image(bg, tsHandle, given, made, time.Now())
+			out, err = p.Image(bg, tsHandle, kern, given, made, time.Now())
 			if err != nil {
 				t.Fatal(err)
 			}

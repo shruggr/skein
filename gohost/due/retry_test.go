@@ -12,6 +12,7 @@ import (
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/due"
+	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/pebble"
 )
@@ -76,7 +77,7 @@ func (w *holdingWriter) Chain(p store.ChainPart) error {
 func (n *node) boot(handle string) {
 	n.t.Helper()
 	given, in := txstatusImage(n.t, handle)
-	if out, err := n.p.Image(n.ctx, handle, given, in, time.Unix(1764547200, 0)); err != nil || !out.Wrote {
+	if out, err := n.p.Image(n.ctx, handle, kernelwasm.Bytes(), given, in, time.Unix(1764547200, 0)); err != nil || !out.Wrote {
 		n.t.Fatalf("the image: %+v %v", out, err)
 	}
 }

@@ -108,7 +108,7 @@ func (v *env) signAppWith(h string, rows []any, grants map[string][]string) []by
 	app.Services = []string{"signer"}
 	im := imagetest.MustBuild(t, imagetest.Spec{Rows: rows, Apps: []imagetest.App{app}, Grants: grants, Identity: id, Handle: h})
 	v.h.setRunning(h, true, nil)
-	out, err := v.h.Pool().Image(context.Background(), h, im.Given, im.Input, time.Unix(1, 0))
+	out, err := v.h.Pool().Image(context.Background(), h, im.Kernel, im.Given, im.Input, time.Unix(1, 0))
 	if err != nil {
 		t.Fatal(err)
 	}

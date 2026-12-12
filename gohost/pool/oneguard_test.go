@@ -81,7 +81,7 @@ func newKey(t testing.TB) *ec.PrivateKey {
 // built a step; its answer.
 func checkW(t testing.TB, w *Writer, x arrival) kernel.Entered {
 	t.Helper()
-	e, err := w.p.call(w.ctx, w.handle, w.st, x.in(t), nil)
+	e, err := w.p.call(w.ctx, w.handle, w.st, x.in(t), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -25,7 +25,6 @@ import (
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernel"
-	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
@@ -44,7 +43,7 @@ var (
 
 func engine(t testing.TB) *kernel.Engine {
 	engOnce.Do(func() {
-		eng, engErr = kernel.NewEngine(enginetest.Backends()[0].New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+		eng, engErr = kernel.NewEngine(enginetest.Backends()[0].New(), fuelwasm.Bytes())
 	})
 	if engErr != nil {
 		t.Fatal(engErr)
@@ -912,7 +911,7 @@ func (w *world) bootTwo(h string) {
 	}
 	listen := imagetest.App{Name: "listen", Programs: []imagetest.Program{{Role: "listen", Wasm: code("listen")}}}
 	im := imagetest.MustBuild(t, imagetest.Spec{Rows: twoRows, Apps: []imagetest.App{imagetest.Next(code("next")), listen}, Identity: fixture.Identity, Handle: h})
-	out, err := w.p.Image(w.ctx, h, im.Given, im.Input, time.Unix(1, 0))
+	out, err := w.p.Image(w.ctx, h, im.Kernel, im.Given, im.Input, time.Unix(1, 0))
 	if err != nil {
 		t.Fatal(err)
 	}

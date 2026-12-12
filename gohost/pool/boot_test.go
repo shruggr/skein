@@ -90,7 +90,8 @@ func TestBoot(t *testing.T) {
 			given := map[string][]byte{}
 			img := walk(t, given, filepath.Join(root, "images", "default"))
 			img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": gitBlob(given, []byte(`{"install": ["../txstatus"]}`))})
-			ans, err := p.Image(ctx, "node", given, bootInput(t, given, img, map[string]any{}, "node"), at)
+			img, kern := imagetest.WithKernel(given, img) // the shipped kernel, as the stock host adds it
+			ans, err := p.Image(ctx, "node", kern, given, bootInput(t, given, img, map[string]any{}, "node"), at)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -102,7 +103,7 @@ func TestBoot(t *testing.T) {
 			}
 			app := walk(t, given, filepath.Join(root, "kernel-zig", "test", "call", "txstatus"))
 			in := bootInput(t, given, img, map[string]any{"../txstatus": app}, "node")
-			ans, err = p.Image(ctx, "node", given, in, at)
+			ans, err = p.Image(ctx, "node", kern, given, in, at)
 			if err != nil || !ans.Wrote {
 				t.Fatalf("%+v %s %v", ans, bodyOf(ans.Response), err)
 			}
@@ -128,7 +129,7 @@ func TestBoot(t *testing.T) {
 				t.Fatal(err)
 			}
 			keys := dump(t, s, "node")
-			again, err := p.Image(ctx, "node", given, in, at)
+			again, err := p.Image(ctx, "node", kern, given, in, at)
 			if err != nil || again.Wrote || again.Response == nil || again.Response.Status != 409 {
 				t.Fatalf("a second image: %+v %s %v", again, bodyOf(again.Response), err)
 			}

@@ -11,7 +11,6 @@ import (
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernel"
-	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
@@ -33,7 +32,7 @@ func wasm(t *testing.T, name string) []byte {
 // a second image is refused (409), and a request on a system row reaching an app's program runs.
 func TestImageMakesAnInstance(t *testing.T) {
 	b := enginetest.Backends()[0]
-	e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+	e, err := kernel.NewEngine(b.New(), fuelwasm.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +53,7 @@ func TestImageMakesAnInstance(t *testing.T) {
 		Handle:   "a",
 	}
 	im := imagetest.MustBuild(t, spec)
-	out, err := p.Image(ctx, "a", im.Given, im.Input, time.Unix(1, 0))
+	out, err := p.Image(ctx, "a", im.Kernel, im.Given, im.Input, time.Unix(1, 0))
 	if err != nil || !out.Wrote {
 		t.Fatalf("%+v %v", out, err)
 	}
@@ -76,7 +75,7 @@ func TestImageMakesAnInstance(t *testing.T) {
 	if !heads["kernel/head/next/app"] || !heads["kernel/head/probe/app"] {
 		t.Fatalf("first step facts %v", first.Facts)
 	}
-	again, err := p.Image(ctx, "a", im.Given, im.Input, time.Unix(2, 0))
+	again, err := p.Image(ctx, "a", im.Kernel, im.Given, im.Input, time.Unix(2, 0))
 	if err != nil || again.Wrote || again.Response == nil || again.Response.Status != 409 {
 		t.Fatalf("a second image: %+v %v", again, err)
 	}

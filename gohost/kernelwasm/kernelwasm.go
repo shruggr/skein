@@ -1,5 +1,7 @@
-// Package kernelwasm is the wasm kernel the Go host runs: a committed copy of
+// Package kernelwasm is the kernel skein ships: a committed copy of
 // kernel-zig/zig-out/wasm/skein-kernel.wasm (`zig build wasm --release`; a plain `zig build wasm` is a debug build), embedded in the binary.
+// The stock host adds it to an image that carries none (boot.Config.Kernel) and `version` prints it;
+// an instance runs the kernel its `kernel/code` names (plan-ka-kernelcode).
 //
 // THE RULE: a commit that changes the kernel refreshes this copy (./update.sh) in the same commit.
 // kernelwasm_test.go fails when a fresh build in kernel-zig/zig-out differs from the copy.

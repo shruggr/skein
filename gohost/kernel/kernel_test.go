@@ -17,6 +17,7 @@ import (
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/fuel"
 	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/store"
@@ -24,7 +25,8 @@ import (
 	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
-// The import table is the kernel's import list; a module whose imports differ is refused, named.
+// The import table is the kernel's import list; a kernel whose imports differ is refused at its
+// first use, named.
 func TestImportTable(t *testing.T) {
 	for _, b := range enginetest.Backends() {
 		t.Run(b.Name, func(t *testing.T) {
@@ -52,7 +54,14 @@ func TestImportTable(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "skein_store.key_put(i32) -> (i32); this host defines skein_store.key_put(i32, i32, i32, i32, i32) -> (i32)") {
 				t.Fatalf("%v", err)
 			}
-			if _, err := NewEngine(b.New(), enginetest.EmptyModule()); err == nil || !strings.Contains(err.Error(), "env.x() -> (); this host defines no such import") {
+			// A kernel whose imports differ is refused at its first use (plan-ka-kernelcode K-D10), named.
+			e, err := NewEngine(b.New())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			empty := enginetest.EmptyModule()
+			if _, err := e.NewKernel(fuel.RawCID(empty), func() ([]byte, error) { return empty, nil }); err == nil || !strings.Contains(err.Error(), "env.x() -> (); this host defines no such import") {
 				t.Fatalf("a module with other imports: %v", err)
 			}
 		})

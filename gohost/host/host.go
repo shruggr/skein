@@ -254,9 +254,10 @@ func (h *Host) start(ctx context.Context) error {
 	if h.ks, err = keys.Master(root, c.KeyName, 0, h.sg); err != nil {
 		return fmt.Errorf("host: the key name %q: %w", c.KeyName, err)
 	}
-	// 4. The kernel, and the fuel compiler this host has (skein's: the one the kernel declares in an
-	// instance's first step).
-	if h.eng, err = kernel.NewEngine(h.rt, kernelwasm.Bytes(), fuelwasm.Bytes()); err != nil {
+	// 4. The engine and the fuel compiler this host has (skein's: the one the kernel declares in an
+	// instance's first step). Each instance runs the kernel its `kernel/code` names; the binary ships
+	// one kernel (kernelwasm), added to images that carry none (boot.Config.Kernel, below).
+	if h.eng, err = kernel.NewEngine(h.rt, fuelwasm.Bytes()); err != nil {
 		return err
 	}
 	// 4a. The chain service (every host has it; kernel-app section 6: part of the host interface): the
