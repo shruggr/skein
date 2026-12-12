@@ -12,6 +12,7 @@ import (
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/pebble"
+	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
 // plan-ka-chain 8: the chain call `submit` from a handler (txstatus's /txstatus/make, make2 and
@@ -65,7 +66,7 @@ func TestSubmitSameHalfAsRoute(t *testing.T) {
 		e2.headers(from, raw)
 		a := e.c.Spend(f, 0, 900, nil)
 
-		_, half, err := e.s.Check(e.ctx, dagcbor.MustEncode(map[string]any{"beef": beefOf(t, a)}), nil)
+		_, half, err := e.s.Check(e.ctx, dagcbor.MustEncode(map[string]any{"beef": chaintest.Object(t, beefOf(t, a))}), nil)
 		if err != nil || half == nil {
 			t.Fatalf("%v %v", half, err)
 		}

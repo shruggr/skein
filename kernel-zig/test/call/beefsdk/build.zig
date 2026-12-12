@@ -2,7 +2,8 @@
 // Zig 0.16.0, wasm32-wasi, over the SDK (`cbor`, `sk`, `chain`).
 //
 //   zig build        → zig-out/bin/beefsdk.wasm
-//   zig build bin    the same, written to bin/beefsdk.wasm (the app tree's module; committed)
+//   zig build bin    the same, written to bin/beefsdk.wasm (the app tree's module; committed), and
+//                    the SDK's BEEF type module to bin/beef.wasm (the row's `type`)
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
@@ -24,5 +25,6 @@ pub fn build(b: *std.Build) void {
 
     const bin = b.addUpdateSourceFiles();
     bin.addCopyFileToSource(exe.getEmittedBin(), "bin/beefsdk.wasm");
+    bin.addCopyFileToSource(sdk.artifact("beef").getEmittedBin(), "bin/beef.wasm");
     b.step("bin", "write the module into the app tree: bin/beefsdk.wasm").dependOn(&bin.step);
 }

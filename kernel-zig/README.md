@@ -57,8 +57,8 @@ first step, `kernel/thread/<T>` at place 0 — scheduler.zig carriedOf).
 **An app reads a step whole** (`scheduler.zig` factView): a `kernel/step` row's record, or a
 `kernel/thread/<T>` row's at place 0, is the step's contract `{tick, parent?, thread, at, fuel,
 arrival, facts, ended, client?}` — its arrival as its handler was handed it (a request `{method, path,
-query, headers, body, sender?, id}`: the path rebased by the door's base, a kernel.beef row's body the
-BEEF's bytes, the sender the door proved; a delivery `{name, record, sender?, id}`; the status or
+query, headers, body, sender?, id}`: the path rebased by the door's base, a typed row's body the
+type's object (a kernel.beef row's the BEEF object), the sender the door proved; a delivery `{name, record, sender?, id}`; the status or
 image record; a continuation's `{outcomes}`), `client` the answer read by its link; the door's
 `passed` and the kernel part are not handed. A `kernel/thread/<T>` row at a place > 0 (a marker) is T's
 opening, its firing's record read by its link. The same view is a firing's record when an `on` hears a
@@ -92,14 +92,17 @@ makes the call again, with the same time, until written. A due call that fails w
 thread stays due and the call is made again.
 
 THE CHAIN is part of the host interface: the kernel asks it through one host function,
-`chain.check` — `{beef}` for a route's `kernel.beef`, `{reject}` for `kernel.reject` — and gets
+`chain.check` — `{beef: <the BEEF object>}` for a route's `kernel.beef`, `{reject}` for
+`kernel.reject` — and gets
 `{pass}` or `{refused}`; the chain module runs in the host, as its own wasm, and the host keeps the
 chain's HALF (the records it would write, the versions it read) with the call and adds it to that
 call's write, only that one (a version it read that changed refuses the write). A `kernel.beef`
-row's stored request record keeps the BEEF's envelope where the body was; a check after it and the
-handler are handed the BEEF's exact bytes, rebuilt from the blocks the instance keeps (a block not
-held: the host's fault, nothing written), and kernel.beef's `passed` entry is the chain's pass
-`{txid, version, status}`. That step states the
+row names the BEEF type (the SDK's `beef.wasm`; a row that names none: 500 ERR_CHECK): the type's
+map stores the BEEF's envelope where the body was, with the pointer record, the transactions and the
+BUMPs' merkle nodes as blocks; kernel.beef hands the chain the request's BEEF object and only
+verifies and follows; a check after it and the handler are handed the BEEF object (the type's
+hydrate, rebuilt from the blocks the instance keeps; a block not held: the host's fault, nothing
+written), and kernel.beef's `passed` entry is the chain's pass `{txid, version, status}`. That step states the
 FOLLOW FACT `kernel/chain/tx/<txid hex>` `{txid, version, status}` when the instance does not follow
 the transaction yet. The host's chain status service hands each follower the chain's status as the
 arrival `{answer: {from: "chain", name, body}}`: the kernel verifies its proof itself
@@ -108,7 +111,7 @@ than what the fact holds, and builds ONE step, `kernel.chain`, stating the fact'
 `{txid, version, status, outputs?, last}` — `last` the link to the chain's status record, which the step
 keeps with what it links (the transaction, the proof record and nodes, the header record and header:
 each block once by CID, the chain area's own CIDs; never the answer whole) — and an app hears it with `on`. A PROGRAM hands the chain a
-BEEF itself with the import `submit` (plan-ka-chain 8) — the same one host function, the same input
+BEEF object itself with the import `submit` (plan-ka-chain 8) — the same one host function, the same input
 as `kernel.beef`; its app holds the `chain` service — from a step, a check and their in-VM callees,
 any number per step: it gets `{pass: {txid, version, status}}` or the chain's `{refused}`. A later
 submit is checked over the call's earlier halves (the host's pending read) and the host joins them

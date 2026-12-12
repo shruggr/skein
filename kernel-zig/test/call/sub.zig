@@ -3,7 +3,8 @@
 //! `submit` from a step, a check, an in-VM callee, a read and a kernel call. One program (role
 //! `sub`), written against the raw `skein` imports and the SDK's dag-cbor codec.
 //!
-//! What it submits: a dag-cbor {beefs: [bytes]}, each BEEF handed to `submit` in order; what each
+//! What it submits: a dag-cbor {beefs: [<a BEEF object>]}, each object handed to `submit` (its
+//! dag-cbor) in order; what each
 //! came to is listed in `answers`: the import's answer decoded ({pass} | {refused}), or {error: <its
 //! text>} when the import failed (-1) — the program goes on either way.
 //!
@@ -25,7 +26,7 @@ const Value = cbor.Value;
 
 const sk = struct {
     extern "skein" fn input(out: [*]u8, cap: u32) i32;
-    extern "skein" fn submit(beef: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn submit(object: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn call(ref: [*]const u8, ref_len: u32, arg: [*]const u8, arg_len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
     extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
@@ -69,14 +70,14 @@ fn wrap(a: std.mem.Allocator, key: []const u8, v: Value) Value {
     return m.value();
 }
 
-/// Each BEEF of `what` ({beefs: [bytes]}) to `submit`, in order: {answers: [...]}.
+/// Each BEEF object of `what` ({beefs: [<object>]}) to `submit` (its dag-cbor), in order: {answers: [...]}.
 fn submitAll(a: std.mem.Allocator, what: Value) Value {
     const bs = what.get("beefs") orelse fail("no beefs");
     if (bs != .array) fail("beefs: not a list");
     const out = a.alloc(Value, bs.array.len) catch fail("oom");
     for (bs.array, out) |b, *o| {
-        const beef = Value.bytesOf(b) orelse fail("a beef: not bytes");
-        const n = sk.submit(beef.ptr, @intCast(beef.len), &scratch, 0);
+        const object = cbor.encode(a, b) catch fail("encode");
+        const n = sk.submit(object.ptr, @intCast(object.len), &scratch, 0);
         o.* = if (n < 0)
             wrap(a, "error", cbor.string(a.dupe(u8, lastError()) catch fail("oom")))
         else

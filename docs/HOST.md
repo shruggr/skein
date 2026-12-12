@@ -233,7 +233,8 @@ reads, the chain's half and the writes. `kernel.Peers` is what the host answers 
 
 - `Wallet`: a BRC-100 request frame → a result frame, for the instance's key (skein's signer module
   answers it: `gohost/signer` over `gohost/signerwasm`);
-- `ChainCheck`: `chain.check` (`gohost/chain` over `gohost/chainwasm`);
+- `ChainCheck`: `chain.check` (`gohost/chain` over `gohost/chainwasm`): `{beef: <the BEEF object>}`
+  or `{reject}`; the host hands the object to the chain module as it is and never reads it;
 - `BRC104`: signs the kernel's answers to BRC-104 requests (`gohost/auth` over `gohost/authwasm`);
 - `Source`: a read-only view of the chain's records (`store.ChainSource`); the kernel asks for no other;
 - `Notify`: the kernel's log lines.

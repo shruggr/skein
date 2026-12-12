@@ -6,10 +6,13 @@
 //!   sees   a typed row's check: passes {object: <its body, the object>, ids: <how many>}; a body
 //!          whose object holds a part "no": refused 403 ERR_NO
 //!   take   a typed row's handler: states `typed/part` with the first id it was handed (stateId),
-//!          states the typed fact `typed/note` (the type `split` on "x,y"), reads it back, reads its
+//!          subscribes its class `heard` to `typed/note` (on), states the typed fact `typed/note`
+//!          (the type `split` on "x,y"), reads it back, reads its
 //!          thread's first step (the admitting step, as an app reads it); answers 200 dag-cbor {object,
 //!          ids, seen: <what sees passed>, note: <the note's row record>, note_ids, note_id: <its
 //!          stored form's ID>, walked: <the admitting step's request body>}
+//!   heard  each `typed/note` that lands after a `take` (a firing of a typed fact): states
+//!          `typed/heard` {record: <the firing's record, the type's object>, id: <the firing's id>}
 //!   plain  an untyped row's check and handler: the body as bytes; answers {body}
 const std = @import("std");
 const cbor = @import("cbor");
@@ -25,7 +28,7 @@ const split_text = "bafkreihnqcia3n7w3bi5q2yx6brspvccqsyiw4ev2iy6at2ngysodgxhmm"
 
 pub fn main() u8 {
     return sk.program(.{
-        .classes = .{ .take = sk.Class(None, .{ .start = take }), .plain = sk.Class(None, .{ .start = plainTake }) },
+        .classes = .{ .take = sk.Class(None, .{ .start = take }), .plain = sk.Class(None, .{ .start = plainTake }), .heard = sk.Class(None, .{ .start = heard }) },
         .checks = .{ .sees = sees, .plain = plainSees },
     });
 }
@@ -52,6 +55,7 @@ fn take(_: *None, arr: sk.ArrivalOf(Value), s: *sk.Step) anyerror!sk.Next {
     try body.put("ids", try idsValue(s.a, req.ids));
     try body.put("seen", req.passed[0] orelse .null);
     if (req.ids.len > 0) try s.stateId("typed/part", req.ids[0]);
+    try sk.on("typed/note", "heard");
     // A typed fact: stated, then read back as the type's object.
     const split = try cid.parse(s.a, split_text);
     const note = try s.stateTyped("typed/note", split, "x,y");
@@ -73,6 +77,17 @@ fn take(_: *None, arr: sk.ArrivalOf(Value), s: *sk.Step) anyerror!sk.Next {
     try m.put("type", cbor.string("application/cbor"));
     try m.put("body", .{ .bytes = try cbor.encode(s.a, body.value()) });
     return s.done(m.value());
+}
+
+/// A typed fact's firing: its record as handed (the type's object), and its id.
+fn heard(_: *None, arr: sk.ArrivalOf(Value), s: *sk.Step) anyerror!sk.Next {
+    const f = arr.kind.firing;
+    var m = cbor.MapBuilder.init(s.a);
+    try m.put("event", cbor.string("typed/heard"));
+    try m.put("record", f.record);
+    try m.put("id", if (f.id) |*x| cbor.cidv(x.cid()) else .null);
+    _ = try s.state(m.value());
+    return s.done(Value.null);
 }
 
 fn plainSees(_: *sk.Check, in: sk.CheckInput) anyerror!sk.Verdict {

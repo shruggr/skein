@@ -339,7 +339,7 @@ body's bytes as sent.
 
 The kernel holds no list of types. Any app can write one with the SDK's `types` module and ship it in
 its tree. The SDK carries the BRC-33 type (a messagebox send), built as `brc33.wasm` and named by
-`brc33_name`. A type module runs like a check, on its own fuel (`callFuelLimit`), with `input` as its
+`brc33_name`, and the BEEF type (§10), built as `beef.wasm` and named by `beef_name`. A type module runs like a check, on its own fuel (`callFuelLimit`), with `input` as its
 only import: it reads nothing else and writes nothing.
 <!-- kernel-zig/src/types.zig; scheduler.zig typedAdmit, handOut; skein-sdk lib/types.zig, lib/brc33.zig -->
 
@@ -371,7 +371,8 @@ stated). Nothing is copied.
 `s.stateTyped(name, type, bytes)` states a **typed fact**: the bytes mapped by the type module `type`
 (its binary CID). The kernel maps them, checks that hydrating gives the bytes back, stores the blocks
 and states the stored form under `name`. It returns the stored form's ID. A `facts` read of the fact
-hands the type's object as `record`, with `ids`. A type's refusal or fault fails the call.
+hands the type's object as `record`, with `ids`; so does the firing of an `on` subscriber of the
+fact's name in the instance. A type's refusal or fault fails the call.
 
 Facts land with the step or not at all.
 <!-- kernel-zig/src/scheduler.zig:3256-3295 -->
@@ -583,13 +584,19 @@ instance's key: `check` is `"verified"`); what cannot be checked is recorded as 
 An app that hands transactions to the chain asks for the service in its manifest:
 `"services": ["chain"]`. Then:
 
-- `c.submit(beef)` in a step, a check or a call: `.pass = {txid, version, status}` or `.refused`. What
-  the chain would record lands with the step (a check's: with the admitting step), or not at all.
-- Or name the kernel's check `kernel.beef` in a request row's `checks`: the request's body is the BEEF.
-  The checks after it and the handler get `body` as the BEEF's exact bytes; parse them with the SDK's
-  `chain` module (`chain.beef.parse`). Its entry in `passed` is the chain's pass:
-  `sk.Passed.of(req.passed[i])` gives `{txid, version, status}`.
-<!-- kernel-zig/test/call/beefsdk (an SDK app on such a row); skein-sdk lib/thread.zig Passed.of -->
+- The chain takes a BEEF as the **BEEF object** (the SDK's `chain.record.Object`): `Object.fromWire(a,
+  bytes)` makes one from a BEEF's bytes, or gives the BEEF type's refusal; `o.wire(a)` gives the bytes
+  back ([CHAIN.md](CHAIN.md)).
+- `c.submit(object)` in a step, a check or a call: `.pass = {txid, version, status}` or `.refused`.
+  What the chain would record lands with the step (a check's: with the admitting step), or not at all.
+- Or name the kernel's check `kernel.beef` in a request row's `checks`. The row names the BEEF type
+  (`"type"`: the CID of the SDK's `beef.wasm`, which the app carries in `types`): the body is mapped
+  by it at entry, and the checks after it and the handler get `body` as the BEEF object
+  (`sk.CheckInputOf(sk.Value)`, `sk.ArrivalOf(sk.Value)`; read it with `chain.record.Object.decode`).
+  Its entry in `passed` is the chain's pass: `sk.Passed.of(req.passed[i])` gives
+  `{txid, version, status}`.
+<!-- kernel-zig/test/call/beefsdk (an SDK app on such a row); kernel-zig/test/call/txstatus;
+skein-sdk lib/thread.zig Passed.of, chain/src/record.zig Object -->
 - After a pass, the instance follows the transaction: `kernel/chain/tx/<txid hex>` is stated now and
   again for each later status. `sk.on("kernel/chain/tx/<txid hex>", "<class>")` starts a thread on each.
 

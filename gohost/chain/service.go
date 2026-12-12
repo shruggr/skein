@@ -195,7 +195,8 @@ func (s *Service) Tip() Tip {
 const retries = 16
 
 // Check: THE CHAIN'S ONE HOST FUNCTION, `chain.check` (kernel-app section 6; the kernel's
-// scheduler.zig chainSubmit; pool.Chain): a dag-cbor `{beef: bytes}` (a BEEF, whoever hands it) or
+// scheduler.zig chainSubmit; pool.Chain): a dag-cbor `{beef: <the BEEF object>}` (the BEEF type's
+// object, whoever hands it; handed to the module as it is — its shape is the module's to check) or
 // `{reject: {txid, reason, statement}}` (kernel.reject). The module validates it and works out its
 // WHOLE HALF over the chain as it stands — the records it would write and the versions it read —
 // and the call answers at once: `{pass: {…}}` with the half as the store's conditions, or
@@ -215,9 +216,13 @@ func (s *Service) Check(ctx context.Context, req []byte, pending *store.ChainPar
 	if err != nil || len(m) != 1 {
 		return nil, nil, errors.New("chain.check: want {beef} or {reject}")
 	}
+	in, err := dagcbor.Fields(req)
+	if err != nil {
+		return nil, nil, errors.New("chain.check: want {beef} or {reject}")
+	}
 	var op string
 	var v map[string]any
-	if b, ok := m["beef"].([]byte); ok {
+	if b, ok := in["beef"]; ok {
 		op, v = "beef", map[string]any{"beef": b}
 	} else if r, ok := m["reject"].(map[string]any); ok {
 		op, v = "reject", r

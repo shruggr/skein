@@ -6,17 +6,23 @@
 //! chain area as a condition of the commit: a route whose check reads a chain fact's latest version
 //! through the one read with a source (peek; no instance reads another: the source is `chain`),
 //! recorded and read back; and a route that states a fact of the instance's own (say). Written against the raw `skein`
-//! imports and the SDK's dag-cbor codec only, as test/call/next.zig.
+//! imports and the SDK's dag-cbor codec, as test/call/next.zig, and the SDK's chain package for the
+//! BEEF's one shape (`chain.record.Object`).
 //!
-//! And the chain call `submit` (plan-ka-chain 8): a handler hands the BEEF to the chain itself (make,
-//! make2, makefail), or the row's own check does (submits).
+//! The submit row names the BEEF type (bin/beef.wasm, `type`): its check and handler are handed the
+//! BEEF object. And the chain call `submit` (plan-ka-chain 8) takes a BEEF object: a handler makes
+//! one from the BEEF's wire bytes its request carries (`chain.record.Object.fromWire`) and hands it
+//! to the chain itself (make, make2, makefail), or the row's own check does (submits). Bytes the BEEF
+//! type refuses are answered with its refusal, nothing submitted.
 //!
 //! As a call (input kind "call"), by `fn`:
-//!   submits    the checkmake row's check: the request's body is the BEEF; `submit`s it: a pass is
-//!              handed on {pass: {txid: <hex>}} (the admitting step follows the transaction); the
-//!              chain's refusal is the check's ({refuse: <it>}); the import's error fails the check
-//!   admits     the submit row's own check (before `kernel.beef`): {pass: null} when the request's body
-//!              is bytes and not empty; else {refuse: {status: 400, code: "ERR_EMPTY", reason}}
+//!   submits    the checkmake row's check: the request's body is the BEEF's bytes; `submit`s the
+//!              object they make: a pass is handed on {pass: {txid: <hex>}} (the admitting step
+//!              follows the transaction); the chain's refusal (or the type's) is the check's
+//!              ({refuse: <it>}); the import's error fails the check
+//!   admits     the rows' own check (the submit row's before `kernel.beef`): {pass: null} when the
+//!              request's body is a type's object (the submit row's BEEF object) or bytes not empty;
+//!              else {refuse: {status: 400, code: "ERR_EMPTY", reason}}
 //!   read       the read row /txstatus/tx/<txid hex>: {status: 200, body: dag-cbor {txid, submitted:
 //!              bool, status: <text | null>, heard: <text | null>}} from this instance's own facts
 //!              (latest): txstatus/tx/<txid> (submitted), the follow fact kernel/chain/tx/<txid> (the
@@ -34,12 +40,12 @@
 //!              <name>; 404 {error} when it holds none
 //! As a step (input kind "step": {class, method, arrival, …}; output {fields, next: {done}}), by
 //! `class` (each has one method, `start`):
-//!   submitted  the submit row's handler: its request's body is the BEEF's bytes as sent (kernel.beef
-//!              stored them taken apart; the kernel rebuilds them for the handler), and kernel.beef's
-//!              `passed` entry the chain's pass {txid: bytes(32), version, status} (the txid the check
-//!              proved); states the fact txstatus/tx/<txid hex> {submitted: true}, subscribes its class
-//!              `status` to the instance's follow fact — on("kernel/chain/tx/<txid hex>", "status") —
-//!              and answers {status: 200, body: dag-cbor {txid: <hex>, sha256: <of the body's bytes>}}
+//!   submitted  the submit row's handler: its request's body is the BEEF object (the BEEF type's
+//!              hydrate), and kernel.beef's `passed` entry the chain's pass {txid: bytes(32), version,
+//!              status} (the txid the check proved); states the fact txstatus/tx/<txid hex>
+//!              {submitted: true}, subscribes its class `status` to the instance's follow fact —
+//!              on("kernel/chain/tx/<txid hex>", "status") — and answers {status: 200, body: dag-cbor
+//!              {txid: <hex>, sha256: <of the wire bytes the object gives back>}}
 //!   status     each new version of the follow fact (a firing {name, record, passed, id}: the
 //!              record {txid, version, status, outputs?, last?}, the status the instance took from
 //!              the chain; `last` the link to the chain's record of it); states the fact txstatus/status/<txid hex> {status: record.status,
@@ -47,16 +53,20 @@
 //!   say        the say row's handler: the body dag-cbor {name, value}; `name` under txstatus/ (else
 //!              {status: 400, body: {error}}, nothing stated); states the fact <name> {value}, answers
 //!              {status: 200, body: dag-cbor {fact: <name>}}
-//!   make       the make row's handler: the request's body is the BEEF; `submit`s it. A pass: the step
+//!   make       the make row's handler: the request's body is the BEEF's bytes; `submit`s the object
+//!              they make. A pass: the step
 //!              follows the transaction (the kernel states kernel/chain/tx/<txid hex>); states
 //!              txstatus/tx/<txid hex> {made: true}, subscribes its class `status` to the follow fact
 //!              and answers {status: 200, body: dag-cbor {txid: <hex>}}. The chain's refusal: answers
-//!              {status: <its status>, body: dag-cbor {code, reason}}, nothing stated
-//!   make2      the make2 row's handler: the body dag-cbor {beefs: [bytes]}; `submit`s each in order,
+//!              {status: <its status>, body: dag-cbor {code, reason}}, nothing stated (the type's
+//!              refusal of the bytes the same)
+//!   make2      the make2 row's handler: the body dag-cbor {beefs: [bytes]}; `submit`s the object
+//!              each makes, in order,
 //!              a later one checked over the earlier ones' (one step, one write: all of them land or
 //!              none does); answers {status: 200, body: dag-cbor {answers: [{txid: <hex>} |
 //!              {refused: {status, code, reason}}]}}
-//!   makefail   the makefail row's handler: `submit`s the body (the BEEF), then fails (exit 1): the
+//!   makefail   the makefail row's handler: `submit`s the object the body (the BEEF's bytes)
+//!              makes, then fails (exit 1): the
 //!              failed step lands nothing, in the chain neither
 //!   checkmade  the checkmake row's handler: what its check handed on (passed[0] {txid}); states
 //!              txstatus/tx/<txid hex> {made: true}, subscribes `status` to the follow fact and answers
@@ -66,6 +76,7 @@
 //!              version, cid, record}, answers {status: 200, body: dag-cbor {fact, version}}
 const std = @import("std");
 const cbor = @import("cbor");
+const chain = @import("chain");
 const Value = cbor.Value;
 
 const sk = struct {
@@ -73,7 +84,7 @@ const sk = struct {
     extern "skein" fn state(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn on(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
     extern "skein" fn facts(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
-    extern "skein" fn submit(beef: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn submit(object: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
     extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
 };
@@ -172,10 +183,24 @@ fn doneNull(a: std.mem.Allocator) void {
     write(a, m.value());
 }
 
-/// `submit(beef)`: {pass: {txid, version, status}} | {refused: {status, code, reason}}; the import's
-/// error fails the program.
+/// `submit` of the BEEF object a BEEF's wire bytes make (chain.record.Object.fromWire): {pass:
+/// {txid, version, status}} | {refused: {status, code, reason}} — the BEEF type's refusal of the
+/// bytes as such, nothing submitted; the import's error fails the program.
 fn submitted(a: std.mem.Allocator, beef: []const u8) Value {
-    return cbor.decode(a, result(a, sk.submit(beef.ptr, @intCast(beef.len), &scratch, 0), "submit")) catch fail("submit: not dag-cbor");
+    const o = switch (chain.record.Object.fromWire(a, beef) catch fail("fromWire")) {
+        .ok => |o| o,
+        .refused => |r| {
+            var x = cbor.MapBuilder.init(a);
+            x.put("status", cbor.int(r.status)) catch fail("oom");
+            x.put("code", cbor.string(r.code)) catch fail("oom");
+            x.put("reason", cbor.string(r.reason)) catch fail("oom");
+            var m = cbor.MapBuilder.init(a);
+            m.put("refused", x.value()) catch fail("oom");
+            return m.value();
+        },
+    };
+    const object = o.encode(a) catch fail("encode");
+    return cbor.decode(a, result(a, sk.submit(object.ptr, @intCast(object.len), &scratch, 0), "submit")) catch fail("submit: not dag-cbor");
 }
 
 /// A pass's txid (display order) in hex.
@@ -212,10 +237,12 @@ pub fn main() u8 {
     const arr = in.get("arrival") orelse fail("no arrival");
     const req = arr.get("request") orelse Value.null;
     if (std.mem.eql(u8, func, "submitted")) {
-        // What kernel.beef handed on: the body is the BEEF's bytes as sent (the kernel rebuilt them
-        // from the blocks it keeps), and kernel.beef's `passed` entry (the row's second check) the
-        // chain's pass {txid: bytes(32), version, status} — the txid the check proved.
-        const beef = Value.bytesOf(req.get("body")) orelse fail("the body is not bytes");
+        // What kernel.beef handed on: the body is the BEEF object (the BEEF type's hydrate; its wire
+        // bytes as sent come back from it), and kernel.beef's `passed` entry (the row's second check)
+        // the chain's pass {txid: bytes(32), version, status} — the txid the check proved.
+        const obj = req.get("body") orelse fail("no body");
+        const o = chain.record.Object.decode(a, cbor.encode(a, obj) catch fail("encode")) catch fail("the body is not a BEEF object");
+        const beef = o.wire(a) catch fail("the object gives no wire bytes");
         const ps = req.get("passed") orelse fail("no passed");
         if (ps != .array or ps.array.len != 2) fail("passed is not the row's two checks'");
         const t = Value.bytesOf(ps.array[1].get("txid")) orelse fail("kernel.beef's pass names no txid");
@@ -342,8 +369,10 @@ fn call(a: std.mem.Allocator, in: Value) u8 {
         return 0;
     }
     if (std.mem.eql(u8, func, "admits")) {
-        const body = Value.bytesOf(arg.get("body")) orelse "";
-        if (body.len > 0) {
+        // A typed row's body is its type's object (the submit row's: the BEEF object); another
+        // row's, its bytes.
+        const body = arg.get("body") orelse Value.null;
+        if (body == .map or (Value.bytesOf(body) orelse @as([]const u8, "")).len > 0) {
             var m = cbor.MapBuilder.init(a);
             m.put("pass", .null) catch fail("oom");
             write(a, m.value());

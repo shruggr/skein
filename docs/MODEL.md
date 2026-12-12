@@ -152,7 +152,9 @@ stored request then holds the stored form as its body, the door names the type, 
 go with the admitting step. Wherever the request is handed out (the checks, the handler, a step read
 by an app) the kernel hydrates it with the door's type: the body handed is the object, with `ids`
 beside it. A step states a **typed fact** the same way (`stateTyped`): the stored form is the fact's
-content, the step's own part names its type, and a read of the fact hands the object. The signature
+content, the step's own part names its type, and a read of the fact, or a firing of it in the
+instance, hands the object. A BEEF is one such type: a `kernel.beef` row names the BEEF type, and the
+chain takes the BEEF object ([CHAIN.md](CHAIN.md)). The signature
 of a signed request covers the body as sent: re-checking it means hydrating first. A type module runs
 like a check, on its own fuel, with no import but its input; none of it counts in a step's `fuel`.
 The kernel holds no list of types; a row with no type, and a fact stated with `state` or `stateId`,
@@ -267,7 +269,7 @@ Fixed, asked mid-call and answered before the call goes on:
 - **storage**: read facts and blocks; one write at the end;
 - **the wallet**: the seven ProtoWallet methods (BRC-100) for the instance's key, through a signing
   thread; the key never enters the kernel;
-- **the chain**: check a BEEF and work out what it would record; statuses come back as arrivals;
+- **the chain**: check a BEEF object and work out what it would record; statuses come back as arrivals;
 - **run code**: compile and run an app's module, counting its fuel.
 
 By name, **host services**: the kernel states a fact `kernel/srv/<service>/<path>`; a host that has that

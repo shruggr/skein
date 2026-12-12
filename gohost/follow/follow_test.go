@@ -205,7 +205,7 @@ func (w *world) submit(h string, tx *transaction.Transaction) {
 		w.t.Fatal(err)
 	}
 	if held == nil {
-		ans, half, err := w.svc.Check(w.ctx, dagcbor.MustEncode(map[string]any{"beef": chaintest.BEEF(w.t, tx)}), nil)
+		ans, half, err := w.svc.Check(w.ctx, dagcbor.MustEncode(map[string]any{"beef": chaintest.Object(w.t, chaintest.BEEF(w.t, tx))}), nil)
 		if err != nil || half == nil {
 			w.t.Fatalf("chain.check: %v %x", err, ans)
 		}

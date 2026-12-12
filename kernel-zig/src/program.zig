@@ -81,8 +81,9 @@
 //   off(name, len, fn, fn_len) → 0 (0.5.3) the calling app's one subscription of `fn` to
 //                                  `name` ends (the same two arguments as `on`; its others to
 //                                  `name` stay), when the step ends without error
-//   submit(beef, len, out, cap) → n   (plan-ka-chain 8) a BEEF handed to the chain through its one
-//                                  host function, as a route's `kernel.beef` hands its body: dag-cbor
+//   submit(object, len, out, cap) → n (plan-ka-chain 8) a BEEF OBJECT (its dag-cbor: the BEEF
+//                                  type's object) handed to the chain through its one host
+//                                  function, as a route's `kernel.beef` hands its row's: dag-cbor
 //                                  {pass: {txid: bytes(32) display order, version, status}} or
 //                                  {refused: {status, code, reason}} (the chain's word). What the chain
 //                                  would record rides the write of the step (a check's: the admitting
@@ -137,8 +138,8 @@ pub const Host = struct {
     /// {from: <the calling app>, request: <the record, dag-cbor>}. No answer. Bound in a step and its
     /// in-VM callees only.
     srv: *const fn (imp: *Imports, service: []const u8, path: []const u8, record: []const u8) Err!void,
-    /// A BEEF handed to the chain (plan-ka-chain 8): its bytes → dag-cbor {pass} | {refused}.
-    submit: *const fn (imp: *Imports, beef: []const u8) Err![]const u8,
+    /// A BEEF object handed to the chain (plan-ka-chain 8): its dag-cbor → dag-cbor {pass} | {refused}.
+    submit: *const fn (imp: *Imports, object: []const u8) Err![]const u8,
     /// An in-VM call (#40): run the function `ref` ("<app>.<fn>" or "<app>.<role>.<fn>") — its
     /// program's entry with `input()` = {kind: "call", fn, arg, …} — and return what it wrote to
     /// stdout. From a step it is part of the step (its facts and file writes are the step's); from a

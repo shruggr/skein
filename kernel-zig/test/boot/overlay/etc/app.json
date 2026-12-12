@@ -26,12 +26,14 @@
   },
   "requires": [],
   "services": ["chain"],
+  "types": ["beef"],
   "roles": {},
   "routes": [
     {
       "kind": "request",
       "path": "/overlay/submit",
       "role": "anyone",
+      "type": "bafkreiadfs65iux2vamfid2zp5xorhfw3pshpot3pupl3uejkqqc4wueoa",
       "checks": [
         "kernel.beef",
         "overlay.overlay.admits"
@@ -42,6 +44,7 @@
       "kind": "request",
       "path": "/overlay/sync",
       "role": "anyone",
+      "type": "bafkreiadfs65iux2vamfid2zp5xorhfw3pshpot3pupl3uejkqqc4wueoa",
       "checks": [
         "kernel.beef",
         "overlay.overlay.unjudged"

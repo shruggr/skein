@@ -106,7 +106,9 @@ pub const Map = enum(u8) {
 /// only a thread's admitting step's holds `door`; the later steps read both from the thread's first
 /// step); request types by hash (format 36: a request row may name a type, and its request is
 /// stored with the type's stored form as its body, the door naming the type, `door.type`; a step that
-/// states a typed fact names each one's type in its own part, `types: [{i, type}]`). A store in any
+/// states a typed fact names each one's type in its own part, `types: [{i, type}]`; and the BEEF one
+/// such type: a kernel.beef row names the BEEF type, whose map stores the envelope and blocks, the
+/// pointer record's BUMPs without `block` and `proves`). A store in any
 /// other format is refused (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
 pub const FORMAT: i64 = 36;
 

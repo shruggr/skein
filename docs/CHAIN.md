@@ -12,7 +12,7 @@ BRC-96, BRC-233 forms); a **BUMP** is a merkle path (BRC-74).
 
 The kernel asks the chain through one host function, `chain.check`:
 
-- `{beef}`: check this BEEF and work out what the chain would record for it;
+- `{beef}`: check this BEEF object and work out what the chain would record for it;
 - `{reject}`: the chain instance's rejection (below).
 
 The answer is `{pass}` or `{refused}`. With a pass, the host also keeps the chain's **half** with the
@@ -33,9 +33,34 @@ An app that hands BEEFs to the chain holds the kernel service `chain`: its manif
 `"services": ["chain"]` and root approves it at install (the image's install does this).
 <!-- kernel-zig/src/grants.zig services_known; kernel-zig/test/call/txstatus/etc/app.json -->
 
+### The BEEF object
+
+The chain takes a BEEF as an object, never as bytes. The **BEEF object** is the BEEF with its pieces
+resolved: `{form, txid, version, txs, marks, bumps: [{height, levels}], subject?, vout?}`, `txs` each
+transaction's bytes (a txid-only entry stays a link). It is defined once, in the SDK's `chain`
+package (`chain.record.Object`): `Object.fromWire(a, bytes)` makes it from a BEEF's bytes (or gives the
+BEEF type's refusal), `o.wire(a)` gives the bytes back, `o.parse(a)` the parsed BEEF, `o.txid(a)`.
+<!-- skein-sdk chain/src/record.zig Object, objectOf, wireOfObject, parseObject -->
+
+### The BEEF type
+
+The BEEF is one of the request types by hash (MODEL.md): the SDK builds the type module `beef.wasm`
+(`zig build beef`; its name, the CID, as the module `beef_name`). Its `map` takes a body's bytes apart:
+the envelope `{beef, txid, …}` as the request's stored body, and as blocks the pointer record, each
+transaction once and the merkle nodes of every BUMP. It refuses bytes that are no BEEF
+(`400 ERR_BEEF`, "not a BEEF: …") and bytes that are not the BEEF's canonical writing. Its `hydrate`
+gives back the bytes as sent, the BEEF object, and the pointer record's ID. An app that takes BEEFs
+carries `bin/beef.wasm` and names it in its manifest's `types`.
+
+The pointer record states what the bytes state: the BEEF's version and form, its entries, and each
+BUMP's height, root and levels. It states nothing the chain decides; which transactions a BUMP proves
+is worked out by the chain under its own root check and stated as the chain's proof facts.
+<!-- skein-sdk types/beef/beef.zig; chain/src/record.zig take, storedOf, pointerRecord -->
+
 ### `submit`
 
-`submit(beef)` is the SDK call (`s.submit`, `c.submit` on a `Step`, `Check` or `Call`). It answers:
+`submit(object)` is the SDK call (`s.submit`, `c.submit` on a `Step`, `Check` or `Call`); `object` is
+a BEEF object (`chain.record.Object`, or its value). It answers:
 
 - `.pass`: `{txid, version, status}`, the transaction's txid (32 bytes), the version of the chain's
   record for it and its status word after the BEEF (`pending`, `mined`, …); or
@@ -46,24 +71,28 @@ A step, a check and the functions they call in-VM may submit any number of times
 same call is checked over the call's earlier halves, so it may spend what an earlier one carried. From
 a step, the half rides that step's write; from a check, it rides the admitting step's write. A step that
 submits and then fails lands nothing, in the chain neither. A read row cannot submit.
-<!-- skein-sdk lib/thread.zig Step.submit (:252-265), Passed/Submitted (:339-359) -->
+<!-- skein-sdk lib/thread.zig Step.submit, objectBytes; kernel-zig/test/call/txstatus /txstatus/make -->
 
 ### `kernel.beef` as a row's check
 
-A request row may name the kernel's own check `kernel.beef` among its checks: the request's body is
-the BEEF, and the check hands it to the chain exactly as `submit` does. One BEEF per request. A refusal
-from the chain is the request's refusal (`400 ERR_BEEF` for a body that is no BEEF). Wiring faults (the
-row's app does not hold `chain`, the host has no chain) are `500 ERR_CHECK`.
+A request row may name the kernel's own check `kernel.beef` among its checks. The row names the BEEF
+type (`"type": "<beef.wasm's CID>"`): the type maps the body at entry, so a body that is no BEEF is
+refused there, before any check. `kernel.beef` hands the chain the request's BEEF object, exactly as
+`submit` does. One BEEF per request. A refusal from the chain is the request's refusal. Wiring faults
+(the row names no type, the row's app does not hold `chain`, the host has no chain) are
+`500 ERR_CHECK`.
 
-When it passes, the checks after it and the handler get `body` = the BEEF exactly as sent. Parse it
-with the SDK's `chain` module: `chain.beef.parse(a, req.body)`. Its entry in `passed` is the chain's
-pass: `sk.Passed.of(req.passed[i])` gives `{txid, version, status}`, as `submit` answers.
+When it passes, the checks after it and the handler get `body` = the BEEF object (the type's
+hydrate), its `ids` the pointer record's. Read it with `chain.record.Object`: `o.wire(a)` is the BEEF
+exactly as sent. Its entry in `passed` is the chain's pass: `sk.Passed.of(req.passed[i])` gives
+`{txid, version, status}`, as `submit` answers.
 
 The instance keeps the BEEF taken apart, never whole: each transaction once, by its txid; the merkle
-nodes its BUMPs reveal, each once; and a small pointer record that links them. The bytes the checks and
-the handler get are rebuilt from those pieces each time; nothing is stored again for them.
-<!-- kernel-zig/src/scheduler.zig:1021-1083 chainCheck, :963 beefBody, :1150-1170 checkArg;
-kernel-zig/test/call/beefsdk (a check and a handler written with the SDK) -->
+nodes its BUMPs reveal, each once; and the pointer record that links them. The object the checks and
+the handler get is rebuilt from those pieces each time; nothing is stored again for it. The chain,
+given the object, arrives at the same pieces as the type's map.
+<!-- kernel-zig/src/scheduler.zig chainCheck, checkArg; kernel-zig/test/call/beefsdk (a check and a
+handler written with the SDK) -->
 
 ### Hearing statuses
 

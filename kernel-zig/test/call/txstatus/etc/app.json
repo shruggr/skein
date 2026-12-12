@@ -6,6 +6,7 @@
     "txstatus": "bin/txstatus.wasm"
   },
   "services": ["chain"],
+  "types": ["beef"],
   "requires": [],
   "roles": {},
   "routes": [
@@ -13,6 +14,7 @@
       "kind": "request",
       "path": "/txstatus/submit",
       "role": "anyone",
+      "type": "bafkreiadfs65iux2vamfid2zp5xorhfw3pshpot3pupl3uejkqqc4wueoa",
       "checks": ["txstatus.admits", "kernel.beef"],
       "handler": "txstatus.submitted"
     },
@@ -73,5 +75,5 @@
       "handler": "txstatus.read"
     }
   ],
-  "description": "The chain stage's fixture app (kernel-zig/test/call/txstatus): a submit whose body is a BEEF, checked by the host's chain (kernel.beef), the instance following the transaction from then on (kernel/chain/tx/<txid>); its handler records the transaction as the fact txstatus/tx/<txid> and subscribes its class status to the follow fact (on kernel/chain/tx/<txid>), which records each status the instance takes as txstatus/status/<txid>; the read row /txstatus/tx/<txid> answers what it recorded. /txstatus/make, /txstatus/make2 and /txstatus/makefail hand the BEEF to the chain from the handler (submit), /txstatus/checkmake from its own check. /txstatus/say states a fact {value} under a name given; /txstatus/peek's check reads another instance's latest fact (the one read with a source) and hands it on, its handler records it as txstatus/peeked/<source>/<name>, and the read row /txstatus/peeked/<source>/<name> answers it."
+  "description": "The chain stage's fixture app (kernel-zig/test/call/txstatus): a submit whose body is a BEEF, taken apart by the BEEF type (bin/beef.wasm, the row's type) and its object checked by the host's chain (kernel.beef), the instance following the transaction from then on (kernel/chain/tx/<txid>); its handler records the transaction as the fact txstatus/tx/<txid> and subscribes its class status to the follow fact (on kernel/chain/tx/<txid>), which records each status the instance takes as txstatus/status/<txid>; the read row /txstatus/tx/<txid> answers what it recorded. /txstatus/make, /txstatus/make2 and /txstatus/makefail hand the BEEF object their bytes make to the chain from the handler (submit), /txstatus/checkmake from its own check. /txstatus/say states a fact {value} under a name given; /txstatus/peek's check reads another instance's latest fact (the one read with a source) and hands it on, its handler records it as txstatus/peeked/<source>/<name>, and the read row /txstatus/peeked/<source>/<name> answers it."
 }

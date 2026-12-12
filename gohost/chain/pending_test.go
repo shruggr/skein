@@ -6,13 +6,15 @@ import (
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/store"
+	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
-// checkWith: the chain's one host function over bytes, with the frame's pending half → the pass
-// (nil: refused), the refusal's code, the half.
+// checkWith: the chain's one host function over the BEEF object a BEEF's bytes make (the BEEF type's,
+// chaintest.Object), with the frame's pending half → the pass (nil: refused), the refusal's code, the
+// half.
 func (e *env) checkWith(beef []byte, pending *store.ChainPart) (pass map[string]any, code string, half *store.ChainPart) {
 	e.t.Helper()
-	ans, half, err := e.s.Check(e.ctx, dagcbor.MustEncode(map[string]any{"beef": beef}), pending)
+	ans, half, err := e.s.Check(e.ctx, dagcbor.MustEncode(map[string]any{"beef": chaintest.Object(e.t, beef)}), pending)
 	if err != nil {
 		e.t.Fatal(err)
 	}

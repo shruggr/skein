@@ -27,11 +27,12 @@
 //   proof {txid, path: bytes (BRC-74)} → {ok: {part}} | {refused: {status, code, reason}}
 //   network {} → {ok: {network: "main" | "test" | "regtest" | null}} (the chain's, its block 0's;
 //       null: no chain yet)
-//   beef {beef: bytes} → {ok: {pass: {txid: bytes(32) (internal order), envelope, pointer: <cid>,
-//       blocks: [{cid, bytes}], version, status}, part}} | {refused} — the host's `chain.check`
-//       (kernel-app section 6: the check and its whole half, module.checkBeef; the scripts that
-//       passed told to the host's validated set, `verified`). The host keeps `part` with the call and
-//       hands the kernel `{pass}` (or `{refused}`) as it is.
+//   beef {beef: <the BEEF object>} → {ok: {pass: {txid: bytes(32) (internal order), version,
+//       status}, part}} | {refused} — the host's `chain.check` (kernel-app section 6: the check and
+//       its whole half, module.checkBeef over the object, the SDK's record.zig shape; not a BEEF
+//       object: refused 400 ERR_BEEF; the scripts that passed told to the host's validated set,
+//       `verified`). The host keeps `part` with the call and hands the kernel `{pass}` (or
+//       `{refused}`) as it is.
 //   reject {txid: bytes(32) (internal order), reason, statement: bytes (the signed request record)}
 //       → {ok: {pass: {txid}, part}} | {refused} — `chain.check` for kernel.reject (module.rejectRecord)
 //   status {txid: bytes(32) (internal order), vout?} → {ok: {status: null | <the body>}} — a followed
@@ -274,19 +275,14 @@ pub fn handle(a: Allocator, reads: *Reads, frame: []const u8) !V {
         return okValue(a, .{ .map = try a.dupe(E, &.{.{ .key = "network", .value = n }}) });
     }
     if (std.mem.eql(u8, op, "beef")) {
-        const bytes = v.getBytes("beef") orelse return error.BadFrame;
-        return switch (try module.checkBeef(a, r, bytes)) {
+        const object = v.get("beef") orelse return error.BadFrame;
+        return switch (try module.checkBeef(a, r, object)) {
             .refused => |x| refusedValue(a, x),
             .pass => |x| blk: {
                 try reads.verified(a, x.pass.verified);
-                const bs = try a.alloc(V, x.pass.blocks.len);
-                for (x.pass.blocks, bs) |b, *o| o.* = .{ .map = try a.dupe(E, &.{ .{ .key = "cid", .value = .{ .cid = b.cid } }, .{ .key = "bytes", .value = .{ .bytes = b.bytes } } }) };
                 break :blk okValue(a, .{ .map = try a.dupe(E, &.{
                     .{ .key = "pass", .value = .{ .map = try a.dupe(E, &.{
                         .{ .key = "txid", .value = .{ .bytes = try a.dupe(u8, &x.pass.txid) } },
-                        .{ .key = "envelope", .value = x.pass.envelope },
-                        .{ .key = "pointer", .value = .{ .cid = x.pass.pointer } },
-                        .{ .key = "blocks", .value = .{ .array = bs } },
                         .{ .key = "version", .value = .{ .uint = x.version } },
                         .{ .key = "status", .value = .{ .text = x.status } },
                     }) } },

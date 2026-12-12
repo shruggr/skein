@@ -6,6 +6,7 @@
     "beefsdk": "bin/beefsdk.wasm"
   },
   "services": ["chain"],
+  "types": ["beef"],
   "requires": [],
   "roles": {},
   "routes": [
@@ -13,9 +14,10 @@
       "kind": "request",
       "path": "/beefsdk/take",
       "role": "anyone",
+      "type": "bafkreiadfs65iux2vamfid2zp5xorhfw3pshpot3pupl3uejkqqc4wueoa",
       "checks": ["kernel.beef", "beefsdk.sees"],
       "handler": "beefsdk.take"
     }
   ],
-  "description": "A kernel.beef row whose check and handler are written with the SDK (plan-ka-beef-boundary S2): the check after kernel.beef and the handler are handed the BEEF's exact bytes as the request's body, parse them with the SDK's chain library, and the handler reads kernel.beef's pass with sk.Passed.of."
+  "description": "A kernel.beef row of the BEEF type (bin/beef.wasm, the SDK's) whose check and handler are written with the SDK: the check after kernel.beef and the handler are handed the BEEF object as the request's body and its pointer record as ids, read it with the SDK's chain package (chain.record.Object: the wire bytes back, the subject), and the handler reads kernel.beef's pass with sk.Passed.of."
 }

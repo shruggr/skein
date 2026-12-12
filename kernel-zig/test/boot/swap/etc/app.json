@@ -6,6 +6,7 @@
     "config": "bin/config.wasm"
   },
   "services": ["chain"],
+  "types": ["beef"],
   "requires": [
     "wallet/1",
     "signer/1"
@@ -33,6 +34,7 @@
       "kind": "request",
       "path": "/amm/enable",
       "role": "user",
+      "type": "bafkreiadfs65iux2vamfid2zp5xorhfw3pshpot3pupl3uejkqqc4wueoa",
       "checks": [
         "kernel.beef",
         "amm.config.enableCheck"
