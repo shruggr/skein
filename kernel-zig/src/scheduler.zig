@@ -1,4 +1,4 @@
-// The scheduler (docs/VM.md is the design record; skein next, SPEC.md sections 1-5). An instance is
+// The scheduler (skein next). An instance is
 // its settled steps, a store, a route table with roles, and programs. ONE ENTRY POINT (plan-ka-stage5,
 // `enter`): one call is one arrival — a request, a due thread, an answer (the chain's status, or a
 // ping: `sub`), an image — and builds at most ONE step, handed out with its answer; the kernel writes
@@ -118,7 +118,7 @@ pub fn fuelPerStep(defaults: ?Value) u64 {
     return if (n == 0 or n > engine.UNMETERED) FUEL_PER_STEP else n;
 }
 
-/// Fuel for a kernel `call` (#40), a check and a read, when the instance's defaults do not set
+/// Fuel for a check and a read row, when the instance's defaults do not set
 /// `callFuelLimit`: 10^10 wasm instructions.
 pub const CALL_FUEL: u64 = 10_000_000_000;
 
@@ -141,7 +141,7 @@ pub const BEEF_CHECK = "kernel.beef";
 /// that is not a BEEF (the request's shape is the kernel's to check).
 pub const NOT_A_REQUEST = "not a request: kernel.beef takes a request whose whole body is a BEEF";
 pub const NOT_A_BEEF_BODY = "the body is not a BEEF (kernel.beef takes a request whose whole body is a BEEF)";
-/// A call's result (its stdout) may be this big: a listing, a page of the log.
+/// A call's result (its stdout) may be this big: 64 MiB.
 const CALL_OUTPUT_LIMIT = 64 << 20;
 
 /// Design 6: the key operations a signing thread does (BRC-100 call codes): getPublicKey (a
@@ -161,7 +161,7 @@ pub const Version = @import("store.zig").Version;
 /// The peers the runtime calls out to (all optional; a replay has none).
 pub const Peers = struct {
     ctx: *anyopaque,
-    /// A BRC-100 wire frame to the instance wallet → its result frame: at CHECK the brc104 scheme's
+    /// A BRC-100 wire frame to the instance wallet → its result frame: in the admitting call the brc104 scheme's
     /// one key lookup (the sender's derived key; the kernel verifies the signature itself), and a
     /// signing thread's one step (kernel.sign: a program's key work, design 6). During the signing
     /// step's call the wallet may ask the kernel for the next draw of that step's stream (`draw`,
@@ -189,7 +189,6 @@ pub const Peers = struct {
 /// A peer's answer: the dag-cbor bytes, or the text it failed with.
 pub const PeerAnswer = union(enum) { answer: []const u8, failed: []const u8 };
 
-/// A log entry the processing of which drives a step.
 /// What a thread carries step to step (kernel-app stage 4), each a link its steps' kernel parts hold
 /// from the admitting step on: a request thread's stored request record (`request`) and the door
 /// it was admitted by (`door`, its own block; `door_value` that block read). A launched or
@@ -200,7 +199,7 @@ const Carried = struct {
     door_value: Value = .null,
 };
 
-/// What a request's handler answered (SPEC 5: the handler contract's answer, a kernel operation's
+/// What a request's handler answered (the handler contract's answer, a kernel operation's
 /// data): {status, type?, headers?, body}.
 pub const Answer = struct {
     status: i128,
@@ -442,7 +441,7 @@ pub const Runtime = struct {
         last_error = "";
     }
 
-    // ------------------------------------------------------------ the checks (SPEC 4)
+    // ------------------------------------------------------------ the checks
 
     /// The package as the checks hand it on: the record (kind "request"), who it is from, what they
     /// stored (CID → bytes; null bytes: a block the store held already), what ran.
@@ -469,7 +468,7 @@ pub const Runtime = struct {
         /// Every fact row a check read from another source (plan-chain-module 5.3.5 `door.relied`,
         /// Q-D): what the decision stood on.
         relied: std.ArrayListUnmanaged(Read) = .empty,
-        /// What an app check's `submit`s passed (plan-ka-chain 8, READY.follow): the admitting step
+        /// What an app check's `submit`s passed (plan-ka-chain 8): the admitting step
         /// follows each (followStatement), as it does what kernel.beef proved (`tx`).
         follow: std.ArrayListUnmanaged(Follow) = .empty,
     };
@@ -478,8 +477,8 @@ pub const Runtime = struct {
     /// version of its `chain/tx/<txid>` and its word — the follow fact's first content.
     const Follow = struct { txid: []const u8, version: u64, status: []const u8 };
 
-    /// {txid: bytes(32), version, status}: a pass as a step's `submit` is handed it, as READY.follow
-    /// carries it, and as followStatement takes it.
+    /// {txid: bytes(32), version, status}: a pass as a step's `submit` is handed it, as the admitting
+    /// step's `follow` carries it, and as followStatement takes it.
     fn followValue(a: std.mem.Allocator, f: Follow) !Value {
         var m = cbor.MapBuilder.init(a);
         try m.put("txid", .{ .bytes = f.txid });
@@ -500,13 +499,13 @@ pub const Runtime = struct {
         return .{ .txid = txid, .version = @intCast(version), .status = status };
     }
 
-    /// The transaction a COMMIT names (READY.tx, door.tx): its BEEF's pointer record CID (dag-cbor),
+    /// The transaction an admitting step names (door.tx): its BEEF's pointer record CID (dag-cbor),
     /// its txid (32 bytes, display order: their hex is the txid as the chain's facts name it), and its
     /// status as the chain's pass gave it — the version of its `chain/tx/<txid>` fact and the word —
     /// the follow fact's first content (followStatement).
     const Tx = struct { beef: []const u8, txid: []const u8, version: u64, status: []const u8 };
 
-    /// What a ping read (READY.read, door.read): the source, the fact's name, its version (opaque
+    /// What a ping read (door.read): the source, the fact's name, its version (opaque
     /// bytes, newer sorts after) and its record's CID.
     const Read = struct { source: []const u8, name: []const u8, version: []const u8, cid: []const u8 };
 
@@ -558,11 +557,11 @@ pub const Runtime = struct {
     ///   (none, or that one ends the route);
     /// - the version it delivers, read from its source (`events` with `source`): the version AFTER the
     ///   one this route took last (its latest `kernel/taken/<source>/<fact>/<route>`), so every version is
-    ///   taken by each route, in order, each its own entry (plan-chain-module 5.1 D73); with none
+    ///   taken by each route, in order, each its own arrival (plan-chain-module 5.1 D73); with none
     ///   taken, the fact's latest (Q-E) — none, or no such source: 404 ERR_NO_FACT; no version after
     ///   the one taken: 409 ERR_NOT_NEWER.
     /// The package the app's checks and the handler get: {source, name, version, cid, record} (the
-    /// record inline); the record's block is kept with the entry (READY.blocks, door.blocks).
+    /// record inline); the record's block is kept with the admitting step (door.blocks).
     fn pingCheck(a: std.mem.Allocator, store: Store, row: dispatch.Row, route: []const u8, p: Ping, pkg: *Pkg) !PingOut {
         const app = (dispatch.fnRef(row.handler) orelse return .{ .refused = refusal(500, "ERR_CHECK", "the event row names no handler of an app") }).app;
         const sub = try logm.subFactName(a, p.source, p.fact);
@@ -734,7 +733,7 @@ pub const Runtime = struct {
             const t = try requestThread(a, store, rc, row);
             if (try lastStepIn(a, store, t)) |_| return .{ .commit = .{ .thread = t } };
         }
-        // A kernel operation is checked before its entry (its row has no checks).
+        // A kernel operation is checked before its step (its row has no checks).
         if (row.op) |op| {
             if (std.mem.eql(u8, op, "reject")) {
                 if (try rt.rejectCheck(a, g, rec)) |x| return refused(a, x);
@@ -789,7 +788,7 @@ pub const Runtime = struct {
         return rt.admit(a, rec, name, row, &pkg, time);
     }
 
-    /// One check of the row over the package (SPEC 4):
+    /// One check of the row over the package:
     /// a function of an app's program, run as a call in the deterministic profile — its clock the
     /// arrival's time, its random seeded by the arrival record's CID, nothing written. It answers {refuse: {status, code?, reason}} or
     /// {pass: <value> | null}, the value handed on to the handler (`passed`, in row order) as
@@ -869,7 +868,7 @@ pub const Runtime = struct {
     /// does not take it), handed to the chain (chainSubmit), whose word is the check's. Passed: the body
     /// is replaced by the BEEF's envelope with the proved txid (KF3: the record as received is not
     /// stored, door.received keeps its hash), the BEEF's blocks (its transactions, the nodes its BUMPs
-    /// reveal, its pointer record) go with the admitting step (READY.blocks), and READY.tx names the
+    /// reveal, its pointer record) go with the admitting step (door.blocks), and door.tx names the
     /// pointer record, the subject and its status after the chain's half (the follow fact's first
     /// content). The chain's refusal is passed on as it is. Every wiring fault — an event row, a second
     /// BEEF, the row's app not holding the chain service, no chain, a failed or malformed answer — is
@@ -954,14 +953,14 @@ pub const Runtime = struct {
     /// THE REJECTION (`kernel.reject`, plan-chain-instance.md section 11): a request at a kernel row,
     /// honoured only in the chain instance, the one whose handle (`kernel/handle`) is `chain`
     /// (dispatch.CHAIN_INSTANCE); in any other instance it is refused when called. rejectHere is that
-    /// one rule, asked at CHECK (rejectCheck) and again at COMMIT where the recording is made, so the
-    /// guarantee stands at the write whatever led to it. No refusal at boot or at `kernel.route`.
+    /// one rule, asked once, in the admitting call (enterRequest → rejectCheck); the operation's step
+    /// does not ask again. No refusal at boot or at `kernel.route`.
     fn rejectHere(g: Self) ?Refusal {
         if (std.mem.eql(u8, g.handle, dispatch.CHAIN_INSTANCE)) return null;
         return refusal(403, "ERR_FORBIDDEN", "kernel.reject: only the chain instance (handle chain) records a rejection");
     }
 
-    /// CHECK of a rejection: rejectHere; the body (rejectBody); then the chain's one host function
+    /// The admitting call's check of a rejection: rejectHere; the body (rejectBody); then the chain's one host function
     /// with `{reject: {txid (internal order), reason, statement: <the request record as received,
     /// its signature with it>}}` — the chain works out the rejection's whole half and keeps it with
     /// this call (it rides the admitting step's write), or refuses: not held (404 ERR_UNKNOWN), it or
@@ -1030,7 +1029,7 @@ pub const Runtime = struct {
         return s.value();
     }
 
-    /// A read row (SPEC 4 [P]): the handler as a read-only call — input kind "call", `read: true`,
+    /// A read row: the handler as a read-only call — input kind "call", `read: true`,
     /// fn the row's function, arg dag-cbor {method, path, query, headers, body, sender?, passed,
     /// row} (the request as a handler gets it; a read row runs no checks, so `passed` is empty) —
     /// its stdout the answer {status, type?, headers?, body}. Nothing is written.
@@ -1181,8 +1180,7 @@ pub const Runtime = struct {
     /// the image record (firstStepIn) — one step, no parent — at the call's time. Answers: the store
     /// holds a step already: 409; the input malformed or a rule refused: 400 ERR_IMAGE; entries the
     /// image installs whose files were not handed: 200 {need: [<entry>]} (dag-cbor), nothing built.
-    /// A first step that ends failed fails the call (error.FirstStepFailed): nothing is made, as
-    /// skein_boot did.
+    /// A first step that ends failed fails the call (error.FirstStepFailed): nothing is made.
     fn enterImage(rt: *Runtime, a: std.mem.Allocator, input: []const u8, time: syscalls.Stamp) !EnterOut {
         const store = rt.store;
         if ((try store.latestStep(a)) != null) return refused(a, refusal(409, "ERR_MADE", DST_NOT_EMPTY));
@@ -1256,7 +1254,7 @@ pub const Runtime = struct {
         return .{ .thread = thread, .failed = failed };
     }
 
-    /// What COMMIT built for its write's step (kernel-app stage 4): the call's time and what the step
+    /// What the admitting call built for its step (kernel-app stage 4): the call's time and what the step
     /// admits — a request (its stored record) or a ping (its event record and route name) — with the
     /// door it was admitted by (its block's link and the value).
     const Admit = struct {
@@ -1266,12 +1264,12 @@ pub const Runtime = struct {
         name: ?[]const u8 = null,
         door: ?[]const u8 = null,
         door_value: Value = .null,
-        /// What the row's app checks' `submit`s passed (READY.follow): {txid, version, status} each.
+        /// What the row's app checks' `submit`s passed: {txid, version, status} each.
         follow: []const Value = &.{},
     };
 
-    /// Write 1's step (A8, plan 3.2): the admitting step — the first step of the new thread that
-    /// handles what COMMIT admitted (`adm`; its opening put: an app handler's {kind: "thread",
+    /// The admitting step (A8, plan 3.2): the first step of the new thread that handles what the
+    /// admitting call admitted (`adm`; its opening put: an app handler's {kind: "thread",
     /// program?, class?, arrival} (openingFor) — no program when the handler names none of its app
     /// now: that thread's handler step fails; a kernel command's, no program). Its kernel part links
     /// the stored request (`request`) and the door (`door`), carried by the thread's steps after it.
@@ -1422,7 +1420,7 @@ pub const Runtime = struct {
     /// content is the chain's pass: {txid (hex), version (of the chain's `chain/tx/<txid>`),
     /// status}; the chain's status handler (kernel.chain) restates it. The same content twice in one
     /// step is listed once (program.Said). `tx`: {txid: bytes(32) display order, version, status}
-    /// (door.tx, READY.follow, a step's pass).
+    /// (door.tx, the admitting step's `follow`, a step's pass).
     fn followStatement(rt: *Runtime, a: std.mem.Allocator, said: *program.Said, tx: Value) !void {
         const txid = Value.bytesOf(tx.get("txid")) orelse return error.BadEntry;
         if (txid.len != 32) return error.BadEntry;
@@ -1452,18 +1450,18 @@ pub const Runtime = struct {
 
     /// Kernel-app stage 1: a request's thread — the CID of its opening {kind, program?, class?,
     /// arrival: {request: <the content hash of the record as received, bytes>}}. What runs and what
-    /// caused it, nothing else: the same request to the same handler is the same thread, known at
-    /// CHECK before any check runs. Bytes, not a link: a record a check rewrote is not stored as
-    /// received (KF3); the stored one is the entry's, carried by the thread's step records.
+    /// caused it, nothing else: the same request to the same handler is the same thread, known in
+    /// the admitting call before any check runs. Bytes, not a link: a record a check rewrote is not
+    /// stored as received (KF3); the stored one is the admitting step's, carried by the thread's step records.
     fn requestThread(a: std.mem.Allocator, store: Store, rc: []const u8, row: dispatch.Row) ![]const u8 {
         var arr = cbor.MapBuilder.init(a);
         try arr.put("request", .{ .bytes = rc });
         return cbor.cidOfValue(a, try openingFor(a, store, row, arr.value()));
     }
 
-    /// The replay key a signed request's entry is admitted once by (WP-K12: `door.unique`, the CID
-    /// of what its signature covers; an entry logged before it: `door.received`, else the record the
-    /// entry names). A content-proven arrival: none.
+    /// The replay key a signed request is admitted once by (`door.unique`, the CID of what its
+    /// signature covers; without one: `door.received`, else the request record). A content-proven
+    /// arrival: none.
     fn uniqueOf(request: ?[]const u8, d: Value) ?[]const u8 {
         const rc = request orelse return null;
         if (d != .map or Value.str(d.get("scheme")) == null) return null;
@@ -1502,7 +1500,7 @@ pub const Runtime = struct {
         return .{ .cont = cont };
     }
 
-    // The message of the error the entry being processed failed with.
+    // The message of the error the call being processed failed with.
     var last_error: []const u8 = "";
     fn errText(rt: *Runtime, err: anyerror) []const u8 {
         _ = rt;
@@ -1586,16 +1584,17 @@ pub const Runtime = struct {
         return buf;
     }
 
-    // ------------------------------------------------------------ the kernel's operations (SPEC 3)
+    // ------------------------------------------------------------ the kernel's operations
 
     /// A request at a kernel row: the kernel itself performs it and RETURNS DATA. It is checked
-    /// before its entry exists — at CHECK (kernelOpProblem): a refusal is 400 ERR_KERNEL_OP with the
-    /// reason, nothing written; an early refusal that promises nothing. The entry opens a thread; its
+    /// before anything is built — in the admitting call (kernelOpProblem): a refusal is 400
+    /// ERR_KERNEL_OP with the reason, nothing written; an early refusal that promises nothing. The
+    /// admitting step opens a thread; its
     /// step `kernel.<op>` decides: what the state decides (kernelOpState) read again over the state
     /// the step reads, before anything is stated (each read a condition of its write: a write that
     /// lost a read is refused and the step runs again) — refused, it states nothing and ends done
     /// with that same refusal as its client's answer (Refusal.response); else it performs the operation
-    /// under the entry and ends done with the answer. What can fail comes first — the reads,
+    /// and ends done with the answer. What can fail comes first — the reads,
     /// the step's statements (a head, a grant, the claim: `said`), the answer (kernelOp) and its
     /// end; nothing is written directly. The body is the
     /// payload's body, dag-cbor. The row's role gated the sender already (root; the claim: user).
@@ -1610,11 +1609,11 @@ pub const Runtime = struct {
     ///             {caller, service}} → {done: {changed}}: the grant stated when it changes
     ///             (grants.zig: `kernel/grant/…`, `kernel/call/…`, `kernel/service/…`)
     ///   claim     {handle?, domain?} → {done: {root: <the claimant>}}: in one step, root granted to
-    ///             the sender (`kernel/grant/root/<key, hex>`), `kernel/claim` → the claim's entry,
-    ///             the claim's own row's removal stated. Refused when root is held already.
+    ///             the sender (`kernel/grant/root/<key, hex>`), `kernel/claim` → the claim's
+    ///             admitting step (its kernel part), the claim's own row's removal stated. Refused when root is held already.
     ///   reject    {txid, reason} → {done: {txid, reason}}: a rejection of a held transaction, only in
-    ///             the chain instance (rejectHere, rejectCheck at CHECK); its recording, the chain's
-    ///             part, went on the entry's own write at COMMIT: the step writes nothing more.
+    ///             the chain instance (rejectHere, rejectCheck in the admitting call); its recording,
+    ///             the chain's part, went on the admitting step's write: the step writes nothing more.
     ///   fuel      {compiler: <bytes: a raw CID>} → {done: {compiler, changed}}: the fuel compiler the
     ///             instance's code is counted with, `kernel/fuel` stated when it changes (the next
     ///             step's code is counted with it; the kernel does not know which compilers hosts have)
@@ -1632,7 +1631,7 @@ pub const Runtime = struct {
         return .{ .status = 200, .type = "application/cbor", .body = try cbor.encode(a, m.value()) };
     }
 
-    /// A rejection's answer, {txid, reason} (its body, checked at CHECK).
+    /// A rejection's answer, {txid, reason} (its body, checked in the admitting call).
     fn rejectDone(a: std.mem.Allocator, payload: Value) !Value {
         const b = switch (try rejectBody(a, payload)) {
             .bad => return error.Cbor,
@@ -1656,7 +1655,7 @@ pub const Runtime = struct {
 
     /// Why a kernel operation is refused over `store` as it stands, or null (read only): every
     /// refusal the operation has — its body's shape (kernelOpShape), then what the state decides
-    /// (kernelOpState). CHECK runs it: an early refusal that promises nothing; the operation's step
+    /// (kernelOpState). The admitting call runs it: an early refusal that promises nothing; the operation's step
     /// runs kernelOpState again over the state it reads, and decides.
     pub fn kernelOpProblem(a: std.mem.Allocator, store: Store, op: []const u8, payload: Value, principal: ?[]const u8) !?[]const u8 {
         if (try kernelOpShape(a, op, payload, principal)) |why| return why;
@@ -1664,7 +1663,7 @@ pub const Runtime = struct {
     }
 
     /// A kernel operation's refusals that no state changes (its body, its sender: the request as
-    /// signed), or null. CHECK only.
+    /// signed), or null. The admitting call only.
     fn kernelOpShape(a: std.mem.Allocator, op: []const u8, payload: Value, principal: ?[]const u8) !?[]const u8 {
         const body = (try kernelOpBodyOf(a, payload)) orelse return "the body is not dag-cbor";
         if (std.mem.eql(u8, op, "claim")) {
@@ -1737,7 +1736,7 @@ pub const Runtime = struct {
     /// own statements first), on a body kernelOpShape passed, or null (read only; in a step, each
     /// read a condition of its write): the claim while root is held; objects whose root is in
     /// neither its records nor the store while there is no `main`; a head's tree not in the store;
-    /// a claim row added while root is held. CHECK runs it after kernelOpShape; the operation's
+    /// a claim row added while root is held. The admitting call runs it after kernelOpShape; the operation's
     /// step runs it first, before it states anything (plan-ka-onestep section 9).
     pub fn kernelOpState(a: std.mem.Allocator, store: Store, op: []const u8, body: Value, pending: ?program.Pending) !?[]const u8 {
         if (std.mem.eql(u8, op, "claim")) {
@@ -1848,10 +1847,10 @@ pub const Runtime = struct {
     }
 
     /// The claim (#89, #127, #143): root to the sender, the claim's row removed, in one step
-    /// (kernelOpState passed it in this step, over this state: root not held). Stated: `kernel/grant/root/<the
-    /// sender, hex>` {held: true}, `kernel/claim` → the claim's entry (its sender the claimant, its
-    /// request's body the handle and domain it names), then the claim's own row's removal
-    /// (`kernel/route/…`, dispatch.set).
+    /// (kernelOpState passed it in this step, over this state: root not held). Stated:
+    /// `kernel/grant/root/<the sender, hex>` {held: true}, `kernel/claim` → the claim's admitting
+    /// step's kernel part (its request's sender the claimant, its request's body the handle and
+    /// domain it names), then the claim's own row's removal (`kernel/route/…`, dispatch.set).
     fn claim(rt: *Runtime, a: std.mem.Allocator, sender: []const u8, entry: []const u8, row: dispatch.Row, said: *program.Said) !Value {
         _ = try grants.set(a, rt.store, said, try logm.grantFactName(a, grants.ROOT, sender), true);
         _ = try said.list(logm.CLAIM_FACT, entry);
@@ -1999,7 +1998,7 @@ pub const Runtime = struct {
         const admitting = Value.cidOf((prev orelse return error.BadEntry).settled.get("kernel")) orelse return error.BadStep;
         // The step decides (plan-ka-onestep section 9): what the state decides, read here before
         // anything is stated (each read a condition of this step's write). Refused: nothing stated,
-        // the thread done with CHECK's own refusal as its client's answer.
+        // the thread done with the admitting call's own refusal as its client's answer.
         const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
         if (try kernelOpState(a, rt.store, op, body, said.pending())) |why| {
             rt.say("{s} kernel {s} → refused: {s}", .{ short(a, thread), op, why });
@@ -2180,7 +2179,7 @@ pub const Runtime = struct {
     }
 
     /// Runtime stage B (objects): a firing as a thread's opening record holds it, {name, value:
-    /// <a link to the fired content (an app's fact) or record (an event entry's)>, read?: <a ping's:
+    /// <a link to the fired content (an app's fact) or record (an event's)>, read?: <a ping's:
     /// the link to the version of the fact it read — kernel-app stage 1: what caused the thread is
     /// this fact at this version>}.
     fn firingLink(a: std.mem.Allocator, name: []const u8, value: []const u8, read: ?[]const u8) !Value {
@@ -2192,14 +2191,15 @@ pub const Runtime = struct {
     }
 
     /// Runtime stage B (objects): the arrival a thread's first step runs on, put together from what
-    /// its opening holds (no copy) and the entry it runs under (`ctx`: the one it answers):
+    /// its opening holds (no copy) and the door the thread carries (`carried_door`: of the request or
+    /// ping it answers):
     ///   {request: <the record's hash as received>} → {request: {method, path, query, headers, body,
     ///     sender?, passed, id}} — the stored record (`req`: the link the thread's step records carry,
-    ///     the entry's), its payload's fields with the path rebased by the entry's door.base, the
+    ///     the admitting step's), its payload's fields with the path rebased by the door's base, the
     ///     sender from that door's principal and scheme, `passed` from its door.passed, `id` the
     ///     stored record's link;
     ///   {firing: {name, value, read?}} → {firing: {name, record, passed, id}} — the record read by
-    ///     the link, `passed` the entry's door.passed when the thread answers it (a ping's: an event
+    ///     the link, `passed` the door's `passed` when the thread answers it (a ping's: an event
     ///     row's handler, `read` named) else [], `id` the link.
     /// Any other (a launched value) as it is.
     fn openingArrival(rt: *Runtime, a: std.mem.Allocator, o: Value, carried_door: Value, req: ?[]const u8) !Value {
@@ -2208,7 +2208,7 @@ pub const Runtime = struct {
         const k = arr.map[0];
         const is_request = std.mem.eql(u8, k.key, "request");
         if (!is_request and !std.mem.eql(u8, k.key, "firing")) return arr;
-        // The door only of a thread that answers its entry (a request's; a ping's).
+        // The door only of a thread that answers its arrival (a request's; a ping's).
         const answers = is_request or k.value.get("read") != null;
         const door: Value = if (answers) carried_door else .null;
         const no_passed = Value{ .array = &.{} };
@@ -2261,15 +2261,15 @@ pub const Runtime = struct {
 
     // ------------------------------------------------------------ threads
 
-    /// The row an entry's `door` links (`door.row`, a link to the row's block), or null: none.
+    /// The row a `door` links (`door.row`, a link to the row's block), or null: none.
     fn doorRow(rt: *Runtime, a: std.mem.Allocator, door: Value) !?dispatch.Row {
         const c = Value.cidOf(door.get("row")) orelse return null;
         return dispatch.rowOf(try rt.getOrNotFound(a, c));
     }
 
     /// The program an opening names; an opening that names none (a row whose handler named no
-    /// program of its app when its entry was committed) fails its handler step with today's words.
-    /// `ctx`: the entry the step runs under (a request's or a ping's: the one it answers).
+    /// program of its app when it was admitted) fails its handler step with today's words. `door`:
+    /// the door the thread carries (a request's or a ping's: the one it answers).
     fn programOf(rt: *Runtime, a: std.mem.Allocator, o: Value, door: Value) !Value {
         const pc = Value.cidOf(o.get("program")) orelse {
             const arr = o.get("arrival") orelse @as(Value, .null);
@@ -2410,7 +2410,7 @@ pub const Runtime = struct {
         };
     }
 
-    /// One step of the thread `t` under the entry `ctx` (on the continuation `cont`, when its wait is
+    /// One step of the thread `t` (on the continuation `cont`, when its wait is
     /// all in): the method its latest end names, an app's or the kernel's (`kernel.<act>`), run; its
     /// record stated (`kernel/step`, `kernel/thread/<t>`, at the next tick) with its statements and
     /// the markers of what it sets going (withMarkers) — nothing else runs in its write
@@ -3011,8 +3011,7 @@ pub const Runtime = struct {
         return false;
     }
 
-    /// The lookup over the tables as they stand (the store's state at this point in the log — the
-    /// same on replay).
+    /// The lookup over the tables as they stand (the store's state as the call reads it).
     pub fn installedIn(a: std.mem.Allocator, store: Store, c: []const u8, record: Value) !Install {
         const app = Value.str(record.get("app")) orelse return .none;
         const ar = (try appRecord(a, store, app)) orelse return .none;
@@ -3083,11 +3082,11 @@ pub const Runtime = struct {
         return c;
     }
 
-    /// The `state` import (runtime stage B; was `emit`, #65, #119; SPEC 5): a fact {event: <a name
+    /// The `state` import (runtime stage B; was `emit`, #65, #119): a fact {event: <a name
     /// under the stating app's>, …fields}. Its content — the map without `event` (log.zig contentOf)
     /// — is stored under its own hash; listed in the step record's `stated` as {name, value: <its link>}, it lands
     /// with the step's write; no signature, no signer call. It answers the content's ID (R3: "ID in,
-    /// ID back"). A message to a key is out of this cut (SPEC 5): refused.
+    /// ID back"). A message to a key is refused.
     fn hState(imp: *program.Imports, msg: []const u8) program.Err![]const u8 {
         const st = stepOf(imp);
         const a = st.a;
@@ -3131,8 +3130,7 @@ pub const Runtime = struct {
     /// `kernel/srv/<service>/<path>` under its own name (log.zig srvFact): its content {from: <the
     /// calling app>, request: <the record passed>} — `from` the app of
     /// the program running now (the thread's, or an in-VM callee's), never set by the caller. Listed
-    /// in the step record's `stated` like a stated fact, so a replay and a rebuild derive it from the log as they
-    /// derive stated facts; its version is the step's tick and its position. No permission check: any
+    /// in the step's facts like a stated fact; its version is the step's tick and its position. No permission check: any
     /// installed app may ask any service, and the kernel knows no list of services. No answer, no
     /// thread. Only the shape is refused: the service one name segment, not empty; the path not
     /// empty; neither with a NUL; the name a fact's name (log.zig isEventName); the record dag-cbor.
@@ -3243,7 +3241,7 @@ pub const Runtime = struct {
         if (!logm.isEventName(name)) return imp.failFmt("{s}: {s} is not a fact's name (a slash path of segments: no empty segment, no space or NUL)", .{ what, try json.quoted(stepOf(imp).a, name) });
     }
 
-    /// `on(name, class)` (SPEC 5; the step model): the calling app registers a class of one of its
+    /// `on(name, class)` (the step model): the calling app registers a class of one of its
     /// programs on the facts named `name` — its `start` runs on each with {firing: {name, record,
     /// passed: []}}; kept when the step ends without error (on.zig). Always a class: an empty one is
     /// refused.
@@ -3415,7 +3413,7 @@ pub const Runtime = struct {
         result: CallResult,
         /// Every fact row the call read from another source (a check's: door.relied, Q-D).
         relied: []const Read = &.{},
-        /// A check's `submit`s that passed (READY.follow), in order.
+        /// A check's `submit`s that passed (the admitting step's `follow`), in order.
         follows: []const Follow = &.{},
         /// A check's `submit` that faulted (the host's fault, M-17): its text.
         chain_fault: ?[]const u8 = null,
@@ -3557,8 +3555,8 @@ pub const Runtime = struct {
         return imp.failWith("srv: not in a check or a read (a service request is made by a step)");
     }
     /// The `submit` import in a call (plan-ka-chain 8). In a check (and its in-VM callees): as a
-    /// step's (hSubmit), its half riding the admitting step's write (the CHECK's half), its pass
-    /// followed by that step (READY.follow); a fault is the CHECK's 500 ERR_CHECK whatever the check
+    /// step's (hSubmit), its half riding the admitting step's write, its pass
+    /// followed by that step (its `follow`); a fault is the admitting call's 500 ERR_CHECK whatever the check
     /// answers (runCheck). In a read row or a plain call: the rule of every writing import in a call
     /// (M-16) — it writes nothing, so a submit has no write to ride.
     fn cSubmit(imp: *program.Imports, beef: []const u8) program.Err![]const u8 {

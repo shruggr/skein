@@ -1,7 +1,7 @@
-// What the kernel checks before an entry is written (skein next, SPEC.md sections 2 and 4): a
-// request's signature, by scheme (`verify`: brc104, signed); and the brc104 answer's signature part
-// (`answerSignature`, plan-ka-brc104: made by the host's signer, the kernel's call `brc104.sign`). The scheduler's CHECK calls it, then
-// matches the row, gates it and runs the row's checks (scheduler.zig). The BEEF check
+// What the kernel checks in the admitting call, before anything is built: a request's signature, by
+// scheme (`verify`: brc104, signed); and the brc104 answer's signature part (`answerSignature`,
+// plan-ka-brc104: made by the host's signer, the kernel's call `brc104.sign`). The admitting call
+// verifies it, then matches the row, gates it and runs the row's checks (scheduler.zig). The BEEF check
 // (`kernel.beef`) and the rejection (`kernel.reject`) go to the chain's one host function
 // (scheduler.zig chainSubmit: the SDK's chain module, run by the host); none of them is here.
 const std = @import("std");
@@ -12,13 +12,13 @@ const bsvz = @import("bsvz");
 const logm = @import("log.zig");
 const Value = cbor.Value;
 
-// ---------------------------------------------------------------- the signature schemes (SPEC 2)
+// ---------------------------------------------------------------- the signature schemes
 
 /// A refusal at the check: the status the host answers with, a code, why. Nothing is written.
 pub const Reject = struct { status: i64, code: ?[]const u8 = null, reason: []const u8 };
 
-/// The signer, as the check asks it — for a key only, never a verdict (not recorded: the entry's
-/// `door` is what the log keeps).
+/// The signer, as the check asks it — for a key only, never a verdict (not recorded: the admitting
+/// step's `door` is what is kept).
 pub const Signer = signer.Signer;
 
 /// What a request's signature came to: its sender (the principal) under a scheme, or a refusal.
@@ -47,7 +47,7 @@ pub fn verify(a: std.mem.Allocator, w: ?Signer, identity: []const u8, rec: Value
     return refused(401, "ERR_AUTH_SCHEME", try std.fmt.allocPrint(a, "signature scheme {s}: want brc104 or signed", .{scheme}));
 }
 
-/// `brc104` (SPEC 2, review points 3, 33): the host answered the BRC-103 handshake and keeps the
+/// `brc104` (review points 3, 33): the host answered the BRC-103 handshake and keeps the
 /// sessions (WP-H9, gohost/front and gohost/auth): it passes a request in only when its `yourNonce`
 /// names a live session of this instance for this `identityKey` and its `nonce` was not used on that
 /// session before. It gathered the request's x-bsv-auth-* headers into the signature:
@@ -146,7 +146,7 @@ pub fn signedPreimage(a: std.mem.Allocator, sender: []const u8, recipient: []con
     return cbor.encode(a, m.value());
 }
 
-/// `signed` (SPEC 2 [P]): BRC-169's message signing — [2, "metanet handles envelope"], key "send",
+/// `signed`: BRC-169's message signing — [2, "metanet handles envelope"], key "send",
 /// counterparty anyone — by `sender` over signedPreimage; `recipient` is this instance. Anyone can
 /// check it; no signer needed.
 fn signed(a: std.mem.Allocator, identity: []const u8, sig: Value, payload: Value) !Verified {

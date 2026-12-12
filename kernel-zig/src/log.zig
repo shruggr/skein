@@ -1,44 +1,41 @@
-// The input log and the record shapes the scheduler checks, in format 13 (skein next, SPEC.md
-// sections 2-4: no backward compatibility — a store in format 12 or older is refused, index.zig).
-// An instance is a log, a store, a route table with roles, and programs. An arrival earns its log
-// entry in one of two ways: its SENDER is proven (a signed request) or its CONTENT is proven (the
-// route's checks). The kernel checks it (CHECK), then writes it (COMMIT) — scheduler.zig.
+// The record shapes the kernel reads and builds, and the names of its facts (format 31: index.zig
+// FORMAT). An instance is its settled steps, a store, a route table with roles, and programs. An
+// arrival is admitted in one of two ways: its SENDER is proven (a signed request) or its CONTENT is
+// proven (the route's checks). The admitting call checks it and builds the admitting step; the
+// host writes that step (scheduler.zig).
 //
-//   entry    {kind: "log", prev, time, genesis | request: <cid> + door | event: <cid> + name + door}
-//            (the cid: the package as the checks handed it back, else as received — door, below)
-//            The kernel appends every entry but the genesis (#163): the host hands over the arrival
-//            and its stamp (`time`), COMMIT assigns `prev` from its tip and raises `time` to the tip's
-//            when it is behind. The genesis (no prev) is the host's (`append`).
-//   door     what CHECK established, so a replay never needs the signer or a re-verification:
+//   door     what the admitting call established, a block of its own linked by the admitting
+//            step's kernel part (`door`) and carried step to step, so no later step needs the signer
+//            or a re-verification:
 //            {principal?: bytes(33), scheme?: text, base?: uint, row: <link to the matched row's
-//            block, the block its `kernel/route/…` statement links>, checks:
-//            [<names that ran>], blocks?: [<cids the checks stored>], tx?: {beef: <cid>, txid:
-//            bytes(32), version, status}, read?: {source, name, version: bytes, cid}, relied?: [{source, name,
-//            version: bytes, cid}], received?: <cid>, unique?: <cid>}. `unique` (WP-K12): a signed request's
-//            replay key, the CID of what its signature covers (door.zig replayKey). `blocks`: every
-//            block written for the entry. `tx` (format 30): what `kernel.beef` proved — the BEEF's
-//            pointer record (dag-cbor, among `blocks` with the transactions and merkle nodes it was
-//            taken apart into; no raw block), its subject's txid, and the subject's status after the
-//            chain's half (the version of its `chain/tx/<txid>` and the word: the follow fact's
-//            first content); the entry's write carried the chain's half (the host's, kept with the
-//            CHECK) and landed with it. `read`: a ping's — the version after the one taken.
-//            `relied` (format 23): the fact rows a check read of another source (format 30: the
-//            chain's own reliances are its half's conditions, not named here). `base`
-//            (a request's; absent when 0): the bytes of the signed `path` before the route — the
-//            host names it with the arrival, the route is path[base..]. When a check handed the
-//            package back rewritten, the entry's `request` (or `event`) names the REWRITTEN record,
-//            the only one stored, and `received` is the content hash of the record as received (as
-//            the kernel takes it: a request's headers kept, keptRequest; not stored: a BEEF's raw
-//            bytes are not kept beside its blocks); else the entry names the record as received.
-//            An arrival CHECK refuses writes nothing.
+//            block, the block its `kernel/route/…` statement links>, checks: [<names that ran>],
+//            passed: [<what each check passed on>], blocks?: [<cids the checks stored>], tx?: {beef:
+//            <cid>, txid: bytes(32), version, status}, read?: <link to {source, name, version:
+//            bytes, cid}>, relied?: [{source, name, version: bytes, cid}], received?: <cid>,
+//            unique?: <cid>}. `unique`: a signed request's replay key, the CID of what its signature
+//            covers (door.zig replayKey). `blocks`: every block written for the arrival. `tx`: what
+//            `kernel.beef` proved — the BEEF's pointer record (dag-cbor, among `blocks` with the
+//            transactions and merkle nodes it was taken apart into; no raw block), its subject's
+//            txid, and the subject's status after the chain's half (the version of its
+//            `chain/tx/<txid>` and the word: the follow fact's first content); the admitting step's
+//            write carried the chain's half and landed with it. `read`: a ping's — the version after
+//            the one taken. `relied`: the fact rows a check read of another source (the chain's own
+//            reliances are its half's conditions, not named here). `base` (a request's; absent when
+//            0): the bytes of the signed `path` before the route — the host names it with the
+//            arrival, the route is path[base..]. When a check handed the package back rewritten, the
+//            admitting step's `request` names the REWRITTEN record, the only one stored, and
+//            `received` is the content hash of the record as received (as the kernel takes it: a
+//            request's headers kept, keptRequest; not stored: a BEEF's raw bytes are not kept beside
+//            its blocks); else the step names the record as received. An arrival the admitting call
+//            refuses writes nothing.
 //   request  {kind: "request", payload: {method, path, query, headers: {name: text}, body: bytes},
 //             signature?: {scheme, …}}
-//            `path` is the path as signed; the route table matches path[door.base..]. `signature` absent: a content-proven arrival
-//            (the row's role is `anyone` and its checks prove it). `headers` (WP-K10, keptRequest):
-//            only those a request signs — content-type, authorization, x-bsv-* but x-bsv-auth*
-//            (authfetch.isSignedHeader) — names lower-cased, values as given; CHECK drops the rest
-//            before anything reads the record. A `signed` record is taken as it is (its signature
-//            covers the whole payload). Schemes (door.zig):
+//            `path` is the path as signed; the route table matches path[door.base..]. `signature`
+//            absent: a content-proven arrival (the row's role is `anyone` and its checks prove it).
+//            `headers` (keptRequest): only those a request signs — content-type, authorization,
+//            x-bsv-* but x-bsv-auth* (authfetch.isSignedHeader) — names lower-cased, values as
+//            given; the admitting call drops the rest before anything reads the record. A `signed`
+//            record is taken as it is (its signature covers the whole payload). Schemes (door.zig):
 //              brc104  {scheme: "brc104", version: text, identityKey: bytes(33), nonce: text,
 //                       yourNonce: text, requestId: text (base64 of 32 bytes), signature: bytes}
 //                      — the x-bsv-auth-* headers as the host gathered them; the signed payload is
@@ -47,25 +44,21 @@
 //                       signature: bytes} — BRC-169's message signing ([2, "metanet handles
 //                       envelope"], key "send", counterparty anyone) over dag-cbor {sender,
 //                       recipient, nonce, payload}; `recipient` is this instance
-//            A signed request is admitted once (WP-K12): its commit step states
-//            `kernel/unique/<what its signature covers>` (door.zig replayKey; the entry's
-//            door.unique), so any copy of it —
-//            another content-type parameter, version text or signature encoding — is refused at
-//            CHECK and at COMMIT. An entry logged before WP-K12 keeps its record's CID as its key
-//            (index.zig uniqueOf: door.received, else the entry's record).
-//   event    any map: the host's own fact (the chain pointer {kind: "chain", root, height}, a merkle
-//            proof, a deploy BEEF), routed by its `name` to an event row.
+//            A signed request is admitted once: its admitting step states
+//            `kernel/unique/<what its signature covers>` (door.zig replayKey; the door's `unique`),
+//            so any copy of it — another content-type parameter, version text or signature
+//            encoding — is refused (uniqueOf: door.unique, else door.received, else the record).
 //   genesis  {kind: "genesis", identity: bytes(33), handle, routes: [<row>],
 //             grants?: {<role>: [bytes(33)]}, calls?, services?, defaults?: {<name>: text},
 //             tree?: <git tree>, heads?: {<head name>: <record cid>}}
-//            When the genesis is processed its step states `grants`, `calls` and `services`
-//            (grants.zig: `kernel/grant/…`, `kernel/call/…`, `kernel/service/…`) and each of `routes`
-//            (dispatch.zig: `kernel/route/…`, the starting route table); then `tree` as the head
-//            `main` and each of `heads` (an image's installed apps, `<app>/app`), each the kernel's
-//            fact `kernel/head/<head name>` (heads.zig). Who builds the image
-//            decides what the starting table holds. Gone (refused): domain (format 18: the host's
-//            domain and network are no instance's facts), owner, root, roles, programs, middleware,
-//            scopes, peers, addressBook, names, collect, dispatch, feeds, resolveOrigin,
+//            The image record the `{image}` call builds (boot_rules.zig). The first step states
+//            `grants`, `calls` and `services` (grants.zig: `kernel/grant/…`, `kernel/call/…`,
+//            `kernel/service/…`) and each of `routes` (dispatch.zig: `kernel/route/…`, the starting
+//            route table); then `tree` as the head `main` and each of `heads` (an image's installed
+//            apps, `<app>/app`), each the kernel's fact `kernel/head/<head name>` (heads.zig). Who
+//            builds the image decides what the starting table holds. Gone (refused): domain (the
+//            host's domain and network are no instance's facts), owner, root, roles, programs,
+//            middleware, scopes, peers, addressBook, names, collect, dispatch, feeds, resolveOrigin,
 //            ownerMessagebox (and the older host, attest, jobs, subscriptions, reads).
 const std = @import("std");
 const cbor = @import("cbor");
@@ -157,8 +150,8 @@ pub fn awaitFactName(a: std.mem.Allocator, thread: []const u8) ![]u8 {
     return std.mem.concat(a, u8, &.{ AWAIT_FACTS, try cidm.format(a, thread) });
 }
 
-/// A signed request is admitted once: its commit step states `kernel/unique/<its replay key, hex>`
-/// → a link to its entry.
+/// A signed request is admitted once: its admitting step states `kernel/unique/<its replay key, hex>`
+/// → a link to that step's kernel part.
 pub const UNIQUE_FACTS = "kernel/unique/";
 
 pub fn uniqueFactName(a: std.mem.Allocator, key: []const u8) ![]u8 {
@@ -202,8 +195,8 @@ pub fn serviceFactName(a: std.mem.Allocator, caller: []const u8, service: []cons
     return std.mem.concat(a, u8, &.{ SERVICE_FACTS, caller, "/", service });
 }
 
-/// Stage S4: the claim's kernel step states `kernel/claim` → a link to the claim's entry (its
-/// sender, the claimant, is the entry's `door.principal`; its body, the request's).
+/// Stage S4: the claim's kernel step states `kernel/claim` → a link to the claim's admitting step's
+/// kernel part (its sender, the claimant, is its door's `principal`; its body, the request's).
 pub const CLAIM_FACT = "kernel/claim";
 
 /// Heads (heads.zig): what a head names (a file tree, an app's install record, …) is a fact the kernel
@@ -336,7 +329,7 @@ pub fn chainTxFactName(a: std.mem.Allocator, txid_hex: []const u8) ![]u8 {
     return std.mem.concat(a, u8, &.{ CHAIN_TX_FACTS, txid_hex });
 }
 
-/// Design 2e: an admitted entry is a fact named by its route's address — a request or read row's
+/// Design 2e: an admitted arrival is a fact named by its route's address — a request or read row's
 /// `path`, an event row's `name` (dispatch.zig Row.key) — after `kernel/request/`, one leading `/`
 /// of the address dropped (a path begins with one): `/txstatus/say` → `kernel/request/txstatus/say`,
 /// the event row `txstatus/status` → `kernel/request/txstatus/status`. A prefix row is named by its
@@ -349,10 +342,10 @@ pub fn requestFactName(a: std.mem.Allocator, address: []const u8) !?[]u8 {
     return name;
 }
 
-/// Design 2e: the content of an admitted entry's fact — {} (runtime stage B, E1: no hash of the
-/// entry; never the request's body; objects: the name is the index key's, so the content is the one
-/// empty map, one block shared by every such fact). Every admitted entry at a route states it under
-/// the route's name: its commit step does (scheduler.zig commitStep).
+/// Design 2e: the content of an admitted arrival's fact — {} (runtime stage B, E1: no hash of the
+/// arrival; never the request's body; objects: the name is the index key's, so the content is the
+/// one empty map, one block shared by every such fact). Every admitted arrival at a route states it
+/// under the route's name: its admitting step does (scheduler.zig commitStep).
 pub fn requestFact() Value {
     return .{ .map = &.{} };
 }
@@ -451,7 +444,7 @@ test "design 2e: a request fact's name is kernel/request/ and the route's addres
     try std.testing.expectEqualStrings("kernel/request/txstatus/status", (try requestFactName(a, "txstatus/status")).?);
     try std.testing.expectEqualStrings("kernel/request/.well-known/x", (try requestFactName(a, "/.well-known/x")).?);
     for ([_][]const u8{ "/", "/site/deep/", "/a//b", "//a" }) |x| try std.testing.expect((try requestFactName(a, x)) == null);
-    // {}: no entry hash (runtime stage B, E1), no name (objects: the name is the index key's).
+    // {}: no arrival hash (runtime stage B, E1), no name (objects: the name is the index key's).
     const r = requestFact();
     try std.testing.expectEqual(@as(usize, 0), r.map.len);
 }
@@ -497,7 +490,7 @@ test "contentOf (runtime stage B, objects): the stated map without `event`, the 
     try std.testing.expectEqual(@as(usize, 0), (try contentOf(a, e.value())).map.len);
 }
 
-/// A request record (SPEC 2): {kind: "request", payload: {method, path, query, headers: {name:
+/// A request record: {kind: "request", payload: {method, path, query, headers: {name:
 /// text}, body: bytes}, signature?: {scheme: text, …}}. Its form only; who it is from is door.zig's.
 pub fn isRequest(x: ?Value) bool {
     const r = x orelse return false;
@@ -521,7 +514,7 @@ pub fn isRequest(x: ?Value) bool {
 
 pub const Kept = union(enum) { ok: Value, bad: []const u8 };
 
-/// WP-K10: a request record as the kernel takes it (CHECK, before anything reads it). The request
+/// WP-K10: a request record as the kernel takes it (the admitting call, before anything reads it). The request
 /// record keeps only the headers a request signs (authfetch.isSignedHeader, the one list), each
 /// name lower-cased, each value as given; the rest — unsigned — is dropped. A record of the `signed`
 /// scheme is taken as it is: its signature covers the whole payload, so every header in it is
@@ -552,7 +545,7 @@ pub fn keptRequest(a: std.mem.Allocator, rec: Value) !Kept {
     return .{ .ok = rm.value() };
 }
 
-/// Whether a request record carries a signature (an arrival of kind (a), SPEC 1).
+/// Whether a request record carries a signature (its sender proven, not its content).
 pub fn isSigned(r: Value) bool {
     return r.get("signature") != null;
 }

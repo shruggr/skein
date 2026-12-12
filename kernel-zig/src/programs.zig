@@ -1,7 +1,6 @@
 // A program record: {kind: "program", name, code: {wasm: <raw
-// CID>}, inputs, services, description}. skein next: nothing is pinned in the kernel binary (no
-// front door, mail or resolve program; SPEC 5) and the shell runner moved out (a `code: {ts}`
-// record is no program here).
+// CID>}, inputs, services, description}. Nothing is pinned in the kernel binary; a program's code
+// is wasm (a `code: {ts}` record is no program here).
 const std = @import("std");
 const cbor = @import("cbor");
 const Value = cbor.Value;

@@ -1,5 +1,5 @@
 // The `skein` import namespace for handler programs and running one step of a
-// program (docs/VM.md).
+// program.
 //
 // ABI: pointers and lengths are i32, CIDs binary. An import returning bytes
 // is f(…, out, cap) → n: n >= 0 is the full length, written only if n <= cap;
@@ -46,7 +46,7 @@
 //                                  the instance's step number `tick`, then `i`): the facts stated under
 //                                  that name (or every name the prefix starts), strictly after
 //                                  `after`, the last per name with `latest`, the first `limit`. A
-//                                  read: a pure function of the log up to this step, plus the facts
+//                                  read: a pure function of the instance's facts up to this step, plus the facts
 //                                  this step stated so far — its in-VM callees' too — at the versions
 //                                  its step record will give them: exactly what the index answers once
 //                                  the step is written. With `source` (a check's or a read's):
@@ -507,11 +507,7 @@ pub const StepOutput = struct { exit_code: i32, stdout: []u8, stderr: []u8 };
 
 pub const RunError = error{ Fatal, OutOfMemory };
 
-/// A step's stdout (and stderr) bound. A step's stdout is its answer, and the
-/// front door's carries what it admits: a message's body, and its mail record
-/// with the BRC-104 session proof, whose signed payload is the request again
-/// (#72: an app's 1 MiB `objects` bundle is ~2 MiB of answer; #83: the shell app's install sends
-/// a module whole — coreutils, python's stdlib, ~10 MB each — so ~21 MB of answer). 64 MiB.
+/// A step's stdout (and stderr) bound: 64 MiB.
 pub const STEP_OUTPUT_LIMIT: usize = 64 << 20;
 
 /// One step: a plain WASI command with the skein imports, over an empty tree,

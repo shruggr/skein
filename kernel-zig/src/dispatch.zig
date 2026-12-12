@@ -1,4 +1,4 @@
-// The route table (#77, #143; skein next, SPEC.md section 3): one of the kernel's tables, the one
+// The route table (#77, #143): one of the kernel's tables, the one
 // that routes. A row says what an arrival may be, who may send it, what checks it before anything
 // is written, and which function handles it. One layer of matching, no transport:
 //
@@ -14,10 +14,11 @@
 //                                    principal)
 //        checks?: ["<app>.<fn>" …],  request and event rows: run in order before anything is written
 //        handler: "<app>.<fn>" | "kernel.<op>",
-//                                    the function the entry's step runs (an app's: "<app>.<role>.<fn>"
+//                                    the function the admitted thread's step runs (an app's: "<app>.<role>.<fn>"
 //                                    or "<app>.<fn>" for an app with one program, as `on` names one),
 //                                    or a kernel operation (request rows only: objects, head, route,
-//                                    grant — role "root" — or claim, sign — role "user"). Every row names one
+//                                    grant, fuel — role "root" — or claim — role "user" — or reject,
+//                                    honoured only in the chain instance). Every row names one
 //        …}                          a handler's own settings, carried to it as `row`
 //
 // (The chain slice, 2026-12-05: `callback`, `answer` and `service` are no row fields any more — a
@@ -164,7 +165,7 @@ pub fn problem(a: std.mem.Allocator, v: Value) !?[]u8 {
             if (!std.mem.eql(u8, role, grants.USER)) return try a.dupe(u8, "role: the claim's row names user (any proven sender)");
         } else if (std.mem.eql(u8, op, "reject")) {
             // The rejection's row names any role its image or root gives it (the chain image's:
-            // chain.status); the kernel honours it only in the chain instance (at CHECK and COMMIT).
+            // chain.status); the kernel honours it only in the chain instance (asked once, in the admitting call).
         } else if (!std.mem.eql(u8, role, grants.ROOT)) return try std.fmt.allocPrint(a, "role: kernel.{s} is gated by root", .{op});
     } else if (fnRef(h) == null) return try std.fmt.allocPrint(a, "handler {s}: \"<app>.<fn>\" or \"kernel.<op>\"", .{try json.quoted(a, h)});
     if (kind == .request) {

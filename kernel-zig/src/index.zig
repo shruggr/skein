@@ -1,4 +1,4 @@
-// The kernel's index (issue #30; format 30, plan-facts-index R-c): ORDERED KEYS the store keeps
+// The kernel's index (issue #30; format 31, plan-facts-index R-c): ORDERED KEYS the store keeps
 // beside its blocks — the index operations of the storage interface (Backend: keyGet,
 // keyRange, keyPut; each engine does them its own way). Each query shape the scheduler asks is its
 // own map, a one-byte tag before the map's key, so that the question is a lookup, a range or a
@@ -18,7 +18,7 @@
 //                                                                is one block; heads, grants, routes,
 //                                                                subscriptions are facts like any:
 //                                                                no other map)
-//   m meta      "format"                   → 30                  (this index's format)
+//   m meta      "format"                   → 31                  (this index's format, FORMAT)
 //
 // Every map is a function of the steps: two stores that settled the same steps hold the same keys.
 //
@@ -126,7 +126,7 @@ pub const Index = struct {
 
     /// Read the store's format (a meta key): absent, a store never written; another than FORMAT:
     /// `old_format`, nothing more read (the caller refuses it).
-    /// refused because a read it depends on changed). true: the store was written (it has its format).
+    /// true: the store was written (it has its format).
     pub fn load(ix: *Index) !bool {
         const s = ix.scratch();
         defer ix.resetScratch();

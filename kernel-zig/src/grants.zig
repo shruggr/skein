@@ -1,4 +1,4 @@
-// Roles, grants and the gate (#143; skein next, SPEC.md section 3). Routing is the route table's
+// Roles, grants and the gate (#143). Routing is the route table's
 // (dispatch.zig); who may send what a row takes is the row's `role`, checked here.
 //
 // A role is a name, held by keys. Every request and read row names one:

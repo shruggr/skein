@@ -3,7 +3,8 @@
 // lives"). This file is that operation's rules as pure functions: the files (paths, modes and git
 // blob CIDs) and the instance's facts in; the blocks to store and the genesis (image) record out,
 // or a refusal. It does no I/O: every blob comes through the caller's `Source` (WP-K6b binds
-// it to the `src` store), and nothing is written here. WP-K6b exposes it as `skein_boot`.
+// it to the `src` store), and nothing is written here. The `{image}` call runs it (scheduler.zig
+// enterImage).
 //
 // Each rule is named with the R-number of wp/K6a-plan.md. The image's
 // files and the manifest are checked in boot_manifest.zig; JSON is read by boot_json.zig.
@@ -315,7 +316,7 @@ fn run(c: *Ctx, in: Input) Err!Plan {
     // The instance's facts (R77-R79; rulings Q3, Q7).
     if (!logm.isKey(in.identity)) return c.no("identity: not a public key (33 bytes, 02 or 03 first)", .{});
     // WP-K11 (David, 2026-12-01): the handle rule (isHandle). It applies where an instance is made
-    // (here, skein_boot); a genesis already written is not checked again, so an instance that exists
+    // (here, the `{image}` call); a genesis already written is not checked again, so an instance that exists
     // still opens and replays (log.isGenesis asks only that its handle be text).
     if (!isHandle(in.handle)) return c.no("handle {s}: one or more of ASCII letters, digits, -, _ and .", .{try q(a, in.handle)});
     if (in.time.sec < 0 or in.time.nsec < 0 or in.time.nsec >= 1_000_000_000) return c.no("time: [sec ≥ 0, 0 ≤ nsec < 10^9]", .{});

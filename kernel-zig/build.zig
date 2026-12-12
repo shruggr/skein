@@ -7,7 +7,7 @@
 // DEBUG build (Zig picks Debug when a preferred mode is set and --release is not given); `--release` is
 // ReleaseSafe. Everything that runs the wasm kernel runs the release build.
 //
-// `zig build auth --release` → zig-out/auth/skein-auth.wasm: WP-Z1, skein's first library module
+// `zig build auth --release` → zig-out/auth/skein-auth.wasm: the auth module
 // (BRC-103/104; src/auth_module.zig), a wasm a host loads beside the kernel (gohost/authwasm).
 //
 // `zig build chain --release` → zig-out/chain/skein-chain.wasm: the chain module (kernel-app section 6;
