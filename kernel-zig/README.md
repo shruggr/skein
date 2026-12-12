@@ -9,7 +9,7 @@ An instance runs the kernel it names, `kernel/code` (below), not the host's: the
 added to an image that carries none. Its unit tests run natively, programs on wasmtime's C API,
 stores in memory.
 
-**skein next (store format 32, the step model; kernel-app stage 4 and the chain stage).** An
+**skein next (store format 32).** An
 instance is its steps, a store, a route table with roles, and programs. An arrival earns its
 admitting step in one of two ways: its SENDER is proven (a signed request: `brc104` or `signed`,
 door.zig) or its CONTENT is proven (its row's checks: the kernel's `kernel.beef`, which asks the
@@ -137,9 +137,7 @@ image's `{image: <link>}`. The kernel builds the arrival a step is handed when t
 its call and its thread (the stored record's payload; `sender` and `passed` from the door its thread
 carries; `id` the stored record's link; `at` the call's time). A step that exits non-zero is
 `failed` (the last stderr line), a trap `blew-up`, fuel run out `cant-do`; a failed step lands
-nothing. Gone: `await`, `keep`, `resolved`, the `serve` mode, mail and the address book, the front
-door / mail / resolve programs, middleware, `kernel.brc104` sessions, `deadline`, the in-step
-`authfetch` client, the shell and component runners (extras/ at the repo root).
+nothing.
 
 ## The host surface
 
@@ -176,8 +174,9 @@ exec --` or activate mise).
   into `~/.local/wasmtime-c-api/`, where `build.zig` looks by default
   (`wasmtime-v49.0.1-<arch>-<os>-c-api`); `-Dwasmtime=<dir>` or `$WASMTIME_C_API` name another
   directory. The static `libwasmtime.a` is linked into the test binary.
-- **skein-sdk**: a path dependency in `build.zig.zon` (the local skein-sdk worktree, branch `next`;
-  the URL+hash pin is restored at release time). The kernel imports its `cid`, `cbor`, `brc100`,
+- **skein-sdk**: a path dependency in `build.zig.zon`, `../../wt-skein-sdk-next`: a skein-sdk clone on
+  branch `rt-b` beside this repository's clone, under that name (or `scripts/sdk-local.sh` with
+  `SKEIN_SDK_DIR`). The kernel imports its `cid`, `cbor`, `brc100`,
   `bsvz` and `chain` modules (`build.zig` sdkImports, `-Dwallet=false`).
 
 ```
@@ -289,7 +288,7 @@ imports in `program.zig`):
   and `grant`'s, each only when it changes what is held (`grant` answers `changed`); who holds what is
   each name's latest statement. The claim's step states `kernel/grant/root/<the sender, hex>`, then
   `kernel/claim` (a link to the claim's admitting step's kernel part: its request's sender is the
-  claimant, its body the handle and domain), then its own row's removal; there is no grants record
+  claimant; its body is a dag-cbor map the kernel does not read), then its own row's removal; there is no grants record
   and no head `grants` or `claim` (the names stay refused as heads). The route table, one name per
   row's key — `kernel/route/path/<path, hex>` (a request or read row, not a prefix),
   `kernel/route/prefix/<path, hex>`, `kernel/route/event/<name, hex>` — its content the row's own
@@ -298,8 +297,7 @@ imports in `program.zig`):
   answers `changed`). The table is every statement under `kernel/route/` in version order, folded by
   name: a row replaces its name's row in place, else comes last; a removal deletes it. Checks and
   read handlers are handed no `id`.
-- **Gone**: `get`, `put`, `putblock`, `head`, `advance`, `emit`, `events`. A program importing one
-  still links (as any unknown `skein` import) and the call answers 52.
+- An unknown `skein` import links, and the call answers 52.
 
 ## The index (issue #30)
 
