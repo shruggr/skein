@@ -6195,7 +6195,7 @@ test "a delivery's door from two writers sharing no queue: the signer's role rev
     try testing.expect((try takenOf(a, w.store(), "peer", "next/msg", "/heard2")) == null);
 }
 
-test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, a subscription's arrival that is not {from: \"sub\", name: kernel/srv/sub/<source>/<fact>, body: {route}} (source chain) or body {route, version, record} (an instance); FORMAT 31 written" {
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, a subscription's arrival that is not {from: \"sub\", name: kernel/srv/sub/<source>/<fact>, body: {route}} (source chain) or body {route, version, record} (an instance); FORMAT 32 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -6235,7 +6235,7 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
     const f = (try w.mem.keys.get(a, "mformat")).?;
-    try testing.expectEqual(@as(i128, 31), (try cbor.decode(a, f)).int);
+    try testing.expectEqual(@as(i128, 32), (try cbor.decode(a, f)).int);
     // A store of an older format — 26 (before runtime stage B: kernel facts holding hashes), 25
     // (before the step model: threads of `args`, `awaits`, `result`), 22 (before the chain module:
     // the BEEF a raw block, no door.relied) — is refused, nothing read of it (no migration).
@@ -6477,15 +6477,48 @@ test "the fixture app txstatus: booted from its folder; a submit follows its tra
     const mined = try statusAnswer(a, sp, 2, "mined", 2, try minedProof(a, sp, 2, null));
     const mc = try k.enter(try at(a, "answer", mined, 4));
     try testing.expect(mc == .ready);
+    // M3: a record whose `proof` or `header` link is not the proof or header verified in this
+    // arrival — 422 ERR_PROOF, nothing kept.
+    for ([_][]const u8{ "proof", "header" }) |key| {
+        const x = (try k.enter(try at(a, "answer", try withRecordField(a, mined, key, cbor.cidv(&chainlib.store.hashCid(.tx, [_]u8{0x33} ** 32))), 4))).refused;
+        try testing.expectEqual(@as(i128, 422), x.status);
+        try testing.expectEqualStrings("ERR_PROOF", x.code.?);
+    }
+    // S3: the transaction is held already (kernel.beef kept it): the status step does not put it again.
+    const tx_cid = chainlib.store.hashCid(.tx, chainlib.beef.txidOf(sp));
+    try testing.expect(!mc.ready.buf.blocks.contains(&tx_cid));
     const mo = try commitDue(k.host(), mc.ready);
     try testing.expect(mo == .committed);
     try testing.expectEqualStrings("finished", mo.committed.state);
-    // The follow fact's version 2: the status taken, `last` the answer.
+    // The follow fact's version 2: the status taken, `last` the chain's status record (S3: kept as
+    // links, never the answer).
     const f2 = (try k.store().events(a, .{ .name = followed, .latest = true }))[0];
     const fc2 = (try k.store().get(a, f2.record)).?;
     try testing.expectEqual(@as(i128, 2), fc2.get("version").?.int);
     try testing.expectEqualStrings("mined", fc2.get("status").?.string);
-    try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, mined), Value.cidOf(fc2.get("last")).?);
+    const mrec = mined.get("body").?.get("record").?;
+    try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, mrec), Value.cidOf(fc2.get("last")).?);
+    try testing.expect(!try k.store().has(try cbor.cidOfValue(a, mined)));
+    try testing.expect(!try k.store().has(try cbor.cidOfValue(a, mined.get("body").?)));
+    // What the record links is held: the header record (and the header it links), the proof record
+    // (whose root, a block of one transaction, is the transaction itself).
+    const held_rec = (try k.store().get(a, Value.cidOf(fc2.get("last")).?)).?;
+    const hrec = (try k.store().get(a, Value.cidOf(held_rec.get("header")).?)).?;
+    try testing.expect(try k.store().has(Value.cidOf(hrec.get("header")).?));
+    const prec = (try k.store().get(a, Value.cidOf(held_rec.get("proof")).?)).?;
+    try testing.expectEqualSlices(u8, &tx_cid, Value.cidOf(prec.get("root")).?);
+    // A second status of the transaction (its output 0 spent): the transaction is not put again, no
+    // answer is kept, `last` the output's record; the spender kept (its record names it).
+    const spender = try ChainHost.txRaw(a, &.{chainlib.beef.txidOf(sp)}, &.{0}, &.{500}, 0x77);
+    const spent = try outputAnswer(a, sp, 0, 1, spender);
+    const oc = try k.enter(try at(a, "answer", spent, 4));
+    try testing.expect(!oc.ready.buf.blocks.contains(&tx_cid));
+    try testing.expect(oc.ready.buf.blocks.contains(&chainlib.store.hashCid(.tx, chainlib.beef.txidOf(spender))));
+    try testing.expect((try commitDue(k.host(), oc.ready)) == .committed);
+    const fc3 = (try k.store().get(a, (try k.store().events(a, .{ .name = followed, .latest = true }))[0].record)).?;
+    try testing.expectEqualStrings("spent", fc3.get("outputs").?.get("0").?.get("state").?.string);
+    try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, spent.get("body").?.get("record").?), Value.cidOf(fc3.get("last")).?);
+    try testing.expect(!try k.store().has(try cbor.cidOfValue(a, spent)));
     // The handler's `on` heard it: the read row answers the status taken.
     const r1 = try k.enter(try at(a, "request", try plain(a, try std.mem.concat(a, u8, &.{ "/txstatus/tx/", txid }), ""), 5));
     const b1 = try cbor.decode(a, r1.read.answer.body);
@@ -6494,6 +6527,7 @@ test "the fixture app txstatus: booted from its folder; a submit follows its tra
     // The same answer again: its thread, nothing written.
     const n_facts = (try k.store().events(a, .{ .name = followed })).len;
     try testing.expectEqualSlices(u8, mo.committed.thread.?, (try k.enter(try at(a, "answer", mined, 6))).thread);
+    try testing.expect(!try k.store().has(try cbor.cidOfValue(a, mined)));
     // A status not newer (version 2 again, another word): 409 ERR_NOT_NEWER.
     const stale = try statusAnswer(a, sp, 2, "rejected", null, null);
     try testing.expectEqualStrings("ERR_NOT_NEWER", (try k.enter(try at(a, "answer", stale, 7))).refused.code.?);
@@ -6662,6 +6696,60 @@ fn minedProof(a: std.mem.Allocator, raw: []const u8, height: u32, root: ?[32]u8)
     return m.value();
 }
 
+/// An answer with its body's record's `key` set to `v`.
+fn withRecordField(a: std.mem.Allocator, ans: Value, key: []const u8, v: Value) !Value {
+    const body = ans.get("body").?;
+    var r = cbor.MapBuilder.init(a);
+    for (body.get("record").?.map) |e| try r.put(e.key, e.value);
+    try r.put(key, v);
+    var b = cbor.MapBuilder.init(a);
+    for (body.map) |e| try b.put(e.key, if (std.mem.eql(u8, e.key, "record")) r.value() else e.value);
+    var m = cbor.MapBuilder.init(a);
+    for (ans.map) |e| try m.put(e.key, if (std.mem.eql(u8, e.key, "body")) b.value() else e.value);
+    return m.value();
+}
+
+/// The chain's status answer for output `vout` of the transaction `raw`, spent by `spender`: body
+/// {txid, version, record: {kind, event: chain/output/<txid>.<vout>, app, state: spent, spentBy},
+/// tx, vout, spender}.
+fn outputAnswer(a: std.mem.Allocator, raw: []const u8, vout: u32, version: i64, spender: []const u8) !Value {
+    const txid = chainlib.beef.txidOf(raw);
+    const hex = chainlib.header.toHex(txid);
+    var rec = cbor.MapBuilder.init(a);
+    try rec.put("kind", S("event"));
+    try rec.put("event", S(try std.fmt.allocPrint(a, "chain/output/{s}.{d}", .{ &hex, vout })));
+    try rec.put("app", S("chain"));
+    try rec.put("state", S("spent"));
+    try rec.put("spentBy", cbor.cidv(try a.dupe(u8, &chainlib.store.hashCid(.tx, chainlib.beef.txidOf(spender)))));
+    var b = cbor.MapBuilder.init(a);
+    try b.put("txid", .{ .bytes = try a.dupe(u8, &txid) });
+    try b.put("version", cbor.int(version));
+    try b.put("record", rec.value());
+    try b.put("tx", .{ .bytes = raw });
+    try b.put("vout", cbor.int(vout));
+    try b.put("spender", .{ .bytes = spender });
+    var m = cbor.MapBuilder.init(a);
+    try m.put("from", S("chain"));
+    try m.put("name", S(try std.mem.concat(a, u8, &.{ "kernel/chain/tx/", &hex })));
+    try m.put("body", b.value());
+    return m.value();
+}
+
+/// The CIDs of the records the chain keeps for a proof of `txid` (its BUMP `bump`) and the 80-byte
+/// `header` at `height` — `chain/proof/<root>/<txid>` and `chain/header/<height>`, facts.record over the
+/// chain module's own fields — what its mined record links.
+const ProofLinks = struct { proof: []const u8, header: []const u8 };
+fn chainProofLinks(a: std.mem.Allocator, bump: []const u8, header: []const u8, txid: [32]u8, height: u32) !ProofLinks {
+    const mp = try bsvz.spv.MerklePath.parse(a, bump);
+    const rev = try chainlib.merkle.reveal(a, mp);
+    const pos = chainlib.merkle.positionIn(mp, txid).?;
+    const pb = try chainlib.cbor.encode(a, try chainlib.facts.record(a, try chainlib.facts.proofName(a, rev.root, txid), try chainlib.module.proofFields(a, pos.offset, pos.depth, rev.root)));
+    const r: *const [chainlib.header.size]u8 = header[0..chainlib.header.size];
+    const h = try chainlib.header.Header.parse(r);
+    const hb = try chainlib.cbor.encode(a, try chainlib.facts.record(a, try chainlib.facts.headerName(a, height), try chainlib.module.headerFields(a, height, chainlib.header.hash(r), h.merkle_root)));
+    return .{ .proof = try a.dupe(u8, &chainlib.cbor.cidOf(pb)), .header = try a.dupe(u8, &chainlib.cbor.cidOf(hb)) };
+}
+
 /// The chain's status answer for the transaction `raw` (chain_status.zig): {from: "chain", name:
 /// kernel/chain/tx/<txid hex>, body: {txid, version, record: {kind, event, app, status, height?}, tx,
 /// proof?}}.
@@ -6674,6 +6762,13 @@ fn statusAnswer(a: std.mem.Allocator, raw: []const u8, version: i64, word: []con
     try rec.put("app", S("chain"));
     try rec.put("status", S(word));
     if (height) |x| try rec.put("height", cbor.int(x));
+    // Mined: the links the chain's record carries — the header record and the proof record of that
+    // proof (chainProofLinks), as the chain's module writes them.
+    if (std.mem.eql(u8, word, "mined")) if (proof) |p| if (height) |x| {
+        const l = try chainProofLinks(a, Value.bytesOf(p.get("bump")).?, Value.bytesOf(p.get("header")).?, txid, @intCast(x));
+        try rec.put("header", cbor.cidv(l.header));
+        try rec.put("proof", cbor.cidv(l.proof));
+    };
     var b = cbor.MapBuilder.init(a);
     try b.put("txid", .{ .bytes = try a.dupe(u8, &txid) });
     try b.put("version", cbor.int(version));

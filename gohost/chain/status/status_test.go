@@ -339,6 +339,30 @@ func (w *world) chainVersion(txid chainhash.Hash) int64 {
 	return int64(r.Version)
 }
 
+// chainRecord: the CID of the chain's latest record of txid's status fact.
+func (w *world) chainRecord(txid chainhash.Hash) cid.Cid {
+	w.t.Helper()
+	r, err := w.svc.Latest(chain.TxName(txid))
+	if err != nil || r == nil {
+		w.t.Fatalf("%v %v", r, err)
+	}
+	return r.CID
+}
+
+// holds: whether h's set holds the block c.
+func (w *world) holds(h string, c cid.Cid) bool {
+	w.t.Helper()
+	var ok bool
+	if err := w.p.View(w.ctx, h, func(v store.View) error {
+		var err error
+		_, ok, err = v.Get(c.Bytes())
+		return err
+	}); err != nil {
+		w.t.Fatal(err)
+	}
+	return ok
+}
+
 // waitStatus: h follows txid at the chain's latest version, with status want.
 func (w *world) waitStatus(h string, txid chainhash.Hash, want string) map[string]any {
 	w.t.Helper()
@@ -454,8 +478,9 @@ func TestRepeatAndStale(t *testing.T) {
 		}
 		w.mine(a)
 		got := w.waitStatus("ts", *a.TxID(), "mined")
-		if _, ok := got["last"].(cid.Cid); !ok {
-			t.Fatalf("the status taken names no answer: %v", got)
+		// `last`: the chain's own record of the status (the same CID), not the answer.
+		if l, ok := got["last"].(cid.Cid); !ok || !l.Equals(w.chainRecord(*a.TxID())) {
+			t.Fatalf("the status taken names %v, want the chain's record %s", got["last"], w.chainRecord(*a.TxID()))
 		}
 		w.quiet()
 		steps, versions := w.statusSteps("ts"), len(w.follows("ts", *a.TxID()))
@@ -783,6 +808,126 @@ func TestSubmitFromAppIsFollowed(t *testing.T) {
 			}
 			if fs := w.follows("ts", *tx.TxID()); len(fs) != 2 {
 				t.Fatalf("%s: %d versions of the follow fact, want pending and mined", tx.TxID(), len(fs))
+			}
+		}
+	})
+}
+
+// hookStore: the store with one hook: before the next Commit of a writer of set `on` (once), fn runs —
+// how a test fixes the interleaving of two writers that share no queue (two instances).
+type hookStore struct {
+	store.Engine
+	mu sync.Mutex
+	on string
+	fn func()
+}
+
+func (h *hookStore) before(set string, fn func()) { h.mu.Lock(); h.on, h.fn = set, fn; h.mu.Unlock() }
+
+func (h *hookStore) Writer(set string) (store.Writer, error) {
+	w, err := h.Engine.Writer(set)
+	if err != nil {
+		return nil, err
+	}
+	return &hookWriter{Writer: w, h: h, set: set}, nil
+}
+
+type hookWriter struct {
+	store.Writer
+	h   *hookStore
+	set string
+}
+
+func (w *hookWriter) Commit() error {
+	w.h.mu.Lock()
+	var fn func()
+	if w.h.fn != nil && w.h.on == w.set {
+		fn, w.h.fn = w.h.fn, nil
+	}
+	w.h.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return w.Writer.Commit()
+}
+
+// plan-ka-beef-boundary S2 and S3 — RACES FROM TWO WRITERS THAT SHARE NO QUEUE (two instances, each
+// its own queue and writer). THE INTERLEAVING, fixed by the test: a's call has run and its write is
+// held at its commit while b's call runs and writes whole; then a's write lands.
+//   - a and b admit (kernel.beef) BEEFs that share their parent: both land, each set holds the
+//     parent and its own transaction (one block copy in the database: a block is stored by CID);
+//   - a and b take the same mined status of a transaction both follow: both land, each follow fact's
+//     `last` is the chain's own record of the status, and each set holds the transaction, that
+//     record and what it links (the proof record, the header record, the header) — the same blocks,
+//     the chain area's CIDs — and not the answer.
+func TestSharedBlocksTwoWriters(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		hs := &hookStore{Engine: s}
+		w := newWorld(t, hs)
+		f := w.funded(3)
+		w.boot("a")
+		w.boot("b")
+		ta, tb := w.c.Spend(f, 0, 900, nil), w.c.Spend(f, 1, 900, nil)
+		hs.before("a", func() { w.submit("b", tb) })
+		w.submit("a", ta)
+		for h, tx := range map[string]*transaction.Transaction{"a": ta, "b": tb} {
+			if !w.holds(h, chain.TxCID(*f.TxID())) || !w.holds(h, chain.TxCID(*tx.TxID())) {
+				t.Fatalf("%s holds not the parent and its own transaction", h)
+			}
+		}
+		// The same status, both followers.
+		tc := w.c.Spend(f, 2, 900, nil)
+		w.submit("a", tc)
+		w.submit("b", tc)
+		w.quiet()
+		w.close() // the service hands nothing more: the test delivers
+		w.mine(tc)
+		body, err := w.svc.StatusBody(w.ctx, *tc.TxID(), nil)
+		if err != nil || body == nil {
+			t.Fatalf("%v %v", body, err)
+		}
+		codeB := "not delivered"
+		hs.before("a", func() { codeB = w.deliver("b", *tc.TxID(), body) })
+		if code := w.deliver("a", *tc.TxID(), body); code != "" || codeB != "" {
+			t.Fatalf("a %q, b %q (b's delivery runs inside a's commit)", code, codeB)
+		}
+		rec := w.chainRecord(*tc.TxID())
+		r, err := w.svc.Latest(chain.TxName(*tc.TxID()))
+		if err != nil || r == nil || r.Text("status") != "mined" {
+			t.Fatalf("%v %v", r, err)
+		}
+		answer := dagcbor.MustEncode(map[string]any{"from": "chain", "name": FollowName(*tc.TxID()), "body": body})
+		ac, err := cid.Prefix{Version: 1, Codec: cid.DagCBOR, MhType: mh.SHA2_256, MhLength: -1}.Sum(answer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof, _ := r.Fields["proof"].(cid.Cid)
+		hdr, _ := r.Fields["header"].(cid.Cid)
+		for _, h := range []string{"a", "b"} {
+			got := w.latest(h, *tc.TxID())
+			if l, ok := got["last"].(cid.Cid); !ok || !l.Equals(rec) || got["status"] != "mined" {
+				t.Fatalf("%s: %v, want last %s", h, got, rec)
+			}
+			for what, c := range map[string]cid.Cid{"the transaction": chain.TxCID(*tc.TxID()), "the record": rec, "the proof record": proof, "the header record": hdr} {
+				if !c.Defined() || !w.holds(h, c) {
+					t.Fatalf("%s holds not %s (%s)", h, what, c)
+				}
+			}
+			if err := w.p.View(w.ctx, h, func(v store.View) error {
+				m, err := record(v, hdr)
+				if err != nil {
+					return err
+				}
+				hb, _ := m["header"].(cid.Cid)
+				if _, ok, err := v.Get(hb.Bytes()); err != nil || !ok {
+					t.Fatalf("%s holds not the header (%s) its header record links", h, hb)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if w.holds(h, ac) {
+				t.Fatalf("%s holds the answer whole", h)
 			}
 		}
 	})

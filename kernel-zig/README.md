@@ -9,7 +9,7 @@ An instance runs the kernel it names, `kernel/code` (below), not the host's: the
 added to an image that carries none. Its unit tests run natively, programs on wasmtime's C API,
 stores in memory.
 
-**skein next (store format 31, the step model; kernel-app stage 4 and the chain stage).** An
+**skein next (store format 32, the step model; kernel-app stage 4 and the chain stage).** An
 instance is its steps, a store, a route table with roles, and programs. An arrival earns its
 admitting step in one of two ways: its SENDER is proven (a signed request: `brc104` or `signed`,
 door.zig) or its CONTENT is proven (its row's checks: the kernel's `kernel.beef`, which asks the
@@ -85,7 +85,9 @@ the transaction yet. The host's chain status service hands each follower the cha
 arrival `{answer: {from: "chain", name, body}}`: the kernel verifies its proof itself
 (`chain_status.zig`: mined, lost, an output spent; else the chain's word), takes it only when newer
 than what the fact holds, and builds ONE step, `kernel.chain`, stating the fact's next version
-`{txid, version, status, outputs?, last}`; an app hears it with `on`. A PROGRAM hands the chain a
+`{txid, version, status, outputs?, last}` — `last` the link to the chain's status record, which the step
+keeps with what it links (the transaction, the proof record and nodes, the header record and header:
+each block once by CID, the chain area's own CIDs; never the answer whole) — and an app hears it with `on`. A PROGRAM hands the chain a
 BEEF itself with the import `submit` (plan-ka-chain 8) — the same one host function, the same input
 as `kernel.beef`; its app holds the `chain` service — from a step, a check and their in-VM callees,
 any number per step: it gets `{pass: {txid, version, status}}` or the chain's `{refused}`. A later
@@ -302,7 +304,7 @@ imports in `program.zig`):
 ## The index (issue #30)
 
 The store is a key→bytes map of blocks and ordered index keys, one map per query shape, a one-byte
-tag before each key (`index.zig`, its header is the authority; format 31). There is no pointer and
+tag before each key (`index.zig`, its header is the authority; format 32). There is no pointer and
 no log: an instance is its steps, and a set holds one when it has a `kernel/step` key:
 
 | map | key → value | answers |

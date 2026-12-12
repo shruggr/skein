@@ -1498,8 +1498,9 @@ pub const Runtime = struct {
     }
 
     /// What the kernel reads of the chain's status answer (kernel-app section 6; chain_status.zig): the
-    /// answer's shape; its thread (the CID of the opening {kind:
-    /// "thread", arrival: {answer: <the answer's link>}}: the same answer is one thread, handled once);
+    /// answer's shape; its thread (the CID of the opening {kind: "thread", arrival: {answer: <the
+    /// answer's content hash, bytes>}}: the same answer is one thread, handled once; the answer is
+    /// named, never stored — plan-ka-beef-boundary S3);
     /// the follow fact it names, read (a noted read: the write's condition) — absent: 403
     /// ERR_NOT_SUBSCRIBED; the body's version of what it speaks of (the transaction, or one of its
     /// outputs) not above the one the fact holds: 409 ERR_NOT_NEWER.
@@ -1529,10 +1530,11 @@ pub const Runtime = struct {
         return .{ .ok = .{ .name = name, .body = body, .answer = answer, .thread = thread, .content = content } };
     }
 
-    /// A status answer's thread opening: {kind: "thread", arrival: {answer: <its link>}}.
+    /// A status answer's thread opening: {kind: "thread", arrival: {answer: <its content hash,
+    /// bytes>}} — bytes, not a link: the answer is not stored (S3; as requestThread's request).
     fn statusOpening(a: std.mem.Allocator, store: Store, answer: []const u8) !Value {
         var arr = cbor.MapBuilder.init(a);
-        try arr.put("answer", cbor.cidv(answer));
+        try arr.put("answer", .{ .bytes = answer });
         return openingFor(a, store, null, arr.value());
     }
 
@@ -1552,15 +1554,19 @@ pub const Runtime = struct {
         };
         if (try chain_status.verify(a, s.body)) |why|
             return refused(a, refusal(422, "ERR_PROOF", try std.fmt.allocPrint(a, "{s}: {s}", .{ s.name, why })));
-        return .{ .commit = .{ .thread = (try rt.statusStep(a, s, ans, time)).? } };
+        return .{ .commit = .{ .thread = (try rt.statusStep(a, s, time)).? } };
     }
 
-    fn statusStep(rt: *Runtime, a: std.mem.Allocator, s: @FieldType(StatusRead, "ok"), ans: Value, at: syscalls.Stamp) !?[]const u8 {
-        if (!std.mem.eql(u8, try rt.store.put(a, ans), s.answer)) return error.BadEntry;
+    /// The status step (S3): what it verified kept as links — the blocks chain_status.blocksOf names,
+    /// each put only when the store does not hold it, and the chain's status record — never the answer;
+    /// the follow fact's next content links that record (`last`).
+    fn statusStep(rt: *Runtime, a: std.mem.Allocator, s: @FieldType(StatusRead, "ok"), at: syscalls.Stamp) !?[]const u8 {
         const thread = try rt.store.put(a, try statusOpening(a, rt.store, s.answer));
         if (!std.mem.eql(u8, thread, s.thread)) return error.BadEntry;
+        for (try chain_status.blocksOf(a, s.body)) |b| if (!try rt.store.has(b.cid)) try rt.store.putBlock(b.cid, b.bytes);
+        const record = try rt.store.put(a, s.body.record);
         var said = program.Said.init(a);
-        _ = try said.list(s.name, try rt.store.put(a, try chain_status.next(a, s.content, s.body, s.answer)));
+        _ = try said.list(s.name, try rt.store.put(a, try chain_status.next(a, s.content, s.body, record)));
         const end = try rt.doneEnd(a, .{ .map = &.{} });
         const rec = try kernelPart(a, .{ .at = at.ms(), .method = "kernel.chain", .end = end });
         try rt.putStep(a, thread, rec, try rt.withMarkers(a, thread, null, try saidItems(a, &said, &.{}, thread), &.{}, end));

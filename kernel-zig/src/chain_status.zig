@@ -6,8 +6,19 @@
 // carries the chain's half, scheduler.zig followStatement; restated by the one-step `kernel.chain`
 // write of each status taken): {txid: <hex, display order>, version: <of the chain's
 // `chain/tx/<txid>`>, status: <its word>, outputs?: {"<vout>": {state, version, by?: <hex>}},
-// last?: <link to the status answer that made this version>}. The versions are the chain's own facts'
-// versions (each fact's counter): a status is taken only when it is newer than what the fact holds.
+// last?: <link to the chain's status record that made this version>}. The versions are the chain's
+// own facts' versions (each fact's counter): a status is taken only when it is newer than what the
+// fact holds.
+//
+// WHAT IS KEPT of a status taken (plan-ka-beef-boundary S3; `blocksOf`): never the answer. Each block
+// once by its CID, the chain area's own CIDs: the transaction (`bitcoin-tx`, its txid), the chain's
+// status record (what `last` links: for mined `{status, height, header: <the header record>, proof:
+// <the proof record>}`), and what that record links — the proof record `chain/proof/<root>/<txid>`
+// {offset, depth, root: <the root node>}, the nodes the BUMP reveals, the header record
+// `chain/header/<height>` {height, hash, header: <the header's bitcoin-block>, root} and the header's
+// 80 bytes — and the spender a record names (`by`, `spentBy`) with, for lost, its proof record and
+// nodes. Nothing that nothing links is kept (a lost record names no header: the spender's header is
+// verified, not kept).
 //
 // THE BODY the host delivers (the chain module's `status`, the SDK's module.statusOf):
 // {txid: bytes(32) (internal order), version, record: <the chain's record>, tx: bytes, vout?,
@@ -65,9 +76,12 @@ pub fn hexOf(txid: [32]u8) [64]u8 {
 ///   - the transaction's bytes are the followed transaction's;
 ///   - an output spent: the spender spends `<txid>.<vout>` and is the record's `spentBy`;
 ///   - mined: the BUMP covers the txid, its root is the header's merkle root, the header meets its own
-///     target, and the BUMP's height is the record's;
+///     target, and the BUMP's height is the record's; the record's `proof` is the proof record of
+///     that BUMP and its `header` the header record of that header (M3: no link is kept to anything
+///     not verified in this arrival);
 ///   - lost: the spender is the record's `by`, spends an outpoint the transaction spends, and its
-///     proof holds as for mined (the record names no height);
+///     proof holds as for mined (the record names no height), the record's `proof` that proof's
+///     record;
 ///   - any other word: no proof (the chain's word).
 pub fn verify(a: std.mem.Allocator, b: Body) !?[]const u8 {
     if (!std.mem.eql(u8, &chainlib.beef.txidOf(b.tx), &b.txid)) return "the transaction's bytes are not the followed transaction";
@@ -83,7 +97,11 @@ pub fn verify(a: std.mem.Allocator, b: Body) !?[]const u8 {
     if (std.mem.eql(u8, word, "mined")) {
         const p = b.proof orelse return "mined with no proof";
         const h = Value.intOf(b.record.get("height")) orelse return "mined with no height";
-        return proofProblem(a, p, b.txid, h);
+        if (try proofProblem(a, p, b.txid, h)) |why| return why;
+        const pr = (try proofRecord(a, p.bump, b.txid)) orelse return "the BUMP does not reveal its tree";
+        if (!linkIs(b.record.get("proof"), pr.record.cid)) return "the record's proof is not the proof verified";
+        if (!linkIs(b.record.get("header"), (try headerRecord(a, @intCast(h), p.header)).cid)) return "the record's header is not the header verified";
+        return null;
     }
     if (std.mem.eql(u8, word, "lost")) {
         const sp = b.spender orelse return "lost with no spender";
@@ -98,9 +116,84 @@ pub fn verify(a: std.mem.Allocator, b: Body) !?[]const u8 {
         } else false;
         if (!shared) return "the spender spends no outpoint the transaction spends";
         const p = b.proof orelse return "lost with no proof of the spender";
-        return proofProblem(a, p, by, null);
+        if (try proofProblem(a, p, by, null)) |why| return why;
+        const pr = (try proofRecord(a, p.bump, by)) orelse return "the BUMP does not reveal its tree";
+        if (!linkIs(b.record.get("proof"), pr.record.cid)) return "the record's proof is not the proof verified";
+        return null;
     }
     return null;
+}
+
+/// Whether `v` is a link to `cid`.
+fn linkIs(v: ?Value, cid: []const u8) bool {
+    return std.mem.eql(u8, Value.cidOf(v) orelse return false, cid);
+}
+
+/// A block the kernel keeps of a status (blocksOf): its CID and its bytes.
+pub const Block = struct { cid: []const u8, bytes: []const u8 };
+
+/// A BUMP taken apart for `txid`: the proof record the chain keeps for it — `chain/proof/<root>/<txid>`
+/// {offset, depth, root}, `facts.record` over the chain's own fields (module.proofFields), so byte for
+/// byte the chain area's — and the nodes the BUMP reveals (each a `bitcoin-tx` block of 64 bytes, its
+/// CID its hash). Null: the BUMP does not parse, reveal, or give `txid` a leaf.
+const Taken = struct { record: Block, nodes: []const chainlib.merkle.Node };
+
+fn proofRecord(a: std.mem.Allocator, bump: []const u8, txid: [32]u8) !?Taken {
+    const mp = bsvz.spv.MerklePath.parse(a, bump) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const rev = chainlib.merkle.reveal(a, mp) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const pos = chainlib.merkle.positionIn(mp, txid) orelse return null;
+    const fields = try chainlib.module.proofFields(a, pos.offset, pos.depth, rev.root);
+    return .{ .record = try factBlock(a, try chainlib.facts.proofName(a, rev.root, txid), fields), .nodes = rev.nodes };
+}
+
+/// The header record the chain keeps for the 80-byte `raw` at `height`: `chain/header/<height>`
+/// {height, hash, header, root} (module.headerFields).
+fn headerRecord(a: std.mem.Allocator, height: u32, raw: []const u8) !Block {
+    const r: *const [chainlib.header.size]u8 = raw[0..chainlib.header.size];
+    const h = try chainlib.header.Header.parse(r);
+    return factBlock(a, try chainlib.facts.headerName(a, height), try chainlib.module.headerFields(a, height, chainlib.header.hash(r), h.merkle_root));
+}
+
+/// A chain fact's record as the chain encodes it (facts.record, canonical dag-cbor): CID and bytes.
+fn factBlock(a: std.mem.Allocator, name: []const u8, fields: []const chainlib.cbor.Entry) !Block {
+    const bytes = try chainlib.cbor.encode(a, try chainlib.facts.record(a, name, fields));
+    return .{ .cid = try a.dupe(u8, &chainlib.cbor.cidOf(bytes)), .bytes = bytes };
+}
+
+fn txBlock(a: std.mem.Allocator, raw: []const u8) !Block {
+    return .{ .cid = try a.dupe(u8, &chainlib.store.hashCid(.tx, chainlib.beef.txidOf(raw))), .bytes = raw };
+}
+
+/// What the kernel keeps of a status it verified (the header comment), but the chain's status record
+/// itself (the step puts it: `last`): the transaction; the spender; for mined, the proof record, the
+/// nodes, the header record and the header; for lost, the spender's proof record and nodes. Each a
+/// block by its CID; the step puts the ones the store does not hold.
+pub fn blocksOf(a: std.mem.Allocator, b: Body) ![]const Block {
+    var out: std.ArrayList(Block) = .empty;
+    try out.append(a, try txBlock(a, b.tx));
+    if (b.spender) |sp| try out.append(a, try txBlock(a, sp));
+    if (b.vout != null) return out.items;
+    const word = Value.str(b.record.get("status")) orelse return out.items;
+    const mined = std.mem.eql(u8, word, "mined");
+    if (!mined and !std.mem.eql(u8, word, "lost")) return out.items;
+    const p = b.proof orelse return error.BadEntry;
+    const proved = if (mined) b.txid else chainlib.beef.txidOf(b.spender orelse return error.BadEntry);
+    const pr = (try proofRecord(a, p.bump, proved)) orelse return error.BadEntry;
+    try out.append(a, pr.record);
+    for (pr.nodes) |n| try out.append(a, .{ .cid = try a.dupe(u8, &chainlib.merkle.nodeCid(n.hash)), .bytes = try a.dupe(u8, &n.bytes) });
+    if (mined) {
+        const h = std.math.cast(u32, Value.intOf(b.record.get("height")) orelse return error.BadEntry) orelse return error.BadEntry;
+        try out.append(a, try headerRecord(a, h, p.header));
+        const r: *const [chainlib.header.size]u8 = p.header[0..chainlib.header.size];
+        try out.append(a, .{ .cid = try a.dupe(u8, &chainlib.store.hashCid(.block, chainlib.header.hash(r))), .bytes = p.header });
+    }
+    return out.items;
 }
 
 /// Why a BUMP and its header do not prove `txid`, or null.
@@ -144,7 +237,8 @@ pub fn heldVersion(content: Value, vout: ?u32) u64 {
     return @intCast(@max(Value.intOf(content.get("version")) orelse 0, 0));
 }
 
-/// The follow fact's next content: `content` with the body's part restated, `last` the answer's link.
+/// The follow fact's next content: `content` with the body's part restated, `last` the link to the
+/// chain's status record (the block the step keeps; not the answer).
 pub fn next(a: std.mem.Allocator, content: Value, b: Body, last: []const u8) !Value {
     var m = cbor.MapBuilder.init(a);
     const hex = hexOf(b.txid);

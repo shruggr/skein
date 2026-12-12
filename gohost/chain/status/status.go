@@ -15,8 +15,9 @@
 //   - the chain's `chain/output/<txid>.<vout>`: each follower gets a delivery of that output's status;
 //   - an instance's follow fact with no `last` (the first, stated by the step that carried the half):
 //     one delivery of the transaction's status to that instance, so a transaction already further
-//     along than the half said is caught up (plan M-7). A status the instance took names its answer
-//     (`last`): no delivery, no loop.
+//     along than the half said is caught up (plan M-7). A status the instance took names the chain's
+//     record of it (`last`, the record kept as a block with what it links; the answer itself is not
+//     kept, plan-ka-beef-boundary S3): no delivery, no loop.
 //
 // A DELIVERY is the chain module's body for the transaction (or output) as the chain holds it NOW
 // (chain.Service.StatusBody: its latest version, record and proof), handed to the follower as the

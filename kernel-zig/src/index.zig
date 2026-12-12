@@ -1,4 +1,4 @@
-// The kernel's index (issue #30; format 31, plan-facts-index R-c): ORDERED KEYS the store keeps
+// The kernel's index (issue #30; format 32, plan-facts-index R-c): ORDERED KEYS the store keeps
 // beside its blocks — the index operations of the storage interface (Backend: keyGet,
 // keyRange, keyPut; each engine does them its own way). Each query shape the scheduler asks is its
 // own map, a one-byte tag before the map's key, so that the question is a lookup, a range or a
@@ -93,9 +93,12 @@ pub const Map = enum(u8) {
 /// commit step's `kernel/request`, `kernel/unique`, `kernel/taken`, `kernel/chain/tx/<txid>` (format 30:
 /// the follow fact; door.tx with the status), a wait's `kernel/await/<S>`, a head's `kernel/head/<name>` (an app's files git trees at heads `<app>/<head>`); no pointer (an
 /// instance is its settled steps); a signing thread one step that asked the wallet (format 31: no
-/// `kernel/sign/<S>`, no end waiting `from` outside, no door `sign`). A store in any other format is
-/// refused (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
-pub const FORMAT: i64 = 31;
+/// `kernel/sign/<S>`, no end waiting `from` outside, no door `sign`); a status taken kept as links
+/// (format 32, plan-ka-beef-boundary: no answer block — the status thread's opening names the answer
+/// by its hash, bytes; the follow fact's `last` links the chain's status record; kernel.beef's door
+/// `passed` entry is the chain's pass). A store in any other format is refused
+/// (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
+pub const FORMAT: i64 = 32;
 
 /// Why a store in another format than FORMAT is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written in an older format: refused — this kernel reads only the format it writes and does not migrate an older one";

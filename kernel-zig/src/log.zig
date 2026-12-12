@@ -1,4 +1,4 @@
-// The record shapes the kernel reads and builds, and the names of its facts (format 31: index.zig
+// The record shapes the kernel reads and builds, and the names of its facts (format 32: index.zig
 // FORMAT). An instance is its settled steps, a store, a route table with roles, and programs. An
 // arrival is admitted in one of two ways: its SENDER is proven (a signed request) or its CONTENT is
 // proven (the route's checks). The admitting call checks it and builds the admitting step; the
