@@ -311,6 +311,11 @@ headers?, body}` directly. It writes nothing. To serve static files from the app
 with the row's own settings `root` (the folder under the tree, e.g. `"www"`) and `index`.
 <!-- skein-sdk lib/files.zig:1-30, :108 -->
 
+A read row's answer goes back plain: a read is not a thread, so no step signs it. A BRC-104 client
+library takes a plain answer as an error. A route such clients call is therefore a request row with a
+handler: its answer is the thread's, signed for the client in the thread's ending step
+([HOST.md](HOST.md), "Requests and answers").
+
 ## 5. Facts, `on` and subscriptions
 
 ### Stating facts
