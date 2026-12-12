@@ -116,12 +116,18 @@ type mbRun struct {
 	Inbox, BoxTwo              []string
 	Reack, Unhosted            string
 	K, Late                    string
+	KID                        string `json:"kId"`
+	NotMine                    string
+	Times                      map[string]string
+	Raw                        []string
+	BadJSON                    string `json:"badJson"`
+	NoBody                     string
 }
 
 type mbRelay struct {
 	File, Sha256, Sdk, D, E string
 	MessageID               string `json:"messageId"`
-	Unhosted                string
+	Unhosted, NonCanonical  string
 }
 
 type mbOut struct {
@@ -158,10 +164,14 @@ func mbHarness(t *testing.T, node, script, origin, modules, oneSat string) mbOut
 type mbRow struct {
 	name    string
 	tick, i int64
-	at      string // the version, "<tick>.<i>" (rows carry no cid since format 27)
-	id      string // an in fact's message id, <thread hex>.<i> (the walk)
-	sender  string // an in fact's proven sender (the walk), a permission's (its name), hex
-	thread  string // an in fact's thread (the walk)
+	at      string  // the version, "<tick>.<i>" (rows carry no cid since format 27)
+	id      string  // an in fact's delivery id: its version, "<tick>.<i>"
+	sender  string  // an in fact's proven sender (the walk), a permission's (its name), hex
+	thread  string  // an in fact's thread (the walk)
+	body    cid.Cid // an in fact's value: the message's body block
+	value   any     // the fact's record, decoded (an in fact's: the body)
+	linked  any     // an in fact's send: the block its stored request's body (the BRC-33 stored form) links
+	sent    int64   // an in fact's send: its admitting step's time, ms (the walk)
 	rec     map[string]any
 }
 
@@ -187,10 +197,11 @@ func mbStepAt(t testing.TB, s store.Store, tick int64) store.SettledStep {
 	return st
 }
 
-// mbSentBy: the proven sender (hex) of the request that made thread: its first step (its admitting
-// step) arrived as the request record {kind, payload, signature}; the signature's identityKey (brc104)
-// or sender (signed).
-func mbSentBy(t testing.TB, s store.Store, thread cid.Cid) string {
+// mbSent: the request that made thread, as stored: its first step (its admitting step) arrived as the
+// request record {kind, payload, signature}. The proven sender (hex): the signature's identityKey
+// (brc104) or sender (signed); the step's time; and what the stored body's `body` links (the BRC-33
+// type's stored form {before, body: <link>, after, literal?}).
+func mbSent(t testing.TB, s store.Store, thread cid.Cid) (sender string, at int64, linked any) {
 	t.Helper()
 	f, ok, err := store.First(s, store.ThreadFacts+thread.String())
 	if err != nil || !ok {
@@ -205,21 +216,23 @@ func mbSentBy(t testing.TB, s store.Store, thread cid.Cid) string {
 		t.Fatalf("thread %s: its first step's arrival is no request: %v", thread, made.Arrival)
 	}
 	rec, _ := getIn(t, s, link).(map[string]any)
+	payload, _ := rec["payload"].(map[string]any)
+	stored, _ := payload["body"].(map[string]any)
 	sig, _ := rec["signature"].(map[string]any)
 	if k, ok := sig["identityKey"].([]byte); ok {
-		return hex.EncodeToString(k)
+		return hex.EncodeToString(k), made.At, stored["body"]
 	}
 	if k, ok := sig["sender"].([]byte); ok {
-		return hex.EncodeToString(k)
+		return hex.EncodeToString(k), made.At, stored["body"]
 	}
 	t.Fatalf("thread %s: its request has no proven sender: %v", thread, rec)
-	return ""
+	return "", 0, nil
 }
 
-// mbRows: the rows of an eventsIn answer. An `in` fact's id and sender are the walk's (the
-// skein-messagebox contract): the step at its tick gives its thread, and the id is `<the thread's
-// 36 bytes as hex>.<i>`; the thread's admitting step's request gives the sender. A permission's
-// sender is its name's (the last segment; none for `all`).
+// mbRows: the rows of an eventsIn answer. An `in` fact's id is its version, `<tick>.<i>` (the
+// skein-messagebox contract); its value its body block; its sender and time the walk's: the step at
+// its tick gives its thread, the thread's admitting step's request the sender, its `at` the time. A
+// permission's sender is its name's (the last segment; none for `all`).
 func mbRows(t testing.TB, s store.Store, v any) []mbRow {
 	t.Helper()
 	xs, ok := v.([]any)
@@ -232,13 +245,14 @@ func mbRows(t testing.TB, s store.Store, v any) []mbRow {
 		p := m["version"].(map[string]any)
 		rec, _ := m["record"].(map[string]any)
 		tick, i := p["tick"].(int64), p["i"].(int64)
-		row := mbRow{name: m["name"].(string), tick: tick, i: i, at: fmt.Sprintf("%d.%d", tick, i), rec: rec}
+		row := mbRow{name: m["name"].(string), tick: tick, i: i, at: fmt.Sprintf("%d.%d", tick, i), rec: rec, value: m["record"]}
 		switch {
 		case strings.HasPrefix(row.name, "messagebox/in/"):
 			th := mbStepAt(t, s, tick).Thread
 			row.thread = th.String()
-			row.id = hex.EncodeToString(th.Bytes()) + "." + strconv.FormatInt(i, 10)
-			row.sender = mbSentBy(t, s, th)
+			row.id = strconv.FormatInt(tick, 10) + "." + strconv.FormatInt(i, 10)
+			row.body, _ = m["id"].(cid.Cid)
+			row.sender, row.sent, row.linked = mbSent(t, s, th)
 		case strings.HasPrefix(row.name, "messagebox/perm/"):
 			if seg := row.name[strings.LastIndexByte(row.name, '/')+1:]; seg != "all" {
 				row.sender = seg
@@ -247,6 +261,30 @@ func mbRows(t testing.TB, s store.Store, v any) []mbRow {
 		out = append(out, row)
 	}
 	return out
+}
+
+// mbIds: the rows' delivery ids.
+func mbIds(rows []mbRow) []string {
+	out := []string{}
+	for _, r := range rows {
+		out = append(out, r.id)
+	}
+	return out
+}
+
+// mbDelivery: an in fact as the design has it: its id its version, its value the one body block its
+// send's stored request links, its sender `sender`.
+func mbDelivery(t testing.TB, what string, x mbRow, sender string) {
+	t.Helper()
+	if x.id != x.at {
+		t.Fatalf("%s: in fact %s: id %s", what, x.at, x.id)
+	}
+	if l, ok := x.linked.(cid.Cid); !ok || !x.body.Defined() || !l.Equals(x.body) {
+		t.Fatalf("%s: in fact %s: value %s, its stored request links %v", what, x.at, x.body, x.linked)
+	}
+	if x.sender != sender {
+		t.Fatalf("%s: in fact %s sent by %s, want %s", what, x.at, x.sender, sender)
+	}
 }
 
 func mbName(kind, keyHex, box string) string {
@@ -334,10 +372,39 @@ func mbCheck(t testing.TB, out mbOut, oneSat bool, q func(map[string]any) []mbRo
 		if !same([]string{inbox[0].id, inbox[1].id}, r.Inbox) || two[0].id != r.BoxTwo[0] {
 			t.Fatalf("%s: the in facts %v %v are not the ids listed %v %v", r.Install, inbox, two, r.Inbox, r.BoxTwo)
 		}
-		// An in fact holds nothing: its sender is its send's request's.
+		// An in fact's value is the body block its send's stored request links (the stock client's
+		// encrypted body); its sender and time are its send's step's, as the list gave them.
 		for _, x := range append(inbox, two...) {
-			if len(x.rec) != 0 || x.sender != r.A {
-				t.Fatalf("%s: in fact %s: %v, sent by %s", r.Install, x.at, x.rec, x.sender)
+			mbDelivery(t, r.Install, x, r.A)
+			if want := time.UnixMilli(x.sent).UTC().Format("2006-01-02T15:04:05.000Z"); r.Times[x.id] != want {
+				t.Fatalf("%s: in fact %s listed at %q, its send's step at %s", r.Install, x.id, r.Times[x.id], want)
+			}
+			if _, ok := x.rec["encryptedMessage"].(string); !ok || len(x.rec) != 1 {
+				t.Fatalf("%s: in fact %s's body %v", r.Install, x.id, x.rec)
+			}
+		}
+		// The sends by hand to B's raw box: the ids listed; an id not B's and the bodies the type cannot
+		// map refused.
+		raw := q(map[string]any{"name": mbName("in", r.B, "raw")})
+		if len(raw) != 2 || !same(mbIds(raw), r.Raw) {
+			t.Fatalf("%s: raw in facts %v, listed %v", r.Install, mbIds(raw), r.Raw)
+		}
+		for _, x := range raw {
+			mbDelivery(t, r.Install, x, r.A)
+		}
+		// An id not the caller's is treated as an unknown one: the stale id's answer, 400
+		// ERR_INVALID_ACKNOWLEDGMENT "Message not found!".
+		for _, x := range []struct{ what, got string }{{"B acknowledging K's message", r.NotMine}, {"a stale id", r.Reack}} {
+			if !strings.Contains(x.got, "signed 400 ") || !strings.Contains(x.got, "ERR_INVALID_ACKNOWLEDGMENT") || !strings.Contains(x.got, "Message not found!") {
+				t.Fatalf("%s: %s: %q", r.Install, x.what, x.got)
+			}
+		}
+		if r.NotMine != r.Reack {
+			t.Fatalf("%s: an id not the caller's %q, a stale one %q", r.Install, r.NotMine, r.Reack)
+		}
+		for _, x := range []struct{ what, got, code string }{{"not JSON", r.BadJSON, "ERR_BAD_BODY"}, {"no body", r.NoBody, "ERR_INVALID_MESSAGE_BODY"}} {
+			if !strings.HasPrefix(x.got, "plain 400") || !strings.Contains(x.got, x.code) {
+				t.Fatalf("%s: %s: %q", r.Install, x.what, x.got)
 			}
 		}
 		a1 := mbAck(t, q, r.B, "inbox", inbox[0], inbox[0])
@@ -352,10 +419,13 @@ func mbCheck(t testing.TB, out mbOut, oneSat bool, q func(map[string]any) []mbRo
 		mbHostedFact(t, q, r.B, 1)
 		k := mbHostedFact(t, q, r.K, 1)
 		toK := q(map[string]any{"name": mbName("in", r.K, "inbox")})
-		if len(toK) != 1 || toK[0].tick <= k.tick {
-			t.Fatalf("%s: K's in facts %v (its key fact at tick %d)", r.Install, toK, k.tick)
+		if len(toK) != 1 || toK[0].tick <= k.tick || toK[0].id != r.KID {
+			t.Fatalf("%s: K's in facts %v (its key fact at tick %d), K listed %s", r.Install, toK, k.tick, r.KID)
 		}
-		facts += 5 + 1
+		if n := len(q(map[string]any{"prefix": "messagebox/ack/" + r.K + "/"})); n != 0 {
+			t.Fatalf("%s: K's message acknowledged by B: %d ack facts", r.Install, n)
+		}
+		facts += 5 + 2 + 1
 	}
 	mbHostedFact(t, q, out.C, 0)
 	for _, kind := range []string{"in", "ack"} {
@@ -374,8 +444,12 @@ func mbCheck(t testing.TB, out mbOut, oneSat bool, q func(map[string]any) []mbRo
 			t.Fatalf("relay: a send to an unhosted key: %q", r.Unhosted)
 		}
 		in := q(map[string]any{"name": mbName("in", r.E, "transaction-delivery")})
-		if len(in) != 1 || in[0].id != r.MessageID || in[0].sender != r.D || len(in[0].rec) != 0 {
+		if len(in) != 1 || in[0].id != r.MessageID || in[0].sender != r.D || in[0].rec["amount"] != int64(1) || in[0].rec["note"] != "m1" || len(in[0].rec) != 2 {
 			t.Fatalf("relay: in facts %v, want one, %s from %s", in, r.MessageID, r.D)
+		}
+		mbDelivery(t, "relay", in[0], r.D)
+		if !strings.Contains(r.NonCanonical, "HTTP 400") || !strings.Contains(r.NonCanonical, "ERR_INVALID_MESSAGE_BODY") {
+			t.Fatalf("relay: a non-canonical body: %q", r.NonCanonical)
 		}
 		mbAck(t, q, r.E, "transaction-delivery", in[0], in[0])
 		mbHostedFact(t, q, r.E, 1)

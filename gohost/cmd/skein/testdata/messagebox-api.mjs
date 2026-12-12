@@ -24,8 +24,9 @@
 //    devices — B registers t1 (twice: the same id) and t2; the list, newest first, masked; a page;
 //    t1 unregistered (a signed AuthFetch request: no stock client has the call), twice; F registers t2
 //    too (its own id); C (not hosted) may neither register nor unregister, but may list (none).
-// 3. With a 1sat-sdk checkout, its relay.ts in place: D sends 3 to E, E lists them in one page (the
-//    paging keys of the answer ignored), acknowledges them, lists none.
+// 3. With a 1sat-sdk checkout, its relay.ts in place: D sends 3 to E (each answered {status} alone), E
+//    lists them in one page (the paging keys of the answer ignored; the ids `<tick>.<place>`),
+//    acknowledges them by those ids, lists none.
 // Prints one JSON line for the Go test to check the instance's event index against. Any expectation
 // not met: the error on stderr, exit 1. No network call but to the origin given.
 import { createRequire } from 'node:module'
@@ -320,11 +321,11 @@ if (oneSat) {
   const r = { file: relayPath, sha256: createHash('sha256').update(readFileSync(relayPath)).digest('hex'), sdk: versionOf(rsdkPath, '@bsv/sdk'), d: keyHex(d), e: keyHex(e), ids: [] }
   for (let i = 1; i <= 3; i++) {
     const sent = await relay.sendCborMessage(D, base, r.e, box, rcbor.encode({ n: i }))
-    expect(sent.status === 'success' && typeof sent.messageId === 'string', `relay send ${i}: ${JSON.stringify(sent)}`)
-    r.ids.push(sent.messageId)
+    expect(sent.status === 'success' && Object.keys(sent).length === 1, `relay send ${i}: ${JSON.stringify(sent)}`)
   }
   const listed = await relay.listCborMessages(E, base, box)
-  expect(same(listed.map((m) => m.messageId), r.ids), `relay list: ${JSON.stringify(listed.map((m) => m.messageId))}`)
+  r.ids = listed.map((m) => m.messageId)
+  expect(r.ids.length === 3 && r.ids.every((id) => /^(0|[1-9][0-9]*)\.[1-9][0-9]*$/.test(id)), `relay list: ${JSON.stringify(r.ids)}`)
   expect(listed.every((m, i) => Buffer.from(m.body).equals(Buffer.from(rcbor.encode({ n: i + 1 })))), 'relay list: the bodies differ')
   const acked = await relay.acknowledgeCborMessages(E, base, r.ids)
   expect(acked.status === 'success', `relay acknowledge: ${JSON.stringify(acked)}`)
