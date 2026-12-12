@@ -82,6 +82,10 @@ type Config struct {
 	// Chain: the host's half of the chain — its one host function, `chain.check` (the kernel's
 	// request of that name). Nil: "this host answers no chain".
 	Chain Chain
+	// BRC104: the host's signer of the kernel's answers to brc104 requests (`brc104.sign`;
+	// kernel.Peers.BRC104), bound with the call's ctx and handle for every call, a view pass's and a
+	// job's alike. Nil: "this host answers no brc104.sign" (the answers stand unsigned).
+	BRC104 func(ctx context.Context, handle string, v []byte) ([]byte, error)
 	// Log: `say` lines (Debug), discards (Warn). Nil: slog.Default().
 	Log *slog.Logger
 	// Stopped: whether the host does not run the instance handle (BUILD-host H5: the host's own

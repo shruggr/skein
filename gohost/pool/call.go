@@ -23,6 +23,9 @@ func (p *Pool) peers(ctx context.Context, handle string) kernel.Peers {
 			return p.cfg.Wallet(ctx, handle, frame, draw)
 		}
 	}
+	if p.cfg.BRC104 != nil {
+		ps.BRC104 = func(v []byte) ([]byte, error) { return p.cfg.BRC104(ctx, handle, v) }
+	}
 	if p.cfg.Chain != nil {
 		ps.ChainCheck = func(v []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error) {
 			return p.cfg.Chain.Check(ctx, v, pending)

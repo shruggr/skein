@@ -80,6 +80,13 @@ func (k *Kernel) request(op string, v []byte) ([]byte, error) {
 			k.half = j
 		}
 		return ans, nil
+	case "brc104.sign":
+		// The host's signer of a brc104 request's answer (Peers.BRC104; plan-ka-brc104 2.1): a fixed
+		// call, answered before the kernel goes on; a failure is its text (the answer stands unsigned).
+		if k.peers.BRC104 == nil {
+			return nil, errors.New("this host answers no brc104.sign")
+		}
+		return k.peers.BRC104(v)
 	case "chain.drop":
 		// plan-ka-chain 8 (M-15): the step running made chain calls and ends failed — what they
 		// would record goes with it (the kernel says so before it writes the step).

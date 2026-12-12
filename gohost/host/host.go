@@ -270,13 +270,14 @@ func (h *Host) start(ctx context.Context) error {
 	if h.au, err = auth.New(h.rt, authwasm.Bytes(), h.ks.Answer); err != nil {
 		return err
 	}
-	// 5. The pool, the front, the delivery service.
+	// 5. The sessions, the pool (its brc104 answers signed on them through the module: auth.Signer,
+	// plan-ka-brc104), the front, the delivery service.
+	h.ses = auth.NewSessions(c.MaxSessions, c.MaxSessionsPerInstance, c.SessionIdle)
 	pc := pool.Config{Engine: h.eng, Store: st, Size: c.Kernels, MaxMemory: c.KernelMemory, Wallet: h.ks.Call, Log: h.log, Stopped: h.Stopped,
-		Chain: h.svc}
+		Chain: h.svc, BRC104: (&auth.Signer{M: h.au, S: h.ses}).Answer}
 	if h.p, err = pool.New(pc); err != nil {
 		return err
 	}
-	h.ses = auth.NewSessions(c.MaxSessions, c.MaxSessionsPerInstance, c.SessionIdle)
 	h.fr = front.New(front.Options{Pool: h.p, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
 		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames, Stopped: h.Stopped, Default: c.DefaultInstance,
 		Card: h.Card}) // BUILD-host-3 (card.go)
