@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"net"
 	"net/http"
 	"strings"
@@ -194,12 +195,15 @@ func (f *Front) gate(ctx context.Context, w http.ResponseWriter, h string, hs ma
 	return gated{session: s, signature: req.Signature, requestID: hs["x-bsv-auth-request-id"]}, true
 }
 
-// signingWriter: an answer held whole until it is signed (H8 writes every answer whole).
+// signingWriter: an answer held whole until it is signed (H8 writes every answer whole). kernel: the
+// answer is the kernel's (writeAnswer), part its signature part (nil: the host's signer signed none).
 type signingWriter struct {
 	h      http.Header
 	status int
 	body   bytes.Buffer
 	wrote  bool
+	kernel bool
+	part   map[string]any
 }
 
 func newSigningWriter() *signingWriter { return &signingWriter{h: http.Header{}} }
@@ -217,11 +221,33 @@ func (s *signingWriter) Write(b []byte) (int, error) {
 	return s.body.Write(b)
 }
 
-// signAndWrite: the held answer signed through the module on the request's session (BRC-104 §6.9:
-// the six x-bsv-auth-* headers beside the answer's own) and written. Nothing held (the client is
-// gone): nothing written. A signing failure: 500, unsigned.
+// signAndWrite: the held answer written with its six x-bsv-auth-* headers (BRC-104 §6.9). The
+// kernel's answer is signed already, by the kernel's call to the host's signer (plan-ka-brc104): its
+// part is rendered — your-nonce the client's initialNonce from the session the gate found — and not
+// signed again; a kernel answer with no part (the signer signed none: C-2 (a)) is 500, unsigned. The
+// host's own answers after the gate (202, 503, 500, 404: C-1 (a)) are signed here through the module
+// on the request's session. Nothing held (the client is gone): nothing written. A signing failure:
+// 500, unsigned.
 func (f *Front) signAndWrite(ctx context.Context, w http.ResponseWriter, s *signingWriter, h string, g gated) {
 	if !s.wrote {
+		return
+	}
+	if s.kernel {
+		hs, ok := rendered(s.part, g)
+		if !ok {
+			f.log.Error("front: a kernel answer to a brc104 request carries no signature", "handle", h)
+			writeError(w, http.StatusInternalServerError, "ERR_HOST", "the host could not sign its answer")
+			return
+		}
+		dst := w.Header()
+		for k, vs := range s.h {
+			dst[k] = vs // a nil value too: no Content-Type and no sniffing (writeAnswer)
+		}
+		for k, v := range hs {
+			dst.Set(k, v)
+		}
+		w.WriteHeader(s.status)
+		w.Write(s.body.Bytes())
 		return
 	}
 	hs := make(map[string]string, len(s.h))
@@ -251,4 +277,22 @@ func (f *Front) signAndWrite(ctx context.Context, w http.ResponseWriter, s *sign
 	}
 	w.WriteHeader(s.status)
 	w.Write(s.body.Bytes())
+}
+
+// rendered: a kernel answer's brc104 signature part as the six x-bsv-auth-* headers — five from the
+// part, x-bsv-auth-your-nonce the client's initialNonce from the request's session (it never enters
+// the kernel); false: no part, or one of another shape.
+func rendered(part map[string]any, g gated) (map[string]string, bool) {
+	version, _ := part["version"].(string)
+	id, _ := part["identityKey"].([]byte)
+	nonce, _ := part["nonce"].(string)
+	rid, _ := part["requestId"].(string)
+	sig, _ := part["signature"].([]byte)
+	if part == nil || version == "" || len(id) != 33 || nonce == "" || rid == "" || len(sig) == 0 {
+		return nil, false
+	}
+	return map[string]string{
+		"x-bsv-auth-version": version, "x-bsv-auth-identity-key": hex.EncodeToString(id), "x-bsv-auth-nonce": nonce,
+		"x-bsv-auth-your-nonce": g.session.PeerNonce, "x-bsv-auth-request-id": rid, "x-bsv-auth-signature": hex.EncodeToString(sig),
+	}, true
 }

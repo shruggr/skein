@@ -960,13 +960,17 @@ const World = struct {
     call_rt: ?*scheduler.Runtime = null,
     /// A host with no chain (its peers name no `chain_check`).
     no_chain: bool = false,
+    /// plan-ka-brc104: what the kernel handed the test signer (`brc104.sign`), each call's dag-cbor in.
+    signs: std.ArrayListUnmanaged([]const u8) = .empty,
+    /// The test signer fails with this text (no live session, say).
+    sign_fail: ?[]const u8 = null,
 
     fn a(w: *World) std.mem.Allocator {
         return w.arena.allocator();
     }
 
     fn peers(w: *World) scheduler.Peers {
-        return .{ .ctx = w, .wallet = wallet_, .say = say, .chain_check = if (w.no_chain) null else chain_, .chain_drop = drop_ };
+        return .{ .ctx = w, .wallet = wallet_, .say = say, .chain_check = if (w.no_chain) null else chain_, .chain_drop = drop_, .brc104 = sign_ };
     }
 
     /// The test host over this instance's store.
@@ -1027,6 +1031,19 @@ const World = struct {
         const rt = try scheduler.Runtime.init(testing.allocator, w.store(), w.run, w.peers());
         defer rt.deinit();
         return rt.draw(out);
+    }
+    /// The test signer of brc104 answers: records what it is handed; answers a fixed part, its nonce
+    /// the call's count ("n1", "n2", …), or fails with `sign_fail`.
+    fn sign_(ctx: *anyopaque, al: std.mem.Allocator, req: []const u8) anyerror!@import("door.zig").SignAnswer {
+        const w: *World = @ptrCast(@alignCast(ctx));
+        try w.signs.append(w.a(), try w.a().dupe(u8, req));
+        if (w.sign_fail) |t| return .{ .failed = try al.dupe(u8, t) };
+        var m = cbor.MapBuilder.init(al);
+        try m.put("version", cbor.string("0.1"));
+        try m.put("identityKey", .{ .bytes = &kk().instance.public });
+        try m.put("nonce", cbor.string(try std.fmt.allocPrint(al, "n{d}", .{w.signs.items.len})));
+        try m.put("signature", .{ .bytes = "sig" });
+        return .{ .answer = try cbor.encode(al, m.value()) };
     }
     fn chain_(ctx: *anyopaque, al: std.mem.Allocator, req: []const u8) anyerror!scheduler.PeerAnswer {
         const w: *World = @ptrCast(@alignCast(ctx));
@@ -1784,6 +1801,93 @@ test "skein next (WP-K7, item 98): a brc104 request — the signer derives the s
     const r2 = try w.check(try brc104By(a, kk().admin, "/admin", "server-nonce-3", false));
     try testing.expect(r2 == .refused and r2.refused.status == 401);
     try testing.expectEqualSlices(u8, tip, try w.tip());
+}
+
+/// plan-ka-brc104: the `client` of thread t's ending step (its newest), read as the host reads it.
+fn clientOf(w: *World, t: []const u8) !Value {
+    const a = w.a();
+    const l = (try scheduler.Runtime.lastStepIn(a, w.store(), t)).?;
+    return (try w.store().get(a, Value.cidOf(l.settled.get("client")).?)).?;
+}
+
+test "plan-ka-brc104 3, 3.1: the ending step of a brc104 request's thread asks the host's signer once with exactly {session, peer, request_id, status, headers, body} — no client nonce — and its `client` carries the part {scheme, version, identityKey, nonce, requestId, signature}" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const rec = try brc104By(a, kk().admin, "/admin", "server-nonce", true);
+    const c = try w.arrive(rec);
+    try testing.expectEqualStrings("finished", c.state);
+    try testing.expectEqual(@as(usize, 1), w.signs.items.len);
+    const in = try cbor.decode(a, w.signs.items[0]);
+    try testing.expectEqual(@as(usize, 6), in.map.len);
+    const sig = rec.get("signature").?;
+    try testing.expectEqualStrings("server-nonce", Value.str(in.get("session")).?);
+    try testing.expectEqualSlices(u8, &kk().admin.public, Value.bytesOf(in.get("peer")).?);
+    try testing.expectEqualStrings(Value.str(sig.get("requestId")).?, Value.str(in.get("request_id")).?);
+    const ans = c.answer.?;
+    try testing.expectEqual(ans.status, Value.intOf(in.get("status")).?);
+    try testing.expectEqualSlices(u8, ans.body, Value.bytesOf(in.get("body")).?);
+    try testing.expect(in.get("headers").? == .map);
+    const part = (try clientOf(w, c.thread.?)).get("signature").?;
+    try testing.expectEqual(@as(usize, 6), part.map.len);
+    try testing.expectEqualStrings("brc104", Value.str(part.get("scheme")).?);
+    try testing.expectEqualStrings("0.1", Value.str(part.get("version")).?);
+    try testing.expectEqualSlices(u8, &kk().instance.public, Value.bytesOf(part.get("identityKey")).?);
+    try testing.expectEqualStrings("n1", Value.str(part.get("nonce")).?);
+    try testing.expectEqualStrings(Value.str(sig.get("requestId")).?, Value.str(part.get("requestId")).?);
+    try testing.expectEqualStrings("sig", Value.bytesOf(part.get("signature")).?);
+}
+
+test "plan-ka-brc104 7.3-2: no signer call for an unsigned or a `signed` request; their ending steps' `client` has no signature" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const u = try w.arrive(try plain(a, "/proven", "u"));
+    try testing.expect((try clientOf(w, u.thread.?)).get("signature") == null);
+    const sd = try w.arrive(try signedBy(a, kk().admin, "/admin", "", "s1"));
+    try testing.expectEqualStrings("finished", sd.state);
+    try testing.expect((try clientOf(w, sd.thread.?)).get("signature") == null);
+    try testing.expectEqual(@as(usize, 0), w.signs.items.len);
+}
+
+test "plan-ka-brc104 7.3-4: answers with no commit to a brc104 request are signed by the call — the door's 401, the 409 of a signed copy, a read row's answer — each one call, the part on the response" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const h = w.host();
+    // The door's 401 (a signature that does not verify).
+    const bad = try h.pass(try w.arrival(try brc104By(a, kk().admin, "/admin", "nonce-bad", false), 0));
+    try testing.expect(bad.out == .response and bad.out.response.status == 401);
+    try testing.expectEqualStrings("n1", Value.str(bad.out.response.signature.?.get("nonce")).?);
+    // The 409 of a signed copy.
+    const good = try brc104By(a, kk().admin, "/admin", "nonce-good", true);
+    _ = try w.arrive(good);
+    try testing.expectEqual(@as(usize, 2), w.signs.items.len); // its ending step's
+    const copy = try h.pass(try w.arrival(good, 0));
+    try testing.expect(copy.out == .response and copy.out.response.status == 409);
+    try testing.expectEqual(@as(usize, 3), w.signs.items.len);
+    try testing.expect(copy.out.response.signature != null);
+    // A read row's answer.
+    const rd = try h.pass(try w.arrival(try brc104By(a, kk().admin, "/read/x", "nonce-read", true), 0));
+    try testing.expect(rd.out == .response and rd.out.response.status == 200);
+    try testing.expectEqual(@as(usize, 4), w.signs.items.len);
+    try testing.expectEqualStrings("n4", Value.str(rd.out.response.signature.?.get("nonce")).?);
+    const in = try cbor.decode(a, w.signs.items[3]);
+    try testing.expectEqualSlices(u8, rd.out.response.body, Value.bytesOf(in.get("body")).?);
+    // An unsigned read: no call.
+    _ = try h.pass(try w.arrival(try plain(a, "/read/y", ""), 0));
+    try testing.expectEqual(@as(usize, 4), w.signs.items.len);
+}
+
+test "plan-ka-brc104 C-2 (a): the signer cannot sign (no live session) — the step lands, the thread ends, its `client` has no signature part; nothing refused" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    w.sign_fail = "no live session of this instance names this x-bsv-auth-your-nonce";
+    const c = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
+    try testing.expectEqualStrings("finished", c.state);
+    try testing.expectEqual(@as(usize, 1), w.signs.items.len);
+    try testing.expect((try clientOf(w, c.thread.?)).get("signature") == null);
 }
 
 fn expectAuthFailed(r: Checked) !void {

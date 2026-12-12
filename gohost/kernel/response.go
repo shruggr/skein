@@ -15,9 +15,12 @@ type Response struct {
 	Type    string
 	Headers map[string]any
 	Body    []byte
+	// Signature: the answer's brc104 signature part, made by the host's signer through the kernel's
+	// call (plan-ka-brc104 3.1): {scheme, version, identityKey, nonce, requestId, signature}; nil: none.
+	Signature map[string]any
 }
 
-// ParseResponse: a dag-cbor {status, type?, headers?, body} as a Response.
+// ParseResponse: a dag-cbor {status, type?, headers?, body, signature?} as a Response.
 func ParseResponse(raw dagcbor.Raw) (Response, error) {
 	m, err := dagcbor.Map(raw)
 	if err != nil {
@@ -26,7 +29,7 @@ func ParseResponse(raw dagcbor.Raw) (Response, error) {
 	return ResponseOf(m)
 }
 
-// ResponseOf: a decoded {status, type?, headers?, body} as a Response.
+// ResponseOf: a decoded {status, type?, headers?, body, signature?} as a Response.
 func ResponseOf(m map[string]any) (Response, error) {
 	st, ok := m["status"].(int64)
 	if !ok {
@@ -36,10 +39,11 @@ func ResponseOf(m map[string]any) (Response, error) {
 	r.Type, _ = m["type"].(string)
 	r.Headers, _ = m["headers"].(map[string]any)
 	r.Body, _ = m["body"].([]byte)
+	r.Signature, _ = m["signature"].(map[string]any)
 	return r, nil
 }
 
-// Map: the response as a decoded map, {status, type?, headers?, body}.
+// Map: the response as a decoded map, {status, type?, headers?, body, signature?}.
 func (r Response) Map() map[string]any {
 	m := map[string]any{"status": r.Status, "body": r.Body}
 	if r.Type != "" {
@@ -47,6 +51,9 @@ func (r Response) Map() map[string]any {
 	}
 	if r.Headers != nil {
 		m["headers"] = r.Headers
+	}
+	if r.Signature != nil {
+		m["signature"] = r.Signature
 	}
 	return m
 }

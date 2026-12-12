@@ -41,7 +41,8 @@
 // → a read-only store id over another instance or `chain`), and `skein_peer`:
 // request(op, v) → the answer (blocking: `wallet`, a BRC-100 frame to the instance's wallet — the
 // door's getPublicKey for a brc104 request, and a signing thread's one step (scheduler.zig
-// signStep); `chain.check`, the chain's one host function (scheduler.zig chainSubmit: a BEEF or a
+// signStep); `brc104.sign`, the host's signer of a brc104 request's answer (door.zig
+// answerSignature: the ending step's `client`, a `{response}`); `chain.check`, the chain's one host function (scheduler.zig chainSubmit: a BEEF or a
 // rejection → pass | refused, its half kept by the host with the call), `chain.drop`, or a failure
 // text), notify(op, v) (`say`: a log line; `panic`: the kernel's last words), take. The kernel hands
 // no fact to the host: the host's store indexes what a write saves (plan-host-events.md section 9).
@@ -162,6 +163,7 @@ export fn skein_enter(store: u32, in: [*]const u8, n: usize) i32 {
         .now_ns = pNow,
         .chain_check = pChainCheck,
         .chain_drop = pChainDrop,
+        .brc104 = pBrc104,
     }) catch |err| return fail(@errorName(err));
     defer rt.deinit();
     current = rt;
@@ -213,6 +215,18 @@ fn pWallet(_: *anyopaque, a: std.mem.Allocator, fr: []const u8) anyerror![]u8 {
 /// in, the answer's out; a host failure's text is carried (the caller names it).
 fn pChainCheck(_: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!scheduler.PeerAnswer {
     const n = peer.request("chain.check", 11, req.ptr, req.len);
+    const len: usize = @intCast(if (n < 0) -(n + 1) else n);
+    const out = try a.alloc(u8, len);
+    if (len > 0) peer.take(out.ptr);
+    if (n < 0) return .{ .failed = out };
+    return .{ .answer = out };
+}
+
+/// plan-ka-brc104: the brc104 answer's signer, `brc104.sign` (door.zig answerSignature): the
+/// answer's dag-cbor in, the signature's out; a host failure's text is carried (the answer then
+/// stands unsigned).
+fn pBrc104(_: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!@import("door.zig").SignAnswer {
+    const n = peer.request("brc104.sign", 11, req.ptr, req.len);
     const len: usize = @intCast(if (n < 0) -(n + 1) else n);
     const out = try a.alloc(u8, len);
     if (len > 0) peer.take(out.ptr);

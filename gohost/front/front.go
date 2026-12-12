@@ -15,7 +15,8 @@
 // module (gohost/auth) and its session kept in go-sdk's session manager (auth.Sessions). A request
 // with x-bsv-auth-* headers reaches the kernel only if it names a live session of its instance for
 // its identity key and its nonce is unused there; the kernel checks its signature itself. Every answer
-// after that gate is signed through the module; every refusal before it is not.
+// after that gate is signed: the kernel's by the kernel's own call to the host's signer (its part,
+// rendered here: plan-ka-brc104), the host's own through the module; every refusal before it is not.
 //
 // Other carriers (H2, ServeRecord): a request record that did not come over HTTP (a host service's
 // `signed` request) goes through the same flow from its record on — whether the host runs the
@@ -267,7 +268,8 @@ func writeNoInstance(w http.ResponseWriter, h string) {
 // the instance checked (404 ERR_NO_INSTANCE), the record's text checked (400 ERR_BAD_REQUEST), the call
 // under RequestTimeout, then the response or the wait for the thread's fact —
 // answered into w exactly as ServeHTTP answers before any BRC-104 signing and without its CORS
-// headers. The answer is written UNSIGNED. A panic is recovered as ServeHTTP recovers it (500
+// headers. The answer is written UNSIGNED (a kernel answer's signature part, if any, is not rendered:
+// no session is held here). A panic is recovered as ServeHTTP recovers it (500
 // ERR_HOST when nothing was written).
 //
 // handle, base: f.InstanceOf over the caller's host name and rec.Path. ctx: the caller's; done means

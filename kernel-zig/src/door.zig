@@ -1,5 +1,6 @@
 // What the kernel checks before an entry is written (skein next, SPEC.md sections 2 and 4): a
-// request's signature, by scheme (`verify`: brc104, signed). The scheduler's CHECK calls it, then
+// request's signature, by scheme (`verify`: brc104, signed); and the brc104 answer's signature part
+// (`answerSignature`, plan-ka-brc104: made by the host's signer, the kernel's call `brc104.sign`). The scheduler's CHECK calls it, then
 // matches the row, gates it and runs the row's checks (scheduler.zig). The BEEF check
 // (`kernel.beef`) and the rejection (`kernel.reject`) go to the chain's one host function
 // (scheduler.zig chainSubmit: the SDK's chain module, run by the host); none of them is here.
@@ -164,3 +165,70 @@ fn signed(a: std.mem.Allocator, identity: []const u8, sig: Value, payload: Value
 
 pub const MESSAGE_PROTOCOL = "metanet handles envelope";
 pub const MESSAGE_KEY_ID = "send";
+
+// ---------------------------------------------------------------- the brc104 answer (plan-ka-brc104)
+
+/// The host's signer of a brc104 request's answer (`brc104.sign`, wasm.zig): the call's dag-cbor in,
+/// its answer or the host's failure text.
+pub const AnswerSigner = struct {
+    ctx: *anyopaque,
+    call: *const fn (ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!SignAnswer,
+};
+pub const SignAnswer = union(enum) { answer: []const u8, failed: []const u8 };
+
+/// Whether a request record's signature is brc104's (its answer is signed: answerSignature).
+pub fn isBrc104(rec: Value) bool {
+    const sig = rec.get("signature") orelse return false;
+    return std.mem.eql(u8, Value.str(sig.get("scheme")) orelse "", BRC104);
+}
+
+/// The signature part of the answer {status, headers, body} to the brc104 request `rec`, made by the
+/// host's signer (plan-ka-brc104 2.1, 3.1): the kernel hands {session: the request's yourNonce (OUR
+/// session nonce, naming the session), peer: its identityKey, request_id: its requestId, status,
+/// headers (the text ones), body} — no client nonce — and the signer frames, draws the reply's nonce
+/// and signs. The part: {scheme: "brc104", version, identityKey, nonce, requestId, signature}. Null
+/// when the host signs nothing (no signer, no live session, its refusal: C-2 (a), the answer stands
+/// unsigned) — `why` then names it.
+pub fn answerSignature(a: std.mem.Allocator, s: ?AnswerSigner, rec: Value, status: i128, headers: ?Value, body: []const u8, why: *[]const u8) !?Value {
+    const sig = rec.get("signature").?;
+    const sg = s orelse {
+        why.* = "this host answers no brc104.sign";
+        return null;
+    };
+    var hs = cbor.MapBuilder.init(a);
+    if (headers) |h| if (h == .map) for (h.map) |e| if (e.value == .string) try hs.put(e.key, e.value);
+    var in = cbor.MapBuilder.init(a);
+    try in.put("session", sig.get("yourNonce").?);
+    try in.put("peer", sig.get("identityKey").?);
+    try in.put("request_id", sig.get("requestId").?);
+    try in.put("status", cbor.int(status));
+    try in.put("headers", hs.value());
+    try in.put("body", .{ .bytes = body });
+    const out = switch (try sg.call(sg.ctx, a, try cbor.encode(a, in.value()))) {
+        .answer => |b| b,
+        .failed => |t| {
+            why.* = t;
+            return null;
+        },
+    };
+    const v = cbor.decode(a, out) catch {
+        why.* = "brc104.sign: an answer that is not dag-cbor";
+        return null;
+    };
+    const version = Value.str(v.get("version"));
+    const id = Value.bytesOf(v.get("identityKey"));
+    const nonce = Value.str(v.get("nonce"));
+    const signature = Value.bytesOf(v.get("signature"));
+    if (version == null or id == null or id.?.len != 33 or nonce == null or signature == null) {
+        why.* = "brc104.sign: want {version, identityKey: bytes(33), nonce, signature: bytes}";
+        return null;
+    }
+    var p = cbor.MapBuilder.init(a);
+    try p.put("scheme", cbor.string(BRC104));
+    try p.put("version", cbor.string(version.?));
+    try p.put("identityKey", .{ .bytes = id.? });
+    try p.put("nonce", cbor.string(nonce.?));
+    try p.put("requestId", sig.get("requestId").?);
+    try p.put("signature", .{ .bytes = signature.? });
+    return p.value();
+}

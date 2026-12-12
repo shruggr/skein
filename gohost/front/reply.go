@@ -22,14 +22,19 @@ var dropped = map[string]bool{
 // informational).
 func validStatus(s int64) bool { return s >= 200 && s <= 599 }
 
-// writeAnswer: a kernel answer {status, type?, headers?, body} as given (kernel-zig/src/
-// scheduler.zig:207-233). The body is never parsed or rewritten.
+// writeAnswer: a kernel answer {status, type?, headers?, body, signature?} as given (kernel-zig/src/
+// scheduler.zig Answer). The body is never parsed or rewritten. A brc104 request's answer carries the
+// signature part the kernel's call made (signAndWrite renders it).
 func (f *Front) writeAnswer(w http.ResponseWriter, ans map[string]any) {
 	status, _ := ans["status"].(int64)
 	if !validStatus(status) {
 		f.log.Warn("front: an answer with a status net/http does not write", "status", ans["status"])
 		writeError(w, http.StatusInternalServerError, "ERR_HOST", fmt.Sprintf("the handler answered status %v", ans["status"]))
 		return
+	}
+	if sw, ok := w.(*signingWriter); ok { // a brc104 request: the kernel's answer, its part (plan-ka-brc104)
+		sw.kernel = true
+		sw.part, _ = ans["signature"].(map[string]any)
 	}
 	hd := w.Header()
 	if hs, ok := ans["headers"].(map[string]any); ok {

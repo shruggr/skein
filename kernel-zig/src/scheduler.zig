@@ -180,6 +180,11 @@ pub const Peers = struct {
     /// host drops what they would record (the frame's chain half): a failed step lands nothing,
     /// in the chain area too. Absent: this host has no chain.
     chain_drop: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+    /// plan-ka-brc104: the brc104 answer's signer, `brc104.sign` (door.zig answerSignature): asked
+    /// once per answer to a brc104 request — the ending step's `client`, or a `{response}` — with the
+    /// answer as stated; its part, or the host's failure text (the answer then stands unsigned).
+    /// Absent: this host answers no brc104.sign.
+    brc104: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!doorm.SignAnswer = null,
 };
 
 /// A peer's answer: the dag-cbor bytes, or the text it failed with.
@@ -203,6 +208,9 @@ pub const Answer = struct {
     type: ?[]const u8 = null,
     headers: ?Value = null,
     body: []const u8 = "",
+    /// plan-ka-brc104: the answer's signature part (door.zig answerSignature), added by the kernel
+    /// only, to an answer to a brc104 request; a handler's value never carries it (ofValue).
+    signature: ?Value = null,
 
     pub fn value(x: Answer, a: std.mem.Allocator) !Value {
         var m = cbor.MapBuilder.init(a);
@@ -210,6 +218,7 @@ pub const Answer = struct {
         try m.put("type", cbor.optStr(x.type));
         try m.put("headers", x.headers);
         try m.put("body", .{ .bytes = x.body });
+        try m.put("signature", x.signature);
         return m.value();
     }
 
@@ -650,6 +659,11 @@ pub const Runtime = struct {
             const g = (try selfOf(a, rt.store, null)) orelse return .{ .invalid = "enter: the instance has no first step" };
             if (std.mem.eql(u8, kind, "request")) {
                 out = try rt.enterRequest(a, g, v, time);
+                // plan-ka-brc104 2.4: an answer with no commit to a brc104 request (a read row's, a
+                // refusal's) carries its signature part too.
+                if (out == .response) if (v.get("record")) |r| if (logm.isRequest(r) and doorm.isBrc104(r)) {
+                    out.response.signature = try rt.signAnswer(a, r, out.response);
+                };
             } else if (std.mem.eql(u8, kind, "due")) {
                 out = try rt.enterDue(a, Value.cidOf(v) orelse return .{ .invalid = "enter: due: a thread's ID" }, time);
             } else if (std.mem.eql(u8, kind, "answer")) {
@@ -1540,12 +1554,27 @@ pub const Runtime = struct {
         };
         try m.put("ended", .{ .bool = ended });
         if (ended and try rt.isRequestThread(a, t)) {
-            const ans = (try rt.answerIn(a, rec)).answer.?;
+            var ans = (try rt.answerIn(a, rec)).answer.?;
+            // plan-ka-brc104 3.1: an answer to a brc104 request carries its signature part, made by
+            // the host's signer while the step is built (the request record read by its ID).
+            if (Value.cidOf(rec.get("request"))) |rq| if (try rt.store.get(a, rq)) |r| if (doorm.isBrc104(r)) {
+                ans.signature = try rt.signAnswer(a, r, ans);
+            };
             try m.put("client", cbor.cidv(try rt.store.put(a, try ans.value(a))));
         }
         try m.put("kernel", cbor.cidv(try rt.store.put(a, rec)));
         if (rt.step_out != null) return error.OneStepPerWrite;
         rt.step_out = m.value();
+    }
+
+    /// plan-ka-brc104: the signature part of `ans`, the answer to the brc104 request `r`, from the
+    /// host's signer; null when it signs nothing (C-2 (a): the answer stands unsigned, said).
+    fn signAnswer(rt: *Runtime, a: std.mem.Allocator, r: Value, ans: Answer) !?Value {
+        const s: ?doorm.AnswerSigner = if (rt.peers.brc104) |f| .{ .ctx = rt.peers.ctx, .call = f } else null;
+        var why: []const u8 = "";
+        const part = try doorm.answerSignature(a, s, r, ans.status, ans.headers, ans.body, &why);
+        if (part == null) rt.say("brc104: the answer is not signed: {s}", .{why});
+        return part;
     }
 
     /// Whether `t` is a request thread (its opening's arrival is a request): its ending step names
