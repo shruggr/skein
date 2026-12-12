@@ -95,7 +95,7 @@ func Register(fs *flag.FlagSet, home string) *Run {
 	fs.StringVar(&r.Headers, "headers", "", "a chaintracks service the header follower reads raw headers from (go-chaintracks' client: the URL under which /v2/... is served, e.g. http://127.0.0.1:3014/chaintracks); none: no header follower")
 	fs.StringVar(&r.Arc, "arc", "", "the broadcaster (an ARC/Arcade API: POST /tx, GET /tx/<txid>) every transaction the chain holds unproven is sent to, through go-sdk's ARC client; none: broadcasts are sent nowhere (needs -arc-events)")
 	fs.StringVar(&r.ArcEvents, "arc-events", "", "the broadcaster's status stream (Arcade's /events; its SSE listener), read with 1sat-stack's arcadeclient (needs -arc)")
-	fs.StringVar(&r.ArcToken, "arc-token", "", "the callback token the broadcaster scopes its stream by; none: derived from the host's key")
+	fs.StringVar(&r.ArcToken, "arc-token", "", "the callback token the broadcaster scopes its stream by; none: derived from the derivation key")
 	fs.Var(&r.P2PListen, "p2p-listen", "a multiaddr the host's libp2p node listens on (repeatable; one node per host, made at start, carrying every running instance); none: no libp2p, the host as before")
 	fs.Var(&r.P2PBootstrap, "p2p-bootstrap", "a peer the host's node dials, a multiaddr ending /p2p/<peer ID> (repeatable)")
 	fs.StringVar(&r.P2PDHT, "p2p-dht", "off", "the kad-DHT of the host's node: off, client, server or auto (its protocol per network: /skein/kad/<network>/1.0.0)")

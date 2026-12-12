@@ -135,7 +135,7 @@ func TestArcFlags(t *testing.T) {
 	}
 }
 
-// Follow-up D: the callback token is derived from the host's key (broadcast.Token): the same after a
+// Follow-up D: the callback token is derived from the derivation key (broadcast.Token): the same after a
 // restart (the same master key file, the same key name), different for another master key and for
 // another key name, and equal to no other derived key's bytes. The token is never printed.
 func TestArcTokenDerived(t *testing.T) {
