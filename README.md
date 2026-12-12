@@ -1,374 +1,232 @@
 # skein
 
-A skein is a deterministic WASI machine over a content-addressed graph. Every
-package that reaches it is appended to its log as received, every step a
-program takes is recorded, and replaying the log rebuilds the same graph,
-byte for byte. What a skein does depends on the apps installed in it, and
-the same history runs under any host: a server, a laptop, a browser tab.
+A skein is an instance: a machine whose whole state is facts, changed only by recorded steps. Apps are
+WebAssembly programs installed in it. Every step is a pure function of what arrived and what the
+instance held, so anyone with an instance's steps can follow everything it did. A host runs many
+instances, keeps their store, holds their keys, and serves them over HTTP.
 
-This repository is the kernel, the boundary programs, the node host and the
-client. Apps live in their own repositories (below). The public explainer is
-https://skein.nexus; these docs are the reference.
-
-## What it is
-
-Three layers:
-
-| layer | what | where |
-|---|---|---|
-| **kernel** | the machine (store, log, scheduler, WASI, fuel) and its four tables, plus the signer import (`wallet`). One implementation, Zig over wasmtime; it also builds for the browser | `kernel-zig/` |
-| **apps** | everything else, each a tree of WASI programs installed under its own name: the front door, messagebox, resolve, wallet, chain, static sites, overlays, the shell, chat, your own | `programs/` here (the boundary programs and the wallet); the rest in sibling repos |
-| **hosts** | whatever drives a kernel from outside: transports, providers, a store and the signer. The host judges nothing and routes nothing | `src/host/` (the node host, `skein-host`); `web/kernel/` (the browser host) |
-
-The kernel's four tables:
-
-| table | holds | written by |
-|---|---|---|
-| objects | blocks by CID (dag-cbor, git-raw, bitcoin, raw) | the kernel's `objects` operation; programs `put`/`keep` |
-| heads | name → root, each with an owner (the app the name is under) | the kernel's `head` operation; programs `advance`, only under their own app's name |
-| dispatch | rows `(transport, address, sender, program)`: boxes, HTTP paths, libp2p topics. A row is the permission | the kernel's `dispatch` operation |
-| address book | key → transport and address; providers are `local` rows | the kernel's `peers` operation |
-
-The four admin operations are the kernel's own, taken on admin messages from
-the owner (or a key the owner delegated with another row). So is the
-claim: a skein started from the default image has no owner until a message
-reaches its claim row, and then the kernel writes the sender's admin rows
-(#127: the owner is the claim's sender, never a key in its body) and removes
-the claim row. No program writes a kernel table. An app writes only heads under its own name; reads are
-global by CID; a call to another app hands back CIDs, not data.
-
-## Run a skein locally
-
-Needs Node 26 and Zig 0.16.0 through `mise`. The owner's admin messages
-(installing an app, a dispatch row, the address book, a directory into
-`main`) are `bin/skein install|uninstall|routes|grant|peers|host|claim|deploy`:
-the client signs them in its own process with the operator's key
-(`SKEIN_OPERATOR_KEY`, default `~/.skein/operator.key`, which `skein-host
-run` makes) and sends them — over the host's control socket on the host
-machine (`--instance <handle>`), else on one BRC-104 session with the
-instance's origin (#142). A browser wallet sends the same messages from the
-management page. The `bin/skein` client's other commands
-use a wallet reachable over HTTP (default `http://127.0.0.1:3322`; the dev
-setup runs `1sat serve wallet-api`, `scripts/host/wallets.sh`).
-
-That HTTP wallet is deny-by-default. The client (origin `skein-client`,
-`SKEIN_ORIGINATOR`) needs these grants
-from the owner's wallet (`scripts/host/grants.sh` grants them for the dev
-stack):
-
-| protocol | level | counterparty |
-|---|---|---|
-| `identity key retrieval` | 1 | |
-| `server hmac` | 2 | `self` |
-| `messagebox` | 1 | |
-| `auth message signature` | 2 | the instance's front-door key |
-| `message encryption` | 2 | the instance's front-door key |
-
-The front-door key is column 5 of `skein-host list`; a new instance is a
-new counterparty. A missing grant fails the command with the wallet's
-refusal, which names the `1sat permissions grant …` command for it.
-
-```
-git clone https://github.com/shruggr/skein && cd skein
-npm install
-(cd kernel-zig && mise exec -- zig build --release)   # kernel-zig/zig-out/bin/skein-kernel; fetches skein-sdk by URL+hash
-bin/skein-host add martha --image default            # an instance from the default image: identity derived from ~/.skein/master.key, no owner yet
-bin/skein-host run                                    # the host on :8100; martha at http://martha.localhost:8100 or /@martha
-bin/skein claim --instance martha                     # the claim, signed with ~/.skein/operator.key: you, its sender, own martha; the claim row goes
-```
-
-The default image (`images/default`, docs/BOOTSTRAP.md) is the same for
-every user skein: the front door, the messagebox, the wallet, and one row
-to the kernel, `claim`, from anyone: the first claim's sender owns it
-(#127), so claim it first thing. The host signs no user's claim; `skein
-claim --messagebox <url>` names where the instance reaches its owner. A
-second claim is refused. `GET <its origin>/.well-known/skein` answers
-`{handle, identity, origin}` (the host's read: the key a signed request to
-it is addressed to); `GET /skeins?key=<key>` lists the instances a key is
-root on. It has no apps (#152). After the claim, install
-the chain, git and site apps by message, and root's route `/` to the site:
-
-```
-git clone -q --branch v0.6.0 https://github.com/shruggr/skein-chain ../skein-chain
-git clone -q --branch v0.2.0 https://github.com/shruggr/skein-git ../skein-git
-git clone -q --branch v0.10.0 https://github.com/shruggr/skein-site ../skein-site
-bin/skein install ../skein-chain --instance martha
-bin/skein install ../skein-git --instance martha
-bin/skein install ../skein-site --instance martha
-bin/skein routes add --prefix --filters site.get --settings '{"root":"www"}' / --instance martha
-```
-
-Installing a newer version the same way upgrades the app and keeps its
-state (docs/APPS.md, "Reconfiguration").
-
-To have apps at birth, boot from an image directory that lists them: the
-default image's `bin/` and `etc/` with an `etc/apps.json` naming each app
-as a directory (relative to the image) or a release tarball by its tree's
-git id (images/README.md):
-
-```json
-{ "install": [
-    { "url": "https://github.com/shruggr/skein-chain/archive/refs/tags/v0.6.0.tar.gz", "hash": "13a517e964c4785330d8b7ef77796e149657cbbb" },
-    { "url": "https://github.com/shruggr/skein-git/archive/refs/tags/v0.2.0.tar.gz", "hash": "0894fefd71d7aa1739d77b9d503421b4d55e497a" },
-    { "url": "https://github.com/shruggr/skein-site/archive/refs/tags/v0.10.0.tar.gz", "hash": "2a7b9a492beec6c1c865fc9e33628e18bd36d312" } ],
-  "routes": [ { "transport": "http", "address": "/", "prefix": true, "filters": ["site.get"], "root": "www" } ] }
-```
-
-```
-bin/skein-host add martha --image ./my-image
-```
-
-A plain `skein-host add martha` (no `--image`) is code genesis, with the
-owner in it: `SKEIN_OWNER`, else `~/.skein/owner.identity` (the owner
-wallet's identity key, one line of hex). The tests and the dev stack use it.
-
-- State lives in `$SKEIN_HOME` (default `~/.skein`): `master.key` (the one
-  secret every instance key derives from), `host.db` (instances, queues, the
-  fuel ledger), `instances/<handle>/runtime.db` (each instance's store),
-  `logs/host.log`.
-- BRC-169 on the host's own origin (`SKEIN_ROUTER_ORIGIN`) is the host
-  skein's onboarding app (shruggr/skein-onboard, #113): the router carries
-  `/manifest.json`, `/.well-known/metanet-handles/resolve` and `/search`,
-  `/bsvalias/id/…`, `POST /account/register` and `POST /account/profile`
-  into the host skein. The app registers handles (signed over `register
-  <name>@<domain>`; no instance: each handle's mailbox is the host skein's
-  messagebox app, shruggr/skein-messagebox, at `<host skein>/messagebox`), has the
-  host's certifier (a child of `master.key`, never in an instance) sign each
-  handle certificate under a serial of its own, records every issue, and
-  answers resolve, search and the manifest from those records. The handle
-  domain, the host's name and note are the app's config, written at the
-  host skein's birth from the host's settings (below).
-  Revocation is not implemented (the host has no wallet): the certificate's
-  revocation outpoint is BRC-52's disabled sentinel.
-- Code genesis (no `--image`) is written at its first start: the owner, the
-  owner's admin rows, the boundary programs (front door, messagebox,
-  resolve) and their rows, and the host's providers in its address book.
-  It has no shell and no chat loop: those are apps, installed next. `skein-host add <h> --boot <dir>` boots
-  from a system tree instead (docs/BOOTSTRAP.md). A new log format means a
-  new store: move `runtime.db` aside and start again.
-- The full dev stack (owner and inference wallets, their handles and hosted
-  mailboxes, address books, the inference peer) is `scripts/host/up.sh`; see
-  `scripts/host/README.md`.
-- The host page is http://127.0.0.1:4600 (every instance, a link to its
-  origin). A skein from the default image serves its management page, the
-  explorer included, at its origin. `bin/skein-dev log | ls | show <cid>` and
-  `kernel-zig/zig-out/bin/skein-kernel dump | replay | fuel <store>` read a
-  store from the command line.
-
-## Talk to it
-
-An instance is an HTTP server at its own origin. Every request is appended
-as received and the instance's front door (a program) runs BRC-103/104 on it
-inside the VM; the host holds the connection until the request's thread
-comes to rest, and the answer is signed on the session.
-
-```
-bin/skein install shell --instance martha       # the shell app (from martha's catalog, cloned by her git app): box shell/run
-bin/skein install chat --instance martha        # the chat app: box chat
-bin/skein whoami
-bin/skein import ~/some/dir                      # tree objects into the kernel's objects operation; prints the tree CID
-bin/skein run --tree <cid> -- 'ls | head -3'     # box shell/run (the shell app: the shell over a tree)
-bin/skein inbox --wait                           # the answer, from your mailbox
-bin/skein chat --new --wait 'what is here?'      # box chat (the chat app; needs the inference peer, bin/skein-infer)
-```
-
-- In a browser: a skein from the default image serves the management page
-  at its origin (`/`). It talks to that skein, and to every skein on its
-  host whose grants name your key root, with the same requests as the commands below,
-  signed by your wallet. Its Inbox lists a box of any mailbox you give it
-  (by default the mailbox your handle certificate resolves to) and syncs its
-  `metanet_inbox` into that wallet with `@1sat/actions`' `syncMetanetInbox`.
-- Messages are BRC-33 on a BRC-104 session, bodies dag-cbor
-  (`application/cbor`, BRC-231) or JSON: a skein takes its own mail at
-  `/sendMessage`; a messagebox for other keys (`/sendMessage`,
-  `/listMessages`, `/acknowledgeMessage` under its URL) is the messagebox
-  app's. A message's id is the CID of its record; an answer names it in `replyTo`.
-- What an instance sends you goes to your mailbox — the messagebox your
-  handle resolves to (a registration at a host skein: its messagebox app), as
-  the host's `SKEIN_OWNER_MESSAGEBOX` names it for the owner.
-- libp2p: an instance with libp2p rows gets a node in the host; topic
-  messages and stream frames go through the same front door.
-- App routes live under `/<app>/` (an overlay's `/<app>/submit`,
-  `/<app>/lookup`); `{fn, args}` to an app's box calls a function.
-
-The wire contract is docs/MESSAGES.md.
-
-## Install an app
-
-```
-bin/skein install <name> --instance martha                         # a name from martha's catalog (her site's www/catalog.json)
-bin/skein install https://github.com/<owner>/<repo>#<commit> http://martha.localhost:8100   # any repository and commit, at an origin
-bin/skein install <name> --instance martha --dry-run               # the prompt and the messages, nothing sent
-bin/skein uninstall <app> --instance martha
-```
-
-`install` prints the prompt — what the app asks for (its head, its rows,
-its reads, its start) — and sends the owner's messages. A repository is
-installed **by hash**: one message to the skein's git app, `{fn:
-"git.clone", args: {url, hash}}`; the app fetches that one commit through
-the host's fetch provider (the host runs with `SKEIN_HTTP=fetch`), checks it
-against the hash, keeps its tree in the store and answers `{tree, app}`
-(the app record, built in the VM). The client plans from the stored tree and
-sends `head` (`<app>/app` → the app record), one `dispatch` per row, and the
-app's `start` — no `objects`: the blocks are already there. Installing
-again is the upgrade. A directory (`skein install <dir>`) is read on your
-machine and the objects the skein lacks are sent. The management page does
-the same from your wallet. docs/APPS.md §3.
-
-## Build an app
-
-An app is a tree with `etc/app.json`. A complete minimal one is
-`programs/test/app-demo/`: a counter with one interface, a box, a cron tick
-and an HTTP route. Its manifest, with the `peek` function and the
-description left out:
-
-```json
-{
-  "kind": "app",
-  "name": "app-demo",
-  "version": "0.1.0",
-  "programs": { "demo": "bin/app-demo.wasm" },
-  "provides": [{ "interface": "demo.counter/1", "functions": {
-    "get": { "writes": false, "args": {}, "answer": { "count": "int" } },
-    "add": { "writes": true, "args": { "by": "int", "note?": "string" }, "answer": { "count": "int" } } } }],
-  "requires": [],
-  "dispatch": [
-    { "address": "app-demo", "sender": "*", "program": "demo" },
-    { "address": "tick", "sender": "$cron", "program": "demo" },
-    { "transport": "http", "address": "/call", "sender": "session", "program": "demo", "fn": "call" }
-  ],
-  "start": { "body": { "kind": "app-demo-start" } },
-  "stop": { "body": { "kind": "app-demo-stop" } }
-}
-```
-
-- **The name rule.** The app's programs advance only heads under
-  `app-demo/…`; its record is `app-demo/app`, its own state the record's
-  `state` link.
-- **Rows.** `transport` defaults to `mailbox` (a box). An `http` address is
-  relative to `/<app>/`. Senders: `*`, `event`, `session` (http), `$owner`,
-  `$self`, `$<provider>` (`$cron`, `$status`), or a key in hex.
-- **Programs** are WASI preview1 modules or WASI 0.2 components. In Zig,
-  depend on skein-sdk by tag:
-
-  ```
-  zig fetch --save=skein_sdk https://github.com/shruggr/skein-sdk/archive/refs/tags/v0.7.2.tar.gz
-  ```
-
-  and dispatch `{fn, args}` with the SDK's `app.serve`
-  (`programs/test/app-demo/main.zig`). Build with `zig build` for
-  `wasm32-wasi` and commit the module under `bin/`.
-
-docs/APPS.md is the specification (the manifest fields, install, calling an
-app, the security model, worked examples for an overlay and the chain app).
-
-## Write an overlay
-
-An overlay is an app built on shruggr/skein-overlay: the engine program plus
-your topic managers and lookup services, wired from `config.overlay` in its
-manifest, serving BRC-22/24 at `<base>/submit` and `<base>/lookup`, its
-BRC-23 base URL `https://<handle>.<host>/<app>` (`/@<handle>/<app>` on the
-host's origin without wildcard DNS). It
-needs the chain app installed (`requires: ["chain/1"]`). The engine exports
-the `topic`, `lookup` and `sk` Zig modules to build against; its README and
-docs/OVERLAY.md there have the walkthrough.
-
-## Build and test
-
-Needs Node 26, mise (it pins Zig 0.16.0), the system SQLite and RocksDB
-libraries (`libsqlite3-dev librocksdb-dev` on Debian/Ubuntu, `sqlite rocksdb`
-on Arch) and the wasmtime C API (`scripts/wasmtime-c-api.sh`). From a clean
-clone, as `.github/workflows/test.yml` runs it:
-
-```
-scripts/wasmtime-c-api.sh                        # once: the wasmtime C API where build.zig looks
-npm ci
-cd kernel-zig && mise exec -- zig build --release && mise exec -- zig build web --release # first: the host tests run zig-out/bin/skein-kernel and zig-out/web/skein-kernel.wasm
-npm run build:kernel:test                        # the poisoned test kernel kernel-zig/web/kernel.test.js also runs (zig-out/web-poison; never shipped)
-cd kernel-zig && mise exec -- zig build test     # the kernel's unit tests (the storage interface among them)
-npm run typecheck && npm run web:typecheck
-npm test                                         # the client, formats, the kernel's browser glue (src/host is out: npm run test:node-host)
-TMPDIR=/tmp/sk kernel-zig/equiv/run.sh           # the scenarios, once each, replayed; the browser parts need Playwright
-```
-
-- Gotcha: after a kernel change, a stale `zig-out/bin/skein-kernel` makes
-  `npm test` fail with "kernel probe: exited (1)" and can hang the host
-  suite. Run `zig build` first.
-- CI (`.github/workflows/test.yml`) runs all four on Ubuntu for every push
-  and pull request, with the browser and component parts of the equivalence
-  suite skipped (no Playwright, Chromium, wasm-tools or adapter there).
-- `equiv/run.sh` clones the pinned sibling apps (skein-chain, skein-overlay,
-  skein-site, skein-shell, skein-chat, skein-onboard, skein-git);
-  `SKEIN_CHAIN_DIR`, `SKEIN_OVERLAY_DIR`, `SKEIN_SITE_DIR`,
-  `SKEIN_SHELL_DIR`, `SKEIN_CHAT_DIR`, `SKEIN_ONBOARD_DIR`, `SKEIN_GIT_DIR`
-  point it at local checkouts. The git app's case (`git-clone.ts`) serves a
-  local repository with `git http-backend`. `npm test` installs the
-  shell app and the chat app where a test runs them (src/testapps.ts: the
-  same pins, fetched once into `$TMPDIR/skein-apps`). The browser cases need Playwright and
-  Chromium, else they are skipped with a note.
-- The programs here: `scripts/build-programs.sh && scripts/pin-programs.sh`.
-  Developing against a local skein-sdk: clone it next to this checkout and
-  prefix a build with `scripts/sdk-local.sh`.
-
-## Repositories
-
-| repo | what | version |
-|---|---|---|
-| [shruggr/skein](https://github.com/shruggr/skein) | kernel, boundary programs (front door, messagebox, resolve), the node host, the client | 0.7.0, log format 8 |
-| [shruggr/skein-sdk](https://github.com/shruggr/skein-sdk) | the Zig package every program is written against: the `skein` imports, codecs, `app`, `files`, `chain`, wallet library, WIT | v0.6.0 |
-| [shruggr/skein-chain](https://github.com/shruggr/skein-chain) | the chain app: the one writer of `chain/state`, ingest a BEEF, the only broadcaster; born with the image's header chain (#132) | v0.4.0 |
-| [shruggr/skein-overlay](https://github.com/shruggr/skein-overlay) | the overlay engine app: BRC-22/24 over topic managers and lookup services | v0.9.2 |
-| [shruggr/skein-shell](https://github.com/shruggr/skein-shell) | the shell app: `run`, and the shell itself (brush, coreutils, the toolset, python's stdlib) | v0.1.1 |
-| [shruggr/skein-chat](https://github.com/shruggr/skein-chat) | the chat app: the turn loop (`chat`), its `bash` calls in the shell app's shell | v0.1.0 |
-| [shruggr/skein-onboard](https://github.com/shruggr/skein-onboard) | the onboarding app, installed in the host skein: creates a skein for a wallet through the instance manager (the wallet's signed claim forwarded, #127); registration over the registrant's session (#135) | v0.3.3 |
-| [shruggr/skein-git](https://github.com/shruggr/skein-git) | the git app: clones one commit by hash into the store, in the VM, and builds its app record (deploy by hash) | v0.1.2 |
-| [shruggr/skein-site](https://github.com/shruggr/skein-site) | the management site, an app (#125: its page at `/site/`, served from its own tree by skein-sdk's `files`; the owner may add a row for `/`): your skeins from the host, create a skein, install apps, the explorer, the Inbox, handles and their profiles | v0.7.6 |
-| [shruggr/skein-nexus](https://github.com/shruggr/skein-nexus) | the source of https://skein.nexus | |
-
-This repository's layout:
-
-```
-kernel-zig/      the kernel: skein-kernel serve | replay | shell | dump | fuel; equiv/ (the equivalence suite)
-images/          the default image (#89): a system tree with no owner and the claim row, no apps (#152); the host image's own part (#142); images/README.md
-programs/        frontdoor, messagebox, resolve, wallet (Zig over skein-sdk); test/ (fixtures, app-demo)
-wasm/            the committed modules the kernel pins (kernel-zig/src/programs.zig), see wasm/README.md
-src/host/        the node host: skein-host (cli.ts), the HTTP transport, providers, feeds, broadcaster, libp2p node, signer, install
-src/runtime/     the formats and a store reader in TypeScript (no machine)
-src/client/      bin/skein: import, run, chat, inbox, dispatch
-src/peers/       bin/skein-infer (the inference peer), a remote cron provider
-src/dev/         bin/skein-dev (log, ls, show over a store file)
-web/             the browser host (web/kernel/) and a front-end demo
-scripts/         program builds and pins, sdk-local.sh; host/ (the dev stack)
-```
+This repository holds the kernel (`kernel-zig/`), skein's host (`gohost/`, the binary `skein`), the
+default image and these docs. Apps live in their own repositories, written against
+[skein-sdk](https://github.com/shruggr/skein-sdk).
 
 ## Docs
 
-| doc | for |
-|---|---|
-| [docs/ARCH.md](docs/ARCH.md) | the architecture: the kernel, the host, the browser host, the apps |
-| [docs/VM.md](docs/VM.md) | the machine: records, heads, the four tables, imports, `emit`, calls, requests, fuel, time, the index |
-| [docs/MESSAGES.md](docs/MESSAGES.md) | the wire: the front door, sessions, routes, the log format, the messagebox, outbound, providers, broadcast, scheduling, libp2p |
-| [docs/APPS.md](docs/APPS.md) | apps: the manifest, install, calling an app, security, worked examples |
-| [docs/BOOTSTRAP.md](docs/BOOTSTRAP.md) | genesis: the system tree, packets, checkpoints, installing |
-| [docs/CHAIN.md](docs/CHAIN.md) | the chain state: proofs as a DAG, settlement (the chain app's) |
-| [docs/OVERLAY.md](docs/OVERLAY.md) | pointer to skein-overlay's docs |
-| [docs/SKILLS.md](docs/SKILLS.md) | which skill scripts run in the VM |
-| [kernel-zig/README.md](kernel-zig/README.md) | building and running the kernel, components, the browser build, equivalence |
-| [scripts/host/README.md](scripts/host/README.md) | the dev host: commands, ports, environment, Arcade, libp2p settings |
-| [src/client/README.md](src/client/README.md) | the client |
-| [docs/OPEN.md](docs/OPEN.md) | open questions still live from building |
+- [docs/MODEL.md](docs/MODEL.md): the model. Instances, facts, steps and threads, the one kernel call,
+  checks, what each part guarantees. Read it first.
+- [docs/APPS.md](docs/APPS.md): writing an app, with a worked example.
+- [docs/HOST.md](docs/HOST.md): running skein's host, and building another.
+- [docs/CHAIN.md](docs/CHAIN.md): the chain, from an app's side and the host's.
+- [kernel-zig/README.md](kernel-zig/README.md): the kernel's reference: its records, fact names, the
+  `skein` imports, the store's index, building the kernel.
+- [images/README.md](images/README.md): images.
+- [skein-sdk's README](https://github.com/shruggr/skein-sdk/blob/rt-b/README.md): the SDK's modules
+  and the 18 imports.
 
-Vocabulary: the **host** is transports + providers + store + signer (there
-is no "router"; the dispatch table routes); the **kernel** is the machine,
-the four tables and the signer import; **admin operations** are kernel
-operations, not programs; every other thing is an **app** under its own
-name; a **box** is a mailbox address in the dispatch table; **emit** is the
-one way out (a message to a key in the address book — unsigned: a skein
-receives mail only on a BRC-104 session to its own front door or over
-libp2p, #126 step 4 — or an event).
+## State of things (2026-12-12)
 
-## Contributing
+Everything described in these docs is on the branch `rt-b` of skein, skein-sdk, skein-signer and
+skein-onboard. Nothing of it is released. The released line (0.9.x, CHANGES.md) is a different design
+and does not read these stores.
 
-The tracker is issue [#31](https://github.com/shruggr/skein/issues/31):
-decisions, conventions and what is ready to build. Where a doc and an issue
-disagree, the issue is right.
+Built and tested: the wasm kernel and its one call; steps and the route table as facts; the native Go
+host with the host instance and the chain instance; unsigned, BRC-104 and `signed` requests; the chain
+(submit, `kernel.beef`, statuses with proofs); `on` within an instance; subscriptions between
+instances, whose delivery carries the fact; the signer app and the onboard app.
+
+Not built, or open:
+
+- A client that sent a signed request (`brc104` or `signed`) and got `202` has no way today to fetch
+  that thread's answer. An unsigned client sends the identical request again.
+- No tool builds an app's records for installing it into a running instance; apps are installed from
+  an image when an instance is made.
+- A `kernel.beef` row hands its handler the BEEF's envelope (a map) as the body; the SDK takes a body as
+  bytes only, so an SDK app submits from its check or handler instead (CHAIN.md).
+- Allowed today; open: an app may look up the kernel's facts (`kernel/…`) and other apps' facts of its
+  instance, and `on` a `kernel/…` name.
+
+Unsettled (built, subject to change):
+
+- `chain` as a source for `facts` and for subscriptions;
+- the chain instance and `kernel.reject`;
+- a host service's answer as an arrival for a waiting thread: `srv` has no answer today;
+- attestations between instances;
+- that the gohost package `pool` ties the general wiring (the services `due`, `follow`,
+  `chain/status`) to skein's host's own queue.
+
+Not ported to this design yet: the accounts host (it does not build against `rt-b` until the
+messagebox's live follow moves to the store readers), the messagebox, the overlay, Open Exchange.
+
+Issues are on this repository's GitHub issues.
+
+## Quick start
+
+This builds `skein`, runs it on a scratch home, claims its host instance, makes an instance from an
+image with the worked app of [APPS.md](docs/APPS.md), and calls the app. You need Go 1.27.2 and Zig
+0.16.0 (`mise install` reads `mise.toml`). Work in one folder holding, side by side, this repository
+(`skein/`), a clone of skein-sdk on branch `rt-b` (`skein-sdk/`) and the app (`names/`).
+
+1. Build the host:
+
+   ```
+   (cd skein/gohost && go build -o ../skein ./cmd/skein)
+   skein/skein version
+   ```
+
+2. Make the app. Put the worked app's four files from APPS.md in `names/` (`src/main.zig`,
+   `etc/app.json`, `build.zig`, `build.zig.zon`, the last naming the SDK as `../skein-sdk`), then build
+   its app folder:
+
+   ```
+   (cd names && zig build bin && zig build dist)
+   ```
+
+3. Make its image, `names/image/`:
+
+   ```
+   mkdir -p names/image/etc
+   cp skein/images/default/etc/routes.json names/image/etc/
+   echo '{}' > names/image/etc/config.json
+   echo '{"install": ["../zig-out/dist/names"]}' > names/image/etc/apps.json
+   ```
+
+4. Run the host on a scratch home, with the image known as `names`:
+
+   ```
+   skein/skein run -home /tmp/skein-demo -network regtest -listen 127.0.0.1:18080 -image names=names/image
+   ```
+
+   The first start makes `/tmp/skein-demo/master.key` (every instance's key is derived from it) and the
+   instances `host` and `chain`, both unclaimed.
+
+5. Claim the host instance and create an instance. Both are BRC-104 signed requests to the host
+   instance at its own host name, `host.localhost`. This Go program does both with a fresh random key
+   (the key lives only in the process, so the instances it is root of can only be used for this demo):
+
+   ```go
+   // hostclient: claims a fresh skein host's host instance with a new random key and asks it to
+   // create one instance. The key lives only in this process: the instance's root is gone with it.
+   //
+   //	go run . <host address> <handle> <image name>
+   package main
+
+   import (
+   	"context"
+   	"fmt"
+   	"io"
+   	"net"
+   	"net/http"
+   	"os"
+
+   	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
+   	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+   	"github.com/bsv-blockchain/go-sdk/wallet"
+   )
+
+   func main() {
+   	if len(os.Args) != 4 {
+   		fmt.Fprintln(os.Stderr, "usage: hostclient <host address> <handle> <image name>")
+   		os.Exit(2)
+   	}
+   	addr, handle, image := os.Args[1], os.Args[2], os.Args[3]
+   	key, _ := ec.NewPrivateKey()
+   	w, _ := wallet.NewCompletedProtoWallet(key)
+   	// BRC-104 shakes hands at the origin's /.well-known/auth, so the host instance is named by its
+   	// host name, host.localhost, and every connection goes to the host's address.
+   	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+   		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+   	}}
+   	af := authhttp.New(w, authhttp.WithHttpClientTransport(tr), authhttp.WithoutLogging())
+   	post := func(path, ctype string, body []byte) {
+   		resp, err := af.Fetch(context.Background(), "http://host.localhost"+path,
+   			&authhttp.SimplifiedFetchRequestOptions{Method: "POST", Headers: map[string]string{"content-type": ctype}, Body: body})
+   		if err != nil {
+   			fmt.Fprintln(os.Stderr, path+":", err)
+   			os.Exit(1)
+   		}
+   		b, _ := io.ReadAll(resp.Body)
+   		resp.Body.Close()
+   		if len(b) > 0 && b[0] != '{' {
+   			b = nil // the claim answers in dag-cbor; the others in JSON
+   		}
+   		fmt.Printf("%s %d %s\n", path, resp.StatusCode, b)
+   	}
+   	post("/kernel/claim", "application/octet-stream", []byte{0xa0}) // dag-cbor {}
+   	post("/host/create", "application/json", []byte(fmt.Sprintf(`{"handle":%q,"image":%q}`, handle, image)))
+   }
+   ```
+   <!-- the scratch hostclient, built against go-sdk v1.7.10 (gohost/go.mod) and run against skein
+   a2d2cae; the same calls as gohost/cmd/skein/skein_test.go:348-384 -->
+
+   In a folder of its own, with `go.mod`:
+
+   ```
+   module hostclient
+
+   go 1.27.0
+
+   require github.com/bsv-blockchain/go-sdk v1.7.10
+   ```
+
+   ```
+   go mod tidy && go run . 127.0.0.1:18080 demo names
+   /kernel/claim 200
+   /host/create 200 {"handle":"demo","state":"running"}
+   ```
+
+6. Call the app:
+
+   ```
+   $ curl -s http://127.0.0.1:18080/@demo/.well-known/skein
+   {"handle":"demo","identity":"03…","origin":"http://demo.localhost:18080"}
+   $ curl -s -X POST -d '{"name":"alice"}' http://127.0.0.1:18080/@demo/names/claim
+   {"name":"alice","at":1797048964024}
+   $ curl -s -X POST -d '{"name":"alice"}' http://127.0.0.1:18080/@demo/names/claim
+   {"name":"alice","at":1797048964024}
+   $ curl -s -X POST -d '{"name": "alice"}' http://127.0.0.1:18080/@demo/names/claim
+   {"status":"error","code":"ERR_TAKEN","description":"the name is taken"}
+   $ curl -s http://127.0.0.1:18080/@demo/names/name/alice
+   {"at":1797048964024,"name":"alice"}
+   ```
+
+   The second request is identical to the first, so it is the same thread and gets the same answer.
+   The third differs by one space: it is a new request, and its check refuses it. Running the client
+   again answers `404` for the claim (the claim row is gone) and `403` for the create (a new key is not
+   root). Stop the host with Ctrl-C and delete the scratch home.
+<!-- run on a scratch home under skein a2d2cae and again under 0da076f (rt-b f1f4e3e plus these docs):
+the answers above are the ones it gave (the identity shortened) -->
+
+## Build and test
+
+Tools: `mise install` (Zig 0.16.0, Go 1.27.2, from `mise.toml`).
+
+- **The host.** `cd gohost && go vet ./... && go test -count=1 ./...`. The binary carries committed
+  copies of the kernel and the other wasm modules (`gohost/kernelwasm`, `chainwasm`, `signerwasm`,
+  `fuelwasm`, `authwasm`); building it needs only Go. Some tests boot real apps and are skipped unless
+  set up: `SKEIN_SIGNER_DIR` (a skein-signer clone on `rt-b`, built), `SKEIN_ONBOARD_DIR` (a
+  skein-onboard clone on `rt-b`, with `zig build dist` done), and `SKEIN_NODE_MODULES` (this
+  repository's `node_modules`, after `npm install` here: `package.json` exists only for those tests).
+- **The kernel.** `scripts/wasmtime-c-api.sh` once (the tests' engine), then
+  `cd kernel-zig && zig build test --summary all`. `kernel-zig/build.zig.zon` names skein-sdk by the
+  path `../../wt-skein-sdk-next`: a skein-sdk clone on `rt-b`, beside this clone, under that name. Or
+  run any build through `scripts/sdk-local.sh` with `SKEIN_SDK_DIR` naming your clone. A change to the
+  kernel refreshes its committed copy with `gohost/kernelwasm/update.sh`; the copy's test fails when
+  they differ. See [kernel-zig/README.md](kernel-zig/README.md#build).
+
+## Layout
+
+- `kernel-zig/`: the kernel, Zig, built for wasm32; its tests run natively over wasmtime.
+- `gohost/`: skein's host, Go. `cmd/skein` is the binary; HOST.md part 2 sorts the packages.
+- `images/default/`: the default image: root's kernel operations and the claim row, no apps.
+- `docs/`: these docs.
+- `scripts/`: `wasmtime-c-api.sh`, `sdk-local.sh`.
+- `programs/test/`, `extras/`: programs and runners kept from the released line; not built here.
+
+## Related repositories
+
+All on branch `rt-b` for this design:
+
+- [skein-sdk](https://github.com/shruggr/skein-sdk): the Zig SDK apps and the kernel build against.
+- [skein-signer](https://github.com/shruggr/skein-signer): the signer app, the one app that starts
+  signing threads.
+- [skein-onboard](https://github.com/shruggr/skein-onboard): the onboarding app (BRC-169 handles and
+  certificates), a full app using checks, waits and the signer.

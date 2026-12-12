@@ -1,5 +1,22 @@
 # Changes
 
+## Unreleased: skein next (branch rt-b)
+
+A new design in place of the released line; it does not read the released stores. See the README's
+"State of things" and docs/MODEL.md.
+
+- An instance's state is facts; it changes only by steps, and the step count is its clock.
+- The kernel is a wasm module with one call per arrival; it writes nothing, and the host writes each
+  step held to every read its call made.
+- Apps are plain wasm32-wasi modules over 18 `skein` imports, written with skein-sdk's step model:
+  classes, checks, reads and calls.
+- A request's handler runs as its thread's next step; a check's pass holds at the admitting step only.
+- Key work is a signing thread through the signer app; the chain is part of the host interface.
+- Subscriptions between instances deliver the fact itself; no instance reads another.
+- One native Go host, `skein` (`gohost/`), with a host instance that makes, stops, starts and removes
+  instances, and a chain instance.
+- Docs rewritten: MODEL.md, APPS.md, HOST.md (new), CHAIN.md, the README and the image READMEs.
+
 ## 0.9.1
 
 Logging only: no record, update, event, program or pin changes (the kernel's wasm and native

@@ -1,48 +1,55 @@
 # Images
 
-An image is a system tree a skein is born from (docs/BOOTSTRAP.md, "The system tree"): its starting
-rows, its config, and the apps it installs at birth (skein next, SPEC.md sections 3 and 8: one
-loader; everything about the starting point comes from the tree).
+An image is the folder an instance is made from: its first rows, its settings and the apps it installs.
+The kernel makes the instance's first step from it. Making an instance from an image is
+[HOST.md](../docs/HOST.md) ("Making instances"); writing one for an app is
+[APPS.md](../docs/APPS.md) §14.
 
-- `default/`: the default image — the kernel's operation rows (root's) and the claim row; no apps.
-  `skein-host add <h> --image default`, and an instance a host creates by default.
+- `default/`: root's kernel operations and the claim row; no apps. An app's own image starts from its
+  `etc/routes.json`.
 
-`skein-host add <h> --image <dir>` boots from an image directory. One with `etc/routes.json` is a
-complete image. One without it is merged over `default/` first (#152), so an app repository's
-`image/` needs only `etc/apps.json`.
-
-## An image's form
+## An image's files
 
 ```
-etc/routes.json    the starting rows, as the kernel takes them: {kind, path | name, role, checks?,
-                   handler, …settings}
-etc/config.json    optional: {defaults?, grants?: {<role>: [<identity key, hex>]}}
-etc/apps.json      optional: the apps installed at birth, and root's own rows
-etc/kernel.wasm    optional: the kernel the instance starts with, made the app `kernel` and named by
-                   `kernel/code` (a host adds its own when absent)
+etc/routes.json    required: the first rows, as the kernel takes them ({kind, path | name, role,
+                   checks?, handler, …})
+etc/config.json    optional: {defaults?: {<name>: "<text>"}, grants?: {<role>: [<identity key, hex>]}}
+etc/apps.json      optional: {install: [<app folder>, …], routes?: [<rows>]}
+etc/kernel.wasm    optional: the kernel the instance starts with
 ```
+
+A `bin/` folder refuses the image: programs come in apps. So do the files `etc/dispatch.json`,
+`etc/subscriptions.json` and `etc/reads.json`.
+<!-- kernel-zig/src/boot_rules.zig:320-345 -->
+
+`etc/config.json`:
+
+- `defaults`: the instance's settings, each a text value. The kernel reads `fuelPerStep` and
+  `callFuelLimit` (APPS.md §11).
+- `grants`: roles granted at birth, `{<role>: [<key hex>, …]}`. An image that grants `root` drops its
+  claim row: the instance is born with that root.
+<!-- kernel-zig/src/boot_manifest.zig:84-131; boot_rules.zig:347-358 -->
 
 `etc/apps.json`:
 
 ```json
 {
-  "install": [
-    "apps/one",
-    "..",
-    { "url": "https://github.com/shruggr/skein-chain/archive/refs/tags/v1.0.0.tar.gz",
-      "hash": "<the tag's tree id, 40 hex>" }
-  ],
-  "routes": [{ "kind": "read", "path": "/", "prefix": true, "role": "anyone", "handler": "amm.www.page", "root": "www" }]
+  "install": ["../zig-out/dist/onboard", "../../skein-signer"],
+  "routes": [
+    { "kind": "request", "path": "/account/register", "role": "user",
+      "checks": ["onboard.registrable"], "handler": "onboard.register" }
+  ]
 }
 ```
+<!-- shape of skein-onboard image/etc/apps.json (rt-b), its signer path as a sibling clone -->
 
-Each `install` entry is one app, installed in order: a directory relative to the image (one of its
-tree, or one beside it: `..`, `../<dir>`, read from disk as `skein install <dir>` reads it), or a
-release tarball `{url, hash}` (`hash` the git id of the app's tree), fetched and checked. Each is
-installed as root's install requests would install it — the app's objects, its record under
-`<app>/app`, its rows — and the genesis carries the result. `routes` are root's own rows, added after
-the apps (a handler or check of an app above).
+Each `install` entry is one app's folder, relative to the image (`..` and `../<dir>` reach outside it),
+installed in order; an entry that is not a folder path (a release tarball `{url, hash}`) is refused.
+Each app's manifest is checked, its routes added, and the call names and kernel
+services it asks for granted. `routes` are rows of the image's own, added after the apps; they may take
+any path and name any installed app's functions.
+<!-- kernel-zig/src/boot_rules.zig:360-372, 425-430, 466-481 -->
 
-Two images merge (`mergeImages`): their `install` lists are joined (an app in both is refused), and a
-row of the second at the same key as one of the first replaces it. Any other path in both is refused
-unless it is the same file.
+`etc/kernel.wasm` is installed as the app `kernel` and named by the fact `kernel/code`. When an image
+carries none, skein's host adds the kernel it ships.
+<!-- gohost/boot/boot.go:318-337 -->
