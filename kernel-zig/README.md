@@ -9,18 +9,20 @@ An instance runs the kernel it names, `kernel/code` (below), not the host's: the
 added to an image that carries none. Its unit tests run natively, programs on wasmtime's C API,
 stores in memory.
 
-**skein next (store format 37).** An
+**skein next (store format 38).** An
 instance is its steps, a store, a route table with roles, and programs. An arrival earns its
-admitting step in one of two ways: its SENDER is proven (a signed request: `brc104` or `signed`,
-door.zig) or its CONTENT is proven (its row's checks: the chain app's `chain.beef`, which asks the
+admitting step in one of two ways: its SENDER is proven (by the door its row names, door.zig and
+scheduler.zig openDoor: `kernel.brc104` reads the request's x-bsv-auth-* headers, `kernel.signed`,
+the default, a signature part {sender, protocol, keyID, counterparty, signature}, an app's door
+`<app>.<fn>` run as a check is; the host hands every request whole and gathers nothing) or its CONTENT is proven (its row's checks: the chain app's `chain.beef`, which asks the
 host's chain; a proof check). ONE KERNEL CALL (plan-ka-stage5): `skein_enter(store, {arrival,
 time})` — the arrival a request `{request: {record, base}}`, a due call `{due: <thread>}`, an answer
 `{answer: {from: "sub", name, body}}` (a
 delivery of a subscribed fact: from an instance the fact itself, body `{route, version, record}`,
 passed in AS A REQUEST TO `route` (a request row): after bookkeeping that proves nothing (the route
-subscribed, 403; the version newer than the one it took, 409) it meets the door a request meets — a
-fact that is a signed request record is admitted once and its signature verified here (`signed`: only
-what is addressed to this instance), anything else has no proven sender; the row's role; its checks;
+subscribed, 403; the version newer than the one it took, 409) it meets the door its row names — a
+fact that is a request record is handed to it for its sender (the default door: its signature part,
+admitted once), kept as delivered; anything else has no proven sender; the row's role; its checks;
 from the chain area `{route}` to an event row, the kernel reading the chain's fact), or an image `{image: <the boot input>}` — answers `{commit: {thread,
 batch?}}` (`batch`: the ONE step the call built; none: the thread followed, e.g. the same request's
 thread there already) or `{response: {status, type, headers, body}}` (a read row's answer, a
@@ -382,7 +384,7 @@ text on every host.
 | `index.zig`, `store.zig` | the index as ordered keys beside the blocks, and the store interface the kernel sees |
 | `dispatch.zig` | the route table: rows, their checks and the fold of `kernel/route/…` |
 | `grants.zig` | roles, grants and the gate |
-| `door.zig`, `authfetch.zig`, `signer.zig` | a request's signature by scheme (brc104, signed), BRC-104's request framing, the kernel's own key questions |
+| `door.zig`, `authfetch.zig`, `signer.zig` | the kernel's two doors (`kernel.brc104`: the record built from the x-bsv-auth-* headers, its check; `kernel.signed`: the signature part's check), the replay keys, BRC-104's request framing, the kernel's own key questions |
 | `heads.zig`, `on.zig`, `programs.zig` | heads as facts and the install rule (`kernel/code`); subscriptions; program records |
 | `boot_rules.zig`, `boot_manifest.zig`, `boot_json.zig` | the install rules the `{image}` call runs: an image's files and its apps' manifests checked, the image record built |
 | `chain_module.zig`, `chain_methods.zig` | the chain module the host runs (`zig build chain`) and its methods |

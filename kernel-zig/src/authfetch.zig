@@ -31,7 +31,8 @@ pub fn lessHeader(_: void, x: Header, y: Header) bool {
 /// Whether a request signs this header (BRC-104, SimplifiedFetchTransport): x-bsv-* but x-bsv-auth*
 /// (the prefix without its dash, as @bsv/sdk has it), content-type and
 /// authorization; the name compared lower-cased. The one list: the signature's payload
-/// (signedRequestHeaders) and the headers a request record keeps (log.zig keptRequest, WP-K10).
+/// (signedRequestHeaders) and the headers the brc104 door keeps in the record it builds (door.zig
+/// brc104Build).
 pub fn isSignedHeader(name: []const u8) bool {
     if (std.ascii.startsWithIgnoreCase(name, "x-bsv-auth")) return false;
     return std.ascii.startsWithIgnoreCase(name, "x-bsv-") or std.ascii.eqlIgnoreCase(name, "content-type") or std.ascii.eqlIgnoreCase(name, "authorization");
@@ -114,8 +115,8 @@ pub fn responsePayload(a: std.mem.Allocator, request_id: []const u8, status: u64
 
 // ---------------------------------------------------------------- a signed request's x-bsv-auth-* headers
 
-/// A request's x-bsv-auth-* headers gathered: the record's brc104 `signature` (log.zig; door.zig
-/// reads these names) and what the host's session gate needs, or why they are malformed.
+/// A request's x-bsv-auth-* headers gathered (the brc104 door, door.zig brc104Build): the record's
+/// brc104 `signature` (log.zig; door.zig reads these names), or why they are malformed.
 pub const Gathered = union(enum) {
     ok: struct { signature: Value, identity: []const u8, nonce: []const u8, your_nonce: []const u8 },
     bad: []const u8,
@@ -125,8 +126,8 @@ pub const Gathered = union(enum) {
 /// lower-cased): {scheme: "brc104", version, identityKey: bytes(33), nonce, yourNonce, requestId
 /// (text, base64 of 32 bytes), signature: bytes}. Checked here: all six present, version "0.1", the
 /// identity key 33 bytes of hex and a compressed key, the signature non-empty hex, the request ID
-/// canonical base64 of 32 bytes, both nonces non-empty. Nothing is verified here: the signature is
-/// the kernel's to check (door.zig brc104).
+/// canonical base64 of 32 bytes, both nonces non-empty. Nothing is verified here: the door checks
+/// the signature (door.zig brc104).
 pub fn brc104Signature(a: std.mem.Allocator, headers: []const Header) !Gathered {
     const version = headerOf(headers, "x-bsv-auth-version");
     const key_hex = headerOf(headers, "x-bsv-auth-identity-key");

@@ -14,6 +14,12 @@
 //!   heard  each `typed/note` that lands after a `take` (a firing of a typed fact): states
 //!          `typed/heard` {record: <the firing's record, the type's object>, id: <the firing's id>}
 //!   plain  an untyped row's check and handler: the body as bytes; answers {body}
+//!   keep   a door (doors): keeps of the request's headers only the one its row's `keep` names,
+//!          proves no sender
+//!   heads  a check and a handler that answer the headers they were handed ({headers: {name:
+//!          value}}; the check passes them)
+//!   page   a read: answers 304 when the request's if-none-match is "\"v1\"", else 200 with etag
+//!          "\"v1\"" (a page file's read, as skein-sdk files.serve answers it)
 const std = @import("std");
 const cbor = @import("cbor");
 const sk = @import("sk");
@@ -28,8 +34,10 @@ const split_text = "bafkreidt7o5f2mvygji4y5vxnrjmrpn6uf3uct4xaivrmkpqx2r7wali24"
 
 pub fn main() u8 {
     return sk.program(.{
-        .classes = .{ .take = sk.Class(None, .{ .start = take }), .plain = sk.Class(None, .{ .start = plainTake }), .heard = sk.Class(None, .{ .start = heard }) },
-        .checks = .{ .sees = sees, .plain = plainSees },
+        .classes = .{ .take = sk.Class(None, .{ .start = take }), .plain = sk.Class(None, .{ .start = plainTake }), .heard = sk.Class(None, .{ .start = heard }), .heads = sk.Class(None, .{ .start = headsTake }) },
+        .checks = .{ .sees = sees, .plain = plainSees, .heads = headsSees },
+        .reads = .{ .page = page },
+        .doors = .{ .keep = keep },
     });
 }
 
@@ -104,4 +112,48 @@ fn plainTake(_: *None, arr: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
     try m.put("type", cbor.string("application/cbor"));
     try m.put("body", .{ .bytes = try cbor.encode(s.a, body.value()) });
     return s.done(m.value());
+}
+
+/// The door `keep`: the request with only the header its row's `keep` names (if it came), no sender.
+fn keep(d: *sk.Door, in: sk.DoorInput) anyerror!sk.DoorAnswer {
+    const name = Value.str(in.row.get("keep")) orelse return .{ .refuse = .{ .status = 500, .code = "ERR_ROW", .reason = "the row names no header to keep" } };
+    var r = in.request;
+    r.headers = &.{};
+    for (in.request.headers) |h| if (std.mem.eql(u8, h.name, name)) {
+        r.headers = try d.a.dupe(sk.Header, &.{h});
+    };
+    return .{ .admit = .{ .request = r } };
+}
+
+fn headersValue(a: std.mem.Allocator, hs: []const sk.Header) !Value {
+    var m = cbor.MapBuilder.init(a);
+    for (hs) |h| try m.put(h.name, cbor.string(h.value));
+    return m.value();
+}
+
+fn headsSees(c: *sk.Check, in: sk.CheckInput) anyerror!sk.Verdict {
+    return .{ .pass = try headersValue(c.a, in.headers) };
+}
+
+fn headsTake(_: *None, arr: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
+    const req = arr.kind.request;
+    var body = cbor.MapBuilder.init(s.a);
+    try body.put("headers", try headersValue(s.a, req.headers));
+    try body.put("seen", req.passed[0] orelse .null);
+    var m = cbor.MapBuilder.init(s.a);
+    try m.put("status", cbor.int(200));
+    try m.put("type", cbor.string("application/cbor"));
+    try m.put("body", .{ .bytes = try cbor.encode(s.a, body.value()) });
+    return s.done(m.value());
+}
+
+fn page(r: *sk.Read, q: sk.Request) anyerror!Value {
+    var h = cbor.MapBuilder.init(r.a);
+    try h.put("etag", cbor.string("\"v1\""));
+    var m = cbor.MapBuilder.init(r.a);
+    const fresh = std.mem.eql(u8, sk.header(q.headers, "if-none-match") orelse "", "\"v1\"");
+    try m.put("status", cbor.int(@as(i64, if (fresh) 304 else 200)));
+    try m.put("headers", h.value());
+    try m.put("body", .{ .bytes = if (fresh) "" else "<p>page</p>" });
+    return m.value();
 }

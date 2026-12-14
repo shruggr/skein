@@ -1,5 +1,5 @@
 // skein's first library module (WP-Z1): the root of `zig build auth --release` →
-// zig-out/auth/skein-auth.wasm. BRC-104's request gathering and reply signing (auth.zig; the
+// zig-out/auth/skein-auth.wasm. BRC-104's reply signing (a request's x-bsv-auth-* headers are the kernel's brc104 door's, door.zig) (auth.zig; the
 // BRC-103 handshake is the kernel's own operation, `kernel.session`), with the kernel's own framing (authfetch.zig) and wallet frames (signer.zig).
 // A host loads it as its own wasm module; the Go host's loader is gohost/auth, its committed copy
 // gohost/authwasm.

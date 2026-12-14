@@ -1,21 +1,18 @@
-// WP-Z1: BRC-103's handshake answer and BRC-104's request gathering and reply signing. The handshake
-// is the kernel's (its operation `kernel.session`, scheduler.zig: initialRequestOf in the admitting
-// call, initialResponse in the step, which signs through the instance's wallet and states the session
-// `kernel/session/<hex>`). The request gathering and the reply signing are skein's first library
-// module (auth_module.zig is its wasm root: `zig build auth --release` → zig-out/auth/skein-auth.wasm).
+// WP-Z1: BRC-103's handshake answer and BRC-104's reply signing. The handshake is the kernel's (its
+// operation `kernel.session`, scheduler.zig: initialRequestOf in the admitting call, initialResponse
+// in the step, which signs through the instance's wallet and states the session
+// `kernel/session/<hex>`); so is reading a request's x-bsv-auth-* headers (the brc104 door, door.zig
+// brc104Build). The reply signing is skein's first library module (auth_module.zig is its wasm root:
+// `zig build auth --release` → zig-out/auth/skein-auth.wasm).
 // The framing is the kernel's own (authfetch.zig), the wallet frames the kernel's own (signer.zig): one
 // source for both builds.
 //
-// The module: one call, a dag-cbor frame {op, v} → {ok: <value>} | {error: <text>}. Two ops:
-//   request    {headers: {name: text}}
-//              → {signature: <the record's brc104 map>, session: text, peer: bytes(33), nonce: text}
-//                | {refused: {status, code, reason}}
+// The module: one call, a dag-cbor frame {op, v} → {ok: <value>} | {error: <text>}. One op:
 //   reply      {request_id: text, status: int, headers: {name: text}, body: bytes, peer: bytes(33),
 //               peer_nonce: text, random: bytes(32)}
 //              → {headers: {x-bsv-auth-version, -identity-key, -nonce, -your-nonce, -request-id,
 //                 -signature: text}}
-// `refused` is the CLIENT's fault (its request is malformed); `error` is the host's (a frame it made
-// wrong, or its wallet failed). Key work goes through the wallet frames (getPublicKey for the
+// `error` is the host's fault (a frame it made wrong, or its wallet failed). Key work goes through the wallet frames (getPublicKey for the
 // identity, createSignature); nothing is kept between calls; the host gives the reply's random nonce.
 // Nothing here verifies a client's signature: that is the kernel's (door.zig).
 //
@@ -56,25 +53,14 @@ fn fail(text: []const u8) Out {
     return .{ .err = text };
 }
 
-fn refused(a: std.mem.Allocator, status: i64, code: []const u8, reason: []const u8) !Out {
-    var r = cbor.MapBuilder.init(a);
-    try r.put("status", cbor.int(status));
-    try r.put("code", cbor.string(code));
-    try r.put("reason", cbor.string(reason));
-    var m = cbor.MapBuilder.init(a);
-    try m.put("refused", r.value());
-    return .{ .ok = m.value() };
-}
-
 /// One call: the frame {op, v}.
 pub fn call(a: std.mem.Allocator, w: Wallet, frame: []const u8) !Out {
     const f = cbor.decode(a, frame) catch return fail("frame: not dag-cbor");
     const op = Value.str(f.get("op")) orelse return fail("frame: no op");
     const v = f.get("v") orelse .null;
     if (v != .map) return fail(try std.fmt.allocPrint(a, "{s}: v is a map", .{op}));
-    if (std.mem.eql(u8, op, "request")) return request(a, v);
     if (std.mem.eql(u8, op, "reply")) return reply(a, w, v);
-    return fail(try std.fmt.allocPrint(a, "frame: no op {s} (request, reply)", .{op}));
+    return fail(try std.fmt.allocPrint(a, "frame: no op {s} (reply)", .{op}));
 }
 
 // ---------------------------------------------------------------- the wallet
@@ -213,24 +199,6 @@ pub fn initialResponse(a: std.mem.Allocator, w: Wallet, instance: []const u8, ir
 fn textOf(o: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const x = o.get(key) orelse return null;
     return if (x == .string) x.string else null;
-}
-
-// ---------------------------------------------------------------- request (BRC-104 §6.2)
-
-fn request(a: std.mem.Allocator, v: Value) !Out {
-    const hv = v.get("headers") orelse return fail("request: v.headers: want a map of text");
-    if (hv != .map) return fail("request: v.headers: want a map of text");
-    switch (try authfetch.brc104Signature(a, try authfetch.headerList(a, hv))) {
-        .bad => |why| return refused(a, 400, MALFORMED, why),
-        .ok => |g| {
-            var m = cbor.MapBuilder.init(a);
-            try m.put("signature", g.signature);
-            try m.put("session", cbor.string(g.your_nonce));
-            try m.put("peer", .{ .bytes = g.identity });
-            try m.put("nonce", cbor.string(g.nonce));
-            return .{ .ok = m.value() };
-        },
-    }
 }
 
 // ---------------------------------------------------------------- reply (BRC-104 §6.9)
@@ -411,19 +379,30 @@ fn authHeaders(a: std.mem.Allocator, your: []const u8) !Value {
     });
 }
 
-test "auth (WP-Z1): request — the record's brc104 signature from the headers, accepted by the kernel's own door" {
+/// A request record as the host hands it: these headers, POST /x, body "b".
+fn handed(a: std.mem.Allocator, headers: Value) !Value {
+    return map(a, .{
+        .{ "kind", cbor.string("request") },
+        .{ "payload", try map(a, .{ .{ "method", cbor.string("POST") }, .{ "path", cbor.string("/x") }, .{ "query", cbor.string("") }, .{ "headers", headers }, .{ "body", Value{ .bytes = "b" } } }) },
+    });
+}
+
+test "the brc104 door: the record's brc104 signature from the x-bsv-auth-* headers, only the signed headers kept; verified with the wallet's derived key" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tw = TestWallet{ .frames = .init(a) };
-    // The module gathers any yourNonce text (whether it names a session is the kernel's door's).
+    // The door reads any yourNonce text (whether it names a session is the scheduler's read).
     const your = "server-nonce";
-    const out = try call(a, tw.wallet(), try frameOf(a, "request", try map(a, .{.{ "headers", try authHeaders(a, your) }})));
-    const ok = out.ok;
-    try testing.expectEqualStrings(your, Value.str(ok.get("session")).?);
-    try testing.expectEqualSlices(u8, &CLIENT, Value.bytesOf(ok.get("peer")).?);
-    try testing.expectEqualStrings("client-nonce", Value.str(ok.get("nonce")).?);
-    const sig = ok.get("signature").?;
+    var hs = cbor.MapBuilder.init(a);
+    for ((try authHeaders(a, your)).map) |e| try hs.put(e.key, e.value);
+    try hs.put("user-agent", cbor.string("ua"));
+    const built = (try door.brc104Build(a, try handed(a, hs.value()))).ok;
+    try testing.expect(built.signed);
+    const kept = built.record.get("payload").?.get("headers").?;
+    try testing.expectEqual(@as(usize, 1), kept.map.len);
+    try testing.expectEqualStrings("application/cbor", Value.str(kept.get("content-type")).?);
+    const sig = built.record.get("signature").?;
     try testing.expectEqualStrings("brc104", Value.str(sig.get("scheme")).?);
     try testing.expectEqualStrings("0.1", Value.str(sig.get("version")).?);
     try testing.expectEqualSlices(u8, &CLIENT, Value.bytesOf(sig.get("identityKey")).?);
@@ -433,9 +412,14 @@ test "auth (WP-Z1): request — the record's brc104 signature from the headers, 
     try testing.expectEqualSlices(u8, &.{ 0x30, 6, 2, 1, 1, 2, 1, 2 }, Value.bytesOf(sig.get("signature")).?);
     try testing.expectEqual(@as(usize, 7), sig.map.len);
     try testing.expectEqual(@as(usize, 0), tw.frames.items.len); // no key work
-    // The kernel's door takes the record as it is: the principal is the client. The signature is a
-    // real one over the kernel's own payload, by a key the wallet answers as the client's child key
-    // (item 98: the door asks the wallet for that key and checks the signature itself).
+    // No x-bsv-auth-* header: the signed headers only, no signature part.
+    const plain = (try door.brc104Build(a, try handed(a, try map(a, .{ .{ "content-type", cbor.string("a/b") }, .{ "cookie", cbor.string("c") } })))).ok;
+    try testing.expect(!plain.signed);
+    try testing.expect(plain.record.get("signature") == null);
+    try testing.expectEqual(@as(usize, 1), plain.record.get("payload").?.get("headers").?.map.len);
+    // The door's proof of the built record: the principal is the client. The signature is a real
+    // one over the kernel's own payload, by a key the wallet answers as the client's child key (item
+    // 98: the door asks the wallet for that key and checks the signature itself).
     var rid: [32]u8 = undefined;
     @memset(&rid, 7);
     const pl = try authfetch.requestPayload(a, &rid, "POST", "/x", "", &.{.{ .name = "content-type", .value = "application/cbor" }}, "b");
@@ -455,11 +439,8 @@ test "auth (WP-Z1): request — the record's brc104 signature from the headers, 
         .{ "payload", try map(a, .{ .{ "method", cbor.string("POST") }, .{ "path", cbor.string("/x") }, .{ "query", cbor.string("") }, .{ "headers", hm.value() }, .{ "body", Value{ .bytes = "b" } } }) },
         .{ "signature", sm.value() },
     });
-    switch (try door.verify(a, tw.wallet(), &TestWallet.KEY, rec)) {
-        .ok => |x| {
-            try testing.expectEqualSlices(u8, &CLIENT, x.principal);
-            try testing.expectEqualStrings("brc104", x.scheme);
-        },
+    switch (try door.brc104(a, tw.wallet(), rec)) {
+        .ok => |k| try testing.expectEqualSlices(u8, &CLIENT, k),
         .refused => |r| {
             std.debug.print("refused: {s}\n", .{r.reason});
             return error.Refused;
@@ -474,25 +455,24 @@ test "auth (WP-Z1): request — the record's brc104 signature from the headers, 
     var sm2 = cbor.MapBuilder.init(a);
     for (sig.map) |e| try sm2.put(e.key, if (std.mem.eql(u8, e.key, "signature")) Value{ .bytes = other } else e.value);
     const bad = try map(a, .{ .{ "kind", cbor.string("request") }, .{ "payload", rec.get("payload").? }, .{ "signature", sm2.value() } });
-    try testing.expect((try door.verify(a, tw.wallet(), &TestWallet.KEY, bad)) == .refused);
+    try testing.expect((try door.brc104(a, tw.wallet(), bad)) == .refused);
     // An identityKey of a key's shape that is no curve point (02 11…11): no key derives for it, 401,
     // and the wallet is not asked.
     const off: [33]u8 = .{0x02} ++ .{0x11} ** 32;
     var sm3 = cbor.MapBuilder.init(a);
     for (sig.map) |e| try sm3.put(e.key, if (std.mem.eql(u8, e.key, "signature")) Value{ .bytes = der } else if (std.mem.eql(u8, e.key, "identityKey")) Value{ .bytes = &off } else e.value);
     const asked = tw.frames.items.len;
-    switch (try door.verify(a, tw.wallet(), &TestWallet.KEY, try map(a, .{ .{ "kind", cbor.string("request") }, .{ "payload", rec.get("payload").? }, .{ "signature", sm3.value() } }))) {
+    switch (try door.brc104(a, tw.wallet(), try map(a, .{ .{ "kind", cbor.string("request") }, .{ "payload", rec.get("payload").? }, .{ "signature", sm3.value() } }))) {
         .refused => |r| try testing.expectEqual(@as(i64, 401), r.status),
         .ok => return error.Admitted,
     }
     try testing.expectEqual(asked, tw.frames.items.len);
 }
 
-test "auth (WP-Z1): request refusals — 400 ERR_AUTH_MALFORMED, nothing gathered" {
+test "the brc104 door: malformed x-bsv-auth-* headers — 400 ERR_AUTH_MALFORMED" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var tw = TestWallet{ .frames = .init(a) };
     const base = try authHeaders(a, "your-nonce");
     const swaps = [_]struct { k: []const u8, v: ?[]const u8 }{
         .{ .k = "x-bsv-auth-signature", .v = null },
@@ -510,10 +490,12 @@ test "auth (WP-Z1): request refusals — 400 ERR_AUTH_MALFORMED, nothing gathere
         var m = cbor.MapBuilder.init(a);
         for (base.map) |e| if (!std.mem.eql(u8, e.key, sw.k)) try m.put(e.key, e.value);
         if (sw.v) |x| try m.put(sw.k, cbor.string(x));
-        const out = try call(a, tw.wallet(), try frameOf(a, "request", try map(a, .{.{ "headers", m.value() }})));
-        const r = out.ok.get("refused") orelse return error.NotRefused;
-        try testing.expectEqual(@as(i128, 400), Value.intOf(r.get("status")).?);
-        try testing.expectEqualStrings(MALFORMED, Value.str(r.get("code")).?);
+        const r = switch (try door.brc104Build(a, try handed(a, m.value()))) {
+            .refused => |x| x,
+            .ok => return error.NotRefused,
+        };
+        try testing.expectEqual(@as(i64, 400), r.status);
+        try testing.expectEqualStrings(MALFORMED, r.code.?);
     }
 }
 
@@ -559,8 +541,9 @@ test "auth (WP-Z1): frame errors" {
     var tw = TestWallet{ .frames = .init(a) };
     try testing.expectEqualStrings("frame: not dag-cbor", (try call(a, tw.wallet(), &.{0xff})).err);
     try testing.expectEqualStrings("frame: no op", (try call(a, tw.wallet(), try cbor.encode(a, try map(a, .{.{ "v", cbor.int(1) }})))).err);
-    try testing.expectEqualStrings("frame: no op verify (request, reply)", (try call(a, tw.wallet(), try frameOf(a, "verify", try map(a, .{.{ "x", cbor.int(1) }})))).err);
-    try testing.expectEqualStrings("request: v is a map", (try call(a, tw.wallet(), try frameOf(a, "request", .null))).err);
+    try testing.expectEqualStrings("frame: no op verify (reply)", (try call(a, tw.wallet(), try frameOf(a, "verify", try map(a, .{.{ "x", cbor.int(1) }})))).err);
+    try testing.expectEqualStrings("frame: no op request (reply)", (try call(a, tw.wallet(), try frameOf(a, "request", try map(a, .{})))).err);
+    try testing.expectEqualStrings("reply: v is a map", (try call(a, tw.wallet(), try frameOf(a, "reply", .null))).err);
 }
 
 test "auth (WP-Z1): the nonce lengths the clients require — the handshake answer's initialNonce 48 bytes, a reply's x-bsv-auth-nonce 32" {

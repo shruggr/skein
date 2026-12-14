@@ -1,4 +1,4 @@
-// The record shapes the kernel reads and builds, and the names of its facts (format 34: index.zig
+// The record shapes the kernel reads and builds, and the names of its facts (format 38: index.zig
 // FORMAT). An instance is its settled steps, a store, a route table with roles, and programs. An
 // arrival is admitted in one of two ways: its SENDER is proven (a signed request) or its CONTENT is
 // proven (the route's checks). The admitting call checks it and builds the admitting step; the
@@ -11,40 +11,41 @@
 //            block, the block its `kernel/route/…` statement links>, checks: [<names that ran>],
 //            passed: [<what each check passed on>], blocks?: [<cids the checks stored>], type?:
 //            <cid>, read?: <link to {source, name, version: bytes, cid}>, relied?: [{source, name,
-//            version: bytes, cid}], received?: <cid>, unique?: <cid>}. `unique`: a signed request's
-//            replay key, the CID of what its signature covers (door.zig replayKey). `blocks`: every
+//            version: bytes, cid}], unique?: <cid>}. `principal`: the key the row's door proved;
+//            `scheme`: that door's name (`kernel.brc104`, `kernel.signed`, `<app>.<fn>`), with it.
+//            `unique`: a proven request's replay key, the CID of what its signature covers (the
+//            kernel's doors, door.zig brc104ReplayKey / signedReplayKey). `blocks`: every
 //            block written for the arrival. `type`: the type the request's body was mapped by. A
 //            check's `submit` that passed a BEEF: the admitting step's write carried the chain's half
 //            and states the follow fact `<app>/tx/<txid hex>`. `read`: a ping's — the version after
 //            the one taken. `relied`: the fact rows a check read of another source (the chain's own
 //            reliances are its half's conditions, not named here). `base` (a request's; absent when
 //            0): the bytes of the signed `path` before the route — the host names it with the
-//            arrival, the route is path[base..]. When a check handed the package back rewritten, the
-//            admitting step's `request` names the REWRITTEN record, the only one stored, and
-//            `received` is the content hash of the record as received (as the kernel takes it: a
-//            request's headers kept, keptRequest; not stored: a BEEF's raw bytes are not kept beside
-//            its blocks); else the step names the record as received. An arrival the admitting call
-//            refuses writes nothing.
+//            arrival, the route is path[base..]. The admitting step's `request` names the STORED
+//            record: the request its row's door built, its body as the row's type mapped it (the
+//            only one stored; an unsigned request's identity is its hash). An arrival the admitting
+//            call refuses writes nothing.
 //   request  {kind: "request", payload: {method, path, query, headers: {name: text}, body: bytes},
-//             signature?: {scheme, …}}
-//            `path` is the path as signed; the route table matches path[door.base..]. `signature`
-//            absent: a content-proven arrival (the row's role is `anyone` and its checks prove it).
-//            `headers` (keptRequest): only those a request signs — content-type, authorization,
-//            x-bsv-* but x-bsv-auth* (authfetch.isSignedHeader) — names lower-cased, values as
-//            given; the admitting call drops the rest before anything reads the record. A `signed`
-//            record is taken as it is (its signature covers the whole payload). Schemes (door.zig):
-//              brc104  {scheme: "brc104", version: text, identityKey: bytes(33), nonce: text,
-//                       yourNonce: text, requestId: text (base64 of 32 bytes), signature: bytes}
-//                      — the x-bsv-auth-* headers as the host gathered them; the signed payload is
-//                      BRC-104's request serialization of `payload`
-//              signed  {scheme: "signed", sender: bytes(33), recipient: bytes(33), nonce: bytes,
-//                       signature: bytes} — BRC-169's message signing ([2, "metanet handles
-//                       envelope"], key "send", counterparty anyone) over dag-cbor {sender,
-//                       recipient, nonce, payload}; `recipient` is this instance
-//            A signed request is admitted once: its admitting step states
-//            `kernel/unique/<what its signature covers>` (door.zig replayKey; the door's `unique`),
-//            so any copy of it — another content-type parameter, version text or signature
-//            encoding — is refused (uniqueOf: door.unique, else door.received, else the record).
+//             signature?: {…}}
+//            `path` is the path as signed; the route table matches path[door.base..]. The host hands
+//            the request whole (every header, names lower-cased); the row's DOOR (dispatch.zig
+//            `door`) builds what is kept, and proves who signed it, if anyone:
+//              kernel.signed (the default: a row that names no door) the record whole, nothing
+//                      stripped. Its signature part is optional: present, {sender: bytes(33),
+//                      protocol: [level, name], keyID: text, counterparty: "anyone" | bytes(33),
+//                      signature: DER bytes}, a signature by `sender` over the dag-cbor of
+//                      `payload` (BRC-43 protocol and key ID; counterparty anyone, or this
+//                      instance's key); absent, no one is proven
+//              kernel.brc104 only the headers a BRC-104 request signs — content-type, authorization,
+//                      x-bsv-* but x-bsv-auth* (authfetch.isSignedHeader) — and, when the request
+//                      carried the x-bsv-auth-* headers, their signature part {scheme: "brc104",
+//                      version: text, identityKey: bytes(33), nonce: text, yourNonce: text,
+//                      requestId: text (base64 of 32 bytes), signature: bytes}; the signed payload
+//                      is BRC-104's request serialization of `payload`
+//              <app>.<fn> what the app's door answered (no signature part kept)
+//            A proven request is admitted once: its admitting step states `kernel/unique/<what its
+//            signature covers>` (the door's `unique`), so any copy of it — another content-type
+//            parameter, version text or signature encoding — is refused.
 //   genesis  {kind: "genesis", identity: bytes(33), handle, routes: [<row>],
 //             grants?: {<role>: [bytes(33)]}, calls?, services?, defaults?: {<name>: text},
 //             tree?: <git tree>, heads?: {<head name>: <record cid>}}
@@ -63,8 +64,6 @@ const cidm = @import("cid");
 const syscalls = @import("syscalls.zig");
 const grants = @import("grants.zig");
 const dispatch = @import("dispatch.zig");
-const authfetch = @import("authfetch.zig");
-const doorm = @import("door.zig");
 const Store = @import("store.zig").Store;
 const Value = cbor.Value;
 
@@ -490,7 +489,7 @@ test "contentOf (runtime stage B, objects): the stated map without `event`, the 
 }
 
 /// A request record: {kind: "request", payload: {method, path, query, headers: {name:
-/// text}, body: bytes}, signature?: {scheme: text, …}}. Its form only; who it is from is door.zig's.
+/// text}, body: bytes}, signature?: {…}}. Its form only; who it is from is its row's door's.
 pub fn isRequest(x: ?Value) bool {
     const r = x orelse return false;
     if (r != .map) return false;
@@ -504,49 +503,8 @@ pub fn isRequest(x: ?Value) bool {
     if (h != .map) return false;
     for (h.map) |e| if (e.value != .string) return false;
     if (Value.bytesOf(p.get("body")) == null) return false;
-    if (r.get("signature")) |s| {
-        if (s != .map) return false;
-        if (Value.str(s.get("scheme")) == null) return false;
-    }
+    if (r.get("signature")) |s| if (s != .map) return false;
     return true;
-}
-
-pub const Kept = union(enum) { ok: Value, bad: []const u8 };
-
-/// WP-K10: a request record as the kernel takes it (the admitting call, before anything reads it). The request
-/// record keeps only the headers a request signs (authfetch.isSignedHeader, the one list), each
-/// name lower-cased, each value as given; the rest — unsigned — is dropped. A record of the `signed`
-/// scheme is taken as it is: its signature covers the whole payload, so every header in it is
-/// signed. Nothing to change (every header kept, every name lower-case already): the record itself,
-/// its CID unchanged. Two kept names alike once lower-cased: `bad` (the host's defect). The record
-/// is isRequest's already.
-pub fn keptRequest(a: std.mem.Allocator, rec: Value) !Kept {
-    if (rec.get("signature")) |sig| if (std.mem.eql(u8, Value.str(sig.get("scheme")) orelse "", doorm.SIGNED)) return .{ .ok = rec };
-    const p = rec.get("payload").?;
-    const hs = p.get("headers").?.map;
-    var kept = std.array_list.Managed(cbor.Entry).init(a);
-    var same = true;
-    for (hs) |e| {
-        if (!authfetch.isSignedHeader(e.key)) {
-            same = false;
-            continue;
-        }
-        const k = try std.ascii.allocLowerString(a, e.key);
-        if (!std.mem.eql(u8, k, e.key)) same = false;
-        for (kept.items) |x| if (std.mem.eql(u8, x.key, k)) return .{ .bad = try std.fmt.allocPrint(a, "check: two request headers named {s} once lower-cased", .{k}) };
-        try kept.append(.{ .key = k, .value = e.value });
-    }
-    if (same) return .{ .ok = rec };
-    var pm = cbor.MapBuilder.init(a);
-    for (p.map) |e| try pm.put(e.key, if (std.mem.eql(u8, e.key, "headers")) Value{ .map = kept.items } else e.value);
-    var rm = cbor.MapBuilder.init(a);
-    for (rec.map) |e| try rm.put(e.key, if (std.mem.eql(u8, e.key, "payload")) pm.value() else e.value);
-    return .{ .ok = rm.value() };
-}
-
-/// Whether a request record carries a signature (its sender proven, not its content).
-pub fn isSigned(r: Value) bool {
-    return r.get("signature") != null;
 }
 
 
@@ -624,66 +582,6 @@ pub fn isGenesis(x: ?Value) bool {
         }
     }
     return true;
-}
-
-fn k10Record(a: std.mem.Allocator, headers: []const [2][]const u8, sig: ?Value) !Value {
-    var h = cbor.MapBuilder.init(a);
-    for (headers) |x| try h.put(x[0], cbor.string(x[1]));
-    var p = cbor.MapBuilder.init(a);
-    try p.put("method", cbor.string("POST"));
-    try p.put("path", cbor.string("/x"));
-    try p.put("query", cbor.string("?q=1"));
-    try p.put("headers", h.value());
-    try p.put("body", .{ .bytes = "b" });
-    var r = cbor.MapBuilder.init(a);
-    try r.put("kind", cbor.string("request"));
-    try r.put("payload", p.value());
-    if (sig) |s| try r.put("signature", s);
-    return r.value();
-}
-
-fn k10Sig(a: std.mem.Allocator, scheme: []const u8) !Value {
-    var s = cbor.MapBuilder.init(a);
-    try s.put("scheme", cbor.string(scheme));
-    try s.put("nonce", cbor.string("n"));
-    return s.value();
-}
-
-test "keptRequest (WP-K10): only the signed headers, names lower-cased, values as given; nothing to change: the record itself" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    // Every header kept, lower-case already: the same record (the same CID).
-    const plain = try k10Record(a, &.{ .{ "content-type", "application/cbor; charset=x" }, .{ "x-bsv-topic", "t" } }, null);
-    const same = (try keptRequest(a, plain)).ok;
-    try std.testing.expectEqualSlices(u8, try cbor.encode(a, plain), try cbor.encode(a, same));
-    // Extras, mixed case, an x-bsv-auth-* header: only the signed set, lower-cased; values verbatim.
-    for ([_]?Value{ null, try k10Sig(a, "brc104") }) |sig| {
-        const rec = try k10Record(a, &.{
-            .{ "Cookie", "a=1" },              .{ "Content-Type", "application/cbor; charset=x" }, .{ "User-Agent", "Go-http-client/1.1" },
-            .{ "X-Bsv-Topic", "T" },           .{ "x-bsv-auth-nonce", "n" },                       .{ "X-BSV-AUTH-SIGNATURE", "s" },
-            .{ "AUTHORIZATION", "Bearer Z" }, .{ "x-aggregation", "yes" },                         .{ "if-none-match", "\"e\"" },
-        }, sig);
-        const kept = (try keptRequest(a, rec)).ok;
-        const hs = kept.get("payload").?.get("headers").?;
-        try std.testing.expectEqual(@as(usize, 3), hs.map.len);
-        try std.testing.expectEqualStrings("application/cbor; charset=x", Value.str(hs.get("content-type")).?);
-        try std.testing.expectEqualStrings("T", Value.str(hs.get("x-bsv-topic")).?);
-        try std.testing.expectEqualStrings("Bearer Z", Value.str(hs.get("authorization")).?);
-        // The rest of the record as it was: the record built with the kept headers alone.
-        const want = try k10Record(a, &.{ .{ "content-type", "application/cbor; charset=x" }, .{ "x-bsv-topic", "T" }, .{ "authorization", "Bearer Z" } }, sig);
-        try std.testing.expectEqualSlices(u8, try cbor.encode(a, want), try cbor.encode(a, kept));
-        try std.testing.expect(isRequest(kept));
-    }
-    // A `signed` record: taken as it is, every header (its signature covers the whole payload).
-    const signed = try k10Record(a, &.{ .{ "Cookie", "a=1" }, .{ "content-type", "x/y" } }, try k10Sig(a, "signed"));
-    try std.testing.expectEqualSlices(u8, try cbor.encode(a, signed), try cbor.encode(a, (try keptRequest(a, signed)).ok));
-    // Two kept names alike once lower-cased: the host's defect.
-    const twice = try k10Record(a, &.{ .{ "Content-Type", "a/b" }, .{ "content-type", "a/b" } }, null);
-    try std.testing.expect((try keptRequest(a, twice)) == .bad);
-    // Two DROPPED names alike: no matter, both gone.
-    const dropped = try k10Record(a, &.{ .{ "Cookie", "a" }, .{ "cookie", "b" } }, null);
-    try std.testing.expectEqual(@as(usize, 0), (try keptRequest(a, dropped)).ok.get("payload").?.get("headers").?.map.len);
 }
 
 /// A compressed secp256k1 key as format-2 records hold it (#33): 33 bytes, 02 or 03 first.

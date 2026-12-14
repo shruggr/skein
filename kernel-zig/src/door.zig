@@ -1,10 +1,12 @@
-// What the kernel checks in the admitting call, before anything is built: a request's signature, by
-// scheme (`verify`: brc104, signed); and the brc104 answer's signature part (`answerSignature`,
-// plan-ka-brc104: made by the host's signer, the kernel's call `brc104.sign`, while a handled
-// thread's ending step is built; no other answer is signed). The admitting call
-// verifies it, then matches the row, gates it and runs the row's checks (scheduler.zig). A submission
-// to the chain goes to the chain's one host function (scheduler.zig chainSubmit: the SDK's chain
-// module, run by the host); it is not here.
+// THE KERNEL APP'S DOORS, as a row names them (`door`, dispatch.zig): `kernel.brc104` and
+// `kernel.signed` (the default: a row that names no door gets it). A door is the filter the kernel runs
+// on a request after its row is found: it proves who signed it, if anyone (the identity), and builds
+// the request the row goes on with (the stored record: what the type maps, what the checks and the
+// handler see) — one step. The kernel's doors also give the once-only key a proven request is admitted
+// once by (`kernel/unique/<key>`). An app's door (`<app>.<fn>`) is the scheduler's to run (a call, as a
+// check); it does no key work. Here too: the brc104 answer's signature part (`answerSignature`,
+// plan-ka-brc104: made by the host's signer, the kernel's call `brc104.sign`, while a handled thread's
+// ending step is built; only an answer to a request the brc104 door proved is signed).
 const std = @import("std");
 const cbor = @import("cbor");
 const authfetch = @import("authfetch.zig");
@@ -13,59 +15,82 @@ const bsvz = @import("bsvz");
 const logm = @import("log.zig");
 const Value = cbor.Value;
 
-// ---------------------------------------------------------------- the signature schemes
+// ---------------------------------------------------------------- the doors
 
-/// A refusal at the check: the status the host answers with, a code, why. Nothing is written.
+/// A refusal at the door: the status the host answers with, a code, why. Nothing is written.
 pub const Reject = struct { status: i64, code: ?[]const u8 = null, reason: []const u8 };
 
-/// The signer, as the check asks it — for a key only, never a verdict (not recorded: the admitting
+/// The signer, as a door asks it — for a key only, never a verdict (not recorded: the admitting
 /// step's `door` is what is kept).
 pub const Signer = signer.Signer;
 
-/// What a request's signature came to: its sender (the principal) under a scheme, or a refusal.
+/// The kernel's two doors' names (a row's `door`).
+pub const BRC104 = "kernel.brc104";
+pub const SIGNED = "kernel.signed";
+
+const MALFORMED = "ERR_AUTH_MALFORMED";
+const FAILED = "ERR_AUTH_FAILED";
+
+/// What the brc104 door built from a request as it arrived: the request record to store — the
+/// payload with only the headers a BRC-104 request signs (authfetch.isSignedHeader, names as given),
+/// and, when the request carried `x-bsv-auth-*` headers, the brc104 signature part gathered from them
+/// (authfetch.brc104Signature) — or a refusal (malformed auth headers: 400). A record's own signature
+/// part is not this door's: it is dropped (its sender is not proven here).
+pub const Built = union(enum) { ok: struct { record: Value, signed: bool }, refused: Reject };
+
+/// Whether a request's headers carry BRC-104's auth headers (`x-bsv-auth*`, any case).
+pub fn hasAuthHeaders(headers: Value) bool {
+    if (headers != .map) return false;
+    for (headers.map) |e| if (std.ascii.startsWithIgnoreCase(e.key, "x-bsv-auth")) return true;
+    return false;
+}
+
+pub fn brc104Build(a: std.mem.Allocator, rec: Value) !Built {
+    const p = rec.get("payload").?;
+    const hs = p.get("headers").?;
+    var sig: ?Value = null;
+    if (hasAuthHeaders(hs)) switch (try authfetch.brc104Signature(a, try authfetch.headerList(a, hs))) {
+        .bad => |why| return .{ .refused = .{ .status = 400, .code = MALFORMED, .reason = why } },
+        .ok => |g| sig = g.signature,
+    };
+    var kept = std.array_list.Managed(cbor.Entry).init(a);
+    for (hs.map) |e| if (authfetch.isSignedHeader(e.key)) try kept.append(e);
+    var pm = cbor.MapBuilder.init(a);
+    for (p.map) |e| try pm.put(e.key, if (std.mem.eql(u8, e.key, "headers")) Value{ .map = kept.items } else e.value);
+    var rm = cbor.MapBuilder.init(a);
+    try rm.put("kind", cbor.string("request"));
+    try rm.put("payload", pm.value());
+    if (sig) |s| try rm.put("signature", s);
+    return .{ .ok = .{ .record = rm.value(), .signed = sig != null } };
+}
+
+/// A door's proof: the sender's key, or a refusal.
 pub const Verified = union(enum) {
-    ok: struct { principal: []const u8, scheme: []const u8 },
+    ok: []const u8,
     refused: Reject,
 };
-
-pub const BRC104 = "brc104";
-pub const SIGNED = "signed";
 
 fn refused(status: i64, code: []const u8, reason: []const u8) Verified {
     return .{ .refused = .{ .status = status, .code = code, .reason = reason } };
 }
 
-/// A request record's signature checked (log.zig isRequest; the record has one): `brc104` — a wallet
-/// over HTTP, on a session of this instance's handshake — or `signed` — a host service, or the host's root key,
-/// handing a request in. `identity` is this instance's key; `w` the instance's signer (brc104 needs
-/// it for one thing: the sender's key as derived for this instance; the signature is checked here).
-pub fn verify(a: std.mem.Allocator, w: ?Signer, identity: []const u8, rec: Value) !Verified {
+/// The brc104 door's proof (review points 3, 33), over the record it built (brc104Build, signed):
+/// the BRC-103 handshake is this instance's own step (`kernel.session`), and the session it made is
+/// its fact `kernel/session/<hex>`: the scheduler reads the fact `yourNonce` names and refuses a
+/// request with none, or one made for another key (401 ERR_SESSION), before this. The signature part:
+/// {scheme: "brc104", identityKey: bytes(33), nonce, yourNonce, requestId (base64 of 32 bytes),
+/// signature: bytes, version}. The wallet is asked only for `identityKey`'s child key under [2, "auth
+/// message signature"], key "<nonce> <yourNonce>", counterparty `identityKey`, forSelf false
+/// (getPublicKey: the derivation needs this instance's private key) — never whether the signature is
+/// good. The kernel verifies the signature with that key over BRC-104's request serialization of the
+/// payload: bsvz's ProtoWallet over the signer (signer.zig), its verifySignature (ECDSA over sha256;
+/// the protocol and key ID by BRC-43, refused before the wallet is asked when BRC-43 refuses them).
+/// The DER is read by Zig std's reader (through bsvz): bytes after the sequence and a 33-byte
+/// integer's pad are refused, though a BER reader (go-sdk's) would take them; high S is taken. An
+/// `identityKey` that is no curve point derives no key (401). No signer: 401.
+pub fn brc104(a: std.mem.Allocator, w: ?Signer, rec: Value) !Verified {
     const sig = rec.get("signature").?;
     const payload = rec.get("payload").?;
-    const scheme = Value.str(sig.get("scheme")) orelse return refused(400, "ERR_AUTH_MALFORMED", "signature: no scheme");
-    if (std.mem.eql(u8, scheme, BRC104)) return brc104(a, w, sig, payload);
-    if (std.mem.eql(u8, scheme, SIGNED)) return signed(a, identity, sig, payload);
-    return refused(401, "ERR_AUTH_SCHEME", try std.fmt.allocPrint(a, "signature scheme {s}: want brc104 or signed", .{scheme}));
-}
-
-/// `brc104` (review points 3, 33): the BRC-103 handshake is this instance's own step
-/// (`kernel.session`), and the session it made is its fact `kernel/session/<hex>`: the admitting call
-/// (scheduler.zig doorOf) reads the fact `yourNonce` names and refuses a request with none, or one made
-/// for another key (401 ERR_SESSION), before this check. The host gathered the request's x-bsv-auth-*
-/// headers into the signature:
-/// {identityKey: bytes(33), nonce, yourNonce, requestId (base64 of 32 bytes), signature: bytes,
-/// version}. Checked HERE, nothing stored: the wallet is asked only for `identityKey`'s child key
-/// under [2, "auth message signature"], key "<nonce> <yourNonce>", counterparty `identityKey`,
-/// forSelf false (getPublicKey: the derivation needs this instance's private key) — never whether
-/// the signature is good. The kernel verifies the signature with that key over BRC-104's request
-/// serialization of the payload: bsvz's ProtoWallet over the signer (signer.zig), its
-/// verifySignature (ECDSA over sha256, as the `signed` scheme's; the protocol and key ID by BRC-43,
-/// refused before the wallet is asked when BRC-43 refuses them). The DER is read by Zig std's reader
-/// (through bsvz), the `signed` scheme's rule: bytes after the sequence and a 33-byte integer's pad
-/// are refused, though a BER reader (go-sdk's) would take them; high S is taken. An `identityKey`
-/// that is no curve point derives no key (401).
-fn brc104(a: std.mem.Allocator, w: ?Signer, sig: Value, payload: Value) !Verified {
-    const MALFORMED = "ERR_AUTH_MALFORMED";
     const peer = Value.bytesOf(sig.get("identityKey")) orelse return refused(400, MALFORMED, "brc104: identityKey: want 33 bytes");
     if (!logm.isKey(peer)) return refused(400, MALFORMED, "brc104: identityKey is not a key");
     const nonce = Value.str(sig.get("nonce")) orelse return refused(400, MALFORMED, "brc104: no nonce");
@@ -76,12 +101,11 @@ fn brc104(a: std.mem.Allocator, w: ?Signer, sig: Value, payload: Value) !Verifie
     const b64 = std.base64.standard.Decoder;
     const rid = try a.alloc(u8, b64.calcSizeForSlice(rid_text) catch return refused(400, MALFORMED, "brc104: requestId is not base64"));
     b64.decode(rid, rid_text) catch return refused(400, MALFORMED, "brc104: requestId is not base64");
-    const sg = w orelse return refused(401, "ERR_AUTH_FAILED", "brc104: this host has no signer to check the request with");
+    const sg = w orelse return refused(401, FAILED, "brc104: this host has no signer to check the request with");
     // The request's signature, the client's.
     const body = Value.bytesOf(payload.get("body")) orelse "";
     const bytes = try authfetch.requestPayload(a, rid, Value.str(payload.get("method")).?, Value.str(payload.get("path")).?, Value.str(payload.get("query")).?, try authfetch.headerList(a, payload.get("headers")), body);
     const sk = try std.fmt.allocPrint(a, "{s} {s}", .{ nonce, your });
-    const FAILED = "ERR_AUTH_FAILED";
     var failure: ?[]const u8 = null;
     const pw = signer.Wallet{ .key_ops = .{ .a = a, .signer = sg, .failure = &failure } };
     // A key of the record's shape that is no curve point: no key derives for it (401, as the host's
@@ -92,84 +116,126 @@ fn brc104(a: std.mem.Allocator, w: ?Signer, sig: Value, payload: Value) !Verifie
         error.InvalidSignature, error.InvalidEncoding => refused(401, FAILED, "brc104: the request's signature does not verify"),
         else => refused(401, FAILED, "brc104: the wallet derived no key for the sender"),
     };
-    return .{ .ok = .{ .principal = peer, .scheme = BRC104 } };
+    return .{ .ok = peer };
 }
 
-/// WP-K12: a signed request's replay key — the CID of what its signature covers, not of the record.
-/// The record holds parts no signature covers (a `content-type`'s parameters, the brc104 `version`
-/// text, the signature's own bytes, which a high-S re-encoding changes and still verifies), so
-/// keying on the record's CID admits a copy of one signed request once per variant. Keyed on what is
-/// signed, a request signed once is admitted once:
-///   brc104  dag-cbor {scheme: "brc104", identityKey: bytes(33), keyID: "<nonce> <yourNonce>",
-///           data: the request payload (authfetch.requestPayload, the bytes the signature covers)}
-///   signed  dag-cbor {scheme: "signed", sender: bytes(33), data: signedPreimage}
-/// (the recipient — this instance — is in the brc104 key's derivation; in the signed preimage when
-/// the request names one). A `signed` statement that names no recipient is keyed the same way: each
-/// instance keeps its own `kernel/unique/<key>`, so it is admitted once at each instance it reaches.
-/// Null when the record's signature is not of either shape: verify refuses it. Pure: no wallet.
-pub fn replayKey(a: std.mem.Allocator, rec: Value) !?[]u8 {
+/// WP-K12: a brc104 request's replay key — the CID of what its signature covers, not of the record.
+/// The record holds parts no signature covers (a `content-type`'s parameters, the `version` text, the
+/// signature's own bytes, which a high-S re-encoding changes and still verifies), so keying on the
+/// record's CID admits a copy of one signed request once per variant. Keyed on what is signed:
+///   dag-cbor {scheme: "brc104", identityKey: bytes(33), keyID: "<nonce> <yourNonce>", data: the
+///   request payload (authfetch.requestPayload, the bytes the signature covers)}
+/// (the recipient — this instance — is in the key's derivation). Null when the part is not of that
+/// shape: the door refuses it. Pure: no wallet.
+pub fn brc104ReplayKey(a: std.mem.Allocator, rec: Value) !?[]u8 {
     const sig = rec.get("signature") orelse return null;
     const payload = rec.get("payload") orelse return null;
-    const scheme = Value.str(sig.get("scheme")) orelse return null;
+    const peer = Value.bytesOf(sig.get("identityKey")) orelse return null;
+    const nonce = Value.str(sig.get("nonce")) orelse return null;
+    const your = Value.str(sig.get("yourNonce")) orelse return null;
+    const rid_text = Value.str(sig.get("requestId")) orelse return null;
+    const b64 = std.base64.standard.Decoder;
+    const rid = try a.alloc(u8, b64.calcSizeForSlice(rid_text) catch return null);
+    b64.decode(rid, rid_text) catch return null;
+    const body = Value.bytesOf(payload.get("body")) orelse "";
+    const bytes = try authfetch.requestPayload(a, rid, Value.str(payload.get("method")) orelse return null, Value.str(payload.get("path")) orelse return null, Value.str(payload.get("query")) orelse return null, try authfetch.headerList(a, payload.get("headers")), body);
     var m = cbor.MapBuilder.init(a);
-    if (std.mem.eql(u8, scheme, BRC104)) {
-        const peer = Value.bytesOf(sig.get("identityKey")) orelse return null;
-        const nonce = Value.str(sig.get("nonce")) orelse return null;
-        const your = Value.str(sig.get("yourNonce")) orelse return null;
-        const rid_text = Value.str(sig.get("requestId")) orelse return null;
-        const b64 = std.base64.standard.Decoder;
-        const rid = try a.alloc(u8, b64.calcSizeForSlice(rid_text) catch return null);
-        b64.decode(rid, rid_text) catch return null;
-        const body = Value.bytesOf(payload.get("body")) orelse "";
-        const bytes = try authfetch.requestPayload(a, rid, Value.str(payload.get("method")) orelse return null, Value.str(payload.get("path")) orelse return null, Value.str(payload.get("query")) orelse return null, try authfetch.headerList(a, payload.get("headers")), body);
-        try m.put("scheme", cbor.string(BRC104));
-        try m.put("identityKey", .{ .bytes = peer });
-        try m.put("keyID", cbor.string(try std.fmt.allocPrint(a, "{s} {s}", .{ nonce, your })));
-        try m.put("data", .{ .bytes = bytes });
-    } else if (std.mem.eql(u8, scheme, SIGNED)) {
-        const sender = Value.bytesOf(sig.get("sender")) orelse return null;
-        const recipient: ?[]const u8 = if (sig.get("recipient")) |r| Value.bytesOf(r) orelse return null else null;
-        const nonce = Value.bytesOf(sig.get("nonce")) orelse return null;
-        try m.put("scheme", cbor.string(SIGNED));
-        try m.put("sender", .{ .bytes = sender });
-        try m.put("data", .{ .bytes = try signedPreimage(a, sender, recipient, nonce, payload) });
-    } else return null;
+    try m.put("scheme", cbor.string("brc104"));
+    try m.put("identityKey", .{ .bytes = peer });
+    try m.put("keyID", cbor.string(try std.fmt.allocPrint(a, "{s} {s}", .{ nonce, your })));
+    try m.put("data", .{ .bytes = bytes });
     return try cbor.cidOfValue(a, m.value());
 }
 
-/// What the `signed` scheme signs: dag-cbor {sender, recipient?, nonce, payload} — the request
-/// without its signature, the signature's own fields beside the payload (`recipient` only when the
-/// request names one: the two preimages differ in their keys, so a signature over one never
-/// verifies as the other).
-pub fn signedPreimage(a: std.mem.Allocator, sender: []const u8, recipient: ?[]const u8, nonce: []const u8, payload: Value) ![]u8 {
+/// The default door's signature part (664-665), read: {sender: bytes(33), protocol: [level, name],
+/// keyID: text, counterparty: "anyone" | bytes(33), signature: DER bytes}. What is signed: the dag-cbor
+/// of the request's payload {method, path, query, headers, body} (signedData).
+pub const SignedPart = struct {
+    sender: []const u8,
+    level: u8,
+    protocol: []const u8,
+    key_id: []const u8,
+    /// Null: anyone.
+    counterparty: ?[]const u8,
+    signature: []const u8,
+};
+
+pub const Part = union(enum) { ok: SignedPart, refused: Reject };
+
+fn partRefused(reason: []const u8) Part {
+    return .{ .refused = .{ .status = 400, .code = MALFORMED, .reason = reason } };
+}
+
+/// The part as the record carries it, every field there and of its shape, or 400.
+pub fn signedPart(sig: Value) Part {
+    if (sig != .map) return partRefused("signed: the signature part is a map {sender, protocol, keyID, counterparty, signature}");
+    const sender = Value.bytesOf(sig.get("sender")) orelse return partRefused("signed: sender: want 33 bytes");
+    if (!logm.isKey(sender)) return partRefused("signed: sender is not a key");
+    const pv = sig.get("protocol") orelse return partRefused("signed: protocol: want [level, name]");
+    if (pv != .array or pv.array.len != 2) return partRefused("signed: protocol: want [level, name]");
+    const level = Value.intOf(pv.array[0]) orelse return partRefused("signed: protocol: want [level, name]");
+    if (level < 0 or level > 2) return partRefused("signed: protocol: the level is 0, 1 or 2");
+    const name = Value.str(pv.array[1]) orelse return partRefused("signed: protocol: want [level, name]");
+    const key_id = Value.str(sig.get("keyID")) orelse return partRefused("signed: keyID: want text");
+    const cv = sig.get("counterparty") orelse return partRefused("signed: counterparty: want \"anyone\" or 33 bytes");
+    var counterparty: ?[]const u8 = null;
+    if (Value.str(cv)) |t| {
+        if (!std.mem.eql(u8, t, "anyone")) return partRefused("signed: counterparty: want \"anyone\" or 33 bytes");
+    } else {
+        const k = Value.bytesOf(cv) orelse return partRefused("signed: counterparty: want \"anyone\" or 33 bytes");
+        if (!logm.isKey(k)) return partRefused("signed: counterparty is not a key");
+        counterparty = k;
+    }
+    const der = Value.bytesOf(sig.get("signature")) orelse return partRefused("signed: signature: want bytes");
+    return .{ .ok = .{ .sender = sender, .level = @intCast(level), .protocol = name, .key_id = key_id, .counterparty = counterparty, .signature = der } };
+}
+
+/// What the default door's signature signs: the dag-cbor of the payload.
+pub fn signedData(a: std.mem.Allocator, payload: Value) ![]u8 {
+    return cbor.encode(a, payload);
+}
+
+/// The default door's proof of a signature part (signedPart): counterparty anyone — verified with
+/// public keys alone (bsvz ProtoWallet.anyone()); counterparty this instance's key (`identity`) — the
+/// wallet derives the sender's key for this instance (getPublicKey, as the brc104 door asks it: `w`;
+/// no signer: 401); any other counterparty: refused (it cannot be verified here). The protocol and key
+/// ID by BRC-43, as bsvz checks them.
+pub fn signed(a: std.mem.Allocator, w: ?Signer, identity: []const u8, part: SignedPart, payload: Value) !Verified {
+    const data = try signedData(a, payload);
+    const sender_key = bsvz.primitives.ec.PublicKey.fromSec1(part.sender) catch return refused(401, FAILED, "signed: the signature does not verify");
+    const args: bsvz.wallet.proto_wallet.VerifySignatureArgs = .{ .protocol = .{ .security_level = part.level, .name = part.protocol }, .key_id = part.key_id, .counterparty = .{ .type_ = .other, .public_key = sender_key }, .for_self = false, .data = data, .signature = part.signature };
+    if (part.counterparty) |cp| {
+        if (!std.mem.eql(u8, cp, identity)) return refused(401, FAILED, "signed: the counterparty is another key (only anyone or this instance's key can be verified here)");
+        const sg = w orelse return refused(401, FAILED, "signed: this host has no signer to derive the sender's key with");
+        var failure: ?[]const u8 = null;
+        const pw = signer.Wallet{ .key_ops = .{ .a = a, .signer = sg, .failure = &failure } };
+        pw.verifySignature(a, args) catch |e| return switch (e) {
+            error.OutOfMemory => e,
+            error.InvalidSignature, error.InvalidEncoding => refused(401, FAILED, "signed: the signature does not verify"),
+            else => refused(401, FAILED, "signed: the wallet derived no key for the sender"),
+        };
+        return .{ .ok = part.sender };
+    }
+    bsvz.wallet.proto_wallet.ProtoWallet.anyone().verifySignature(a, args) catch |e| return if (e == error.OutOfMemory) e else refused(401, FAILED, "signed: the signature does not verify");
+    return .{ .ok = part.sender };
+}
+
+/// The default door's replay key: the CID of dag-cbor {scheme: "signed", sender, protocol: [level,
+/// name], keyID, counterparty, data: signedData} — sender, protocol, key ID, counterparty and the
+/// signed data; a re-encoded signature (another DER of the same) is the same request.
+pub fn signedReplayKey(a: std.mem.Allocator, part: SignedPart, payload: Value) ![]u8 {
     var m = cbor.MapBuilder.init(a);
-    try m.put("sender", .{ .bytes = sender });
-    if (recipient) |r| try m.put("recipient", .{ .bytes = r });
-    try m.put("nonce", .{ .bytes = nonce });
-    try m.put("payload", payload);
-    return cbor.encode(a, m.value());
+    try m.put("scheme", cbor.string("signed"));
+    try m.put("sender", .{ .bytes = part.sender });
+    const pv = try a.alloc(Value, 2);
+    pv[0] = cbor.int(part.level);
+    pv[1] = cbor.string(part.protocol);
+    try m.put("protocol", .{ .array = pv });
+    try m.put("keyID", cbor.string(part.key_id));
+    try m.put("counterparty", if (part.counterparty) |k| Value{ .bytes = k } else cbor.string("anyone"));
+    try m.put("data", .{ .bytes = try signedData(a, payload) });
+    return cbor.cidOfValue(a, m.value());
 }
-
-/// `signed`: BRC-169's message signing — [2, "metanet handles envelope"], key "send",
-/// counterparty anyone — by `sender` over signedPreimage. A request that names a `recipient` must
-/// name this instance; one that names none is verified the same way (a statement any instance it
-/// reaches checks alike). Anyone can check it; no signer needed.
-fn signed(a: std.mem.Allocator, identity: []const u8, sig: Value, payload: Value) !Verified {
-    const MALFORMED = "ERR_AUTH_MALFORMED";
-    const sender = Value.bytesOf(sig.get("sender")) orelse return refused(400, MALFORMED, "signed: sender: want 33 bytes");
-    if (!logm.isKey(sender)) return refused(400, MALFORMED, "signed: sender is not a key");
-    const recipient: ?[]const u8 = if (sig.get("recipient")) |r| Value.bytesOf(r) orelse return refused(400, MALFORMED, "signed: recipient: want 33 bytes") else null;
-    const nonce = Value.bytesOf(sig.get("nonce")) orelse return refused(400, MALFORMED, "signed: nonce: want bytes");
-    const der = Value.bytesOf(sig.get("signature")) orelse return refused(400, MALFORMED, "signed: no signature");
-    if (recipient) |r| if (!std.mem.eql(u8, r, identity)) return refused(401, "ERR_AUTH_FAILED", "signed: the request is addressed to another key");
-    const pre = try signedPreimage(a, sender, recipient, nonce, payload);
-    const sender_key = bsvz.primitives.ec.PublicKey.fromSec1(sender) catch return refused(401, "ERR_AUTH_FAILED", "signed: the signature does not verify");
-    bsvz.wallet.proto_wallet.ProtoWallet.anyone().verifySignature(a, .{ .protocol = .{ .security_level = 2, .name = MESSAGE_PROTOCOL }, .key_id = MESSAGE_KEY_ID, .counterparty = .{ .type_ = .other, .public_key = sender_key }, .data = pre, .signature = der }) catch |e| return if (e == error.OutOfMemory) e else refused(401, "ERR_AUTH_FAILED", "signed: the signature does not verify");
-    return .{ .ok = .{ .principal = sender, .scheme = SIGNED } };
-}
-
-pub const MESSAGE_PROTOCOL = "metanet handles envelope";
-pub const MESSAGE_KEY_ID = "send";
 
 // ---------------------------------------------------------------- the brc104 answer (plan-ka-brc104)
 
@@ -182,13 +248,8 @@ pub const AnswerSigner = struct {
 /// A peer's answer (`brc104.sign`, `chain.check`): the dag-cbor bytes, or the text it failed with.
 pub const PeerAnswer = union(enum) { answer: []const u8, failed: []const u8 };
 
-/// Whether a request record's signature is brc104's (its answer is signed: answerSignature).
-pub fn isBrc104(rec: Value) bool {
-    const sig = rec.get("signature") orelse return false;
-    return std.mem.eql(u8, Value.str(sig.get("scheme")) orelse "", BRC104);
-}
-
-/// The signature part of the answer {status, headers, body} to the brc104 request `rec`, made by the
+/// The signature part of the answer {status, headers, body} to the brc104 request `rec` (the record the
+/// brc104 door built and proved: its signature part the gathered headers), made by the
 /// host's signer while the thread's ending step is built (plan-ka-brc104 2.1, 3.1): the kernel hands
 /// {peer: the request's identityKey, peer_nonce: the client's initialNonce (its session's fact,
 /// `kernel/session/<hex>`: the reply's key ID names it), request_id: its requestId, status, headers
@@ -231,7 +292,7 @@ pub fn answerSignature(a: std.mem.Allocator, s: ?AnswerSigner, rec: Value, peer_
         return null;
     }
     var p = cbor.MapBuilder.init(a);
-    try p.put("scheme", cbor.string(BRC104));
+    try p.put("scheme", cbor.string("brc104"));
     try p.put("version", cbor.string(version.?));
     try p.put("identityKey", .{ .bytes = id.? });
     try p.put("nonce", cbor.string(nonce.?));

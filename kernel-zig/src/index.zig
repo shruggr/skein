@@ -18,7 +18,7 @@
 //                                                                is one block; heads, grants, routes,
 //                                                                subscriptions are facts like any:
 //                                                                no other map)
-//   m meta      "format"                   → 36                  (this index's format, FORMAT)
+//   m meta      "format"                   → 38                  (this index's format, FORMAT)
 //
 // Every map is a function of the steps: two stores that settled the same steps hold the same keys.
 //
@@ -112,9 +112,14 @@ pub const Map = enum(u8) {
 /// and `proves`); the chain app (format 37, plan-ka-chain-rework: no kernel.beef, no door `tx`, no
 /// status arrival, no kernel.reject; a BEEF a check's `submit` passes is followed under the
 /// submitting app, `<app>/tx/<txid hex>`, its content the request's stored body typed with the row's
-/// type, in the admitting step's `types`). A store in any other format is refused
+/// type, in the admitting step's `types`); the doors (format 38, plan-ka-doors: a row names its door,
+/// which builds the stored request — no fixed header strip, so a stored request keeps what its door
+/// kept; the admitting step's arrival is the stored request, `door.received` gone, and an unsigned
+/// request's thread is the hash of that stored record; `door.scheme` names the door that proved the
+/// principal; the default door's signature part {sender, protocol, keyID, counterparty, signature}
+/// and its once-only key replace the `signed` scheme's). A store in any other format is refused
 /// (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
-pub const FORMAT: i64 = 37;
+pub const FORMAT: i64 = 38;
 
 /// Why a store in another format than FORMAT is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written in an older format: refused — this kernel reads only the format it writes and does not migrate an older one";

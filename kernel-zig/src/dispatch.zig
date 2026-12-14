@@ -13,6 +13,15 @@
 //                                    the request itself), "user" (any proven sender), "root",
 //                                    or "<app>.<role>". An event row names none (an event has no
 //                                    principal)
+//        door?: "kernel.brc104" | "kernel.signed" | "<app>.<fn>",
+//                                    request and read rows: the DOOR the kernel runs on the request
+//                                    after the row is found — it proves who signed it, if anyone, and
+//                                    builds the request the row goes on with (scheduler.zig openDoor;
+//                                    door.zig). None: `kernel.signed`, the default (the request whole;
+//                                    a signature part, when there is one, verified). An app's door is
+//                                    a function of its program, run as a check is. An event row names
+//                                    none
+//        type?: "<CID text>",        request rows: the type the request's body is mapped by
 //        checks?: ["<app>.<fn>" …],  request and event rows: run in order before anything is written
 //        handler: "<app>.<fn>" | "kernel.<op>",
 //                                    the function the admitted thread's step runs (an app's: "<app>.<role>.<fn>"
@@ -72,6 +81,9 @@ pub const Row = struct {
     /// Request types by hash: the type a request row names, `type: "<CID text of its module>"`, as
     /// stored (null: none). Its body is mapped by that module at entry (scheduler.zig typedAdmit).
     type: ?Value = null,
+    /// The door the row names, as written ("kernel.brc104", "kernel.signed", "<app>.<fn>"); null:
+    /// none (the default, `kernel.signed`).
+    door: ?[]const u8 = null,
     /// The row as stored (every field, the handler's settings included).
     value: Value,
 
@@ -79,6 +91,19 @@ pub const Row = struct {
         return r.kind == .read;
     }
 };
+
+/// The kernel app's doors a row may name (`kernel.<door>`, door.zig).
+pub const kernel_doors = [_][]const u8{ "brc104", "signed" };
+
+/// Whether `s` names a door: one of the kernel's (`kernel.brc104`, `kernel.signed`) or an app's
+/// function ("<app>.<fn>").
+pub fn isDoor(s: []const u8) bool {
+    if (std.mem.startsWith(u8, s, "kernel.")) {
+        for (kernel_doors) |x| if (std.mem.eql(u8, x, s["kernel.".len..])) return true;
+        return false;
+    }
+    return fnRef(s) != null;
+}
 
 pub fn isKernelOp(op: []const u8) bool {
     for (kernel_ops) |x| if (std.mem.eql(u8, x, op)) return true;
@@ -135,6 +160,7 @@ pub fn problem(a: std.mem.Allocator, v: Value) !?[]u8 {
         if (!isBox(name)) return try std.fmt.allocPrint(a, "name {s}: empty, or has a space or NUL", .{try json.quoted(a, name)});
         if (v.get("path") != null or v.get("prefix") != null) return try a.dupe(u8, "path, prefix: an event row is matched by its name");
         if (v.get("role") != null) return try a.dupe(u8, "role: an event row names none (an event has no principal)");
+        if (v.get("door") != null) return try a.dupe(u8, "door: an event row names none (an event has no principal)");
     } else {
         const path = Value.str(v.get("path")) orelse return try a.dupe(u8, "path: a request or read row names the path it takes");
         if (!isBox(path)) return try std.fmt.allocPrint(a, "path {s}: empty, or has a space or NUL", .{try json.quoted(a, path)});
@@ -142,6 +168,10 @@ pub fn problem(a: std.mem.Allocator, v: Value) !?[]u8 {
         if (v.get("prefix")) |p| if (p != .bool and p != .null) return try a.dupe(u8, "prefix: true or absent");
         const role = Value.str(v.get("role")) orelse return try a.dupe(u8, "role: every request and read row names its role (anyone, user, root or <app>.<role>): nothing is open by omission");
         if (!isRowRole(role)) return try std.fmt.allocPrint(a, "role {s}: anyone, user, root or <app>.<role>", .{try json.quoted(a, role)});
+        if (v.get("door")) |dv| if (dv != .null) {
+            const d = Value.str(dv) orelse return try a.dupe(u8, "door: \"kernel.brc104\", \"kernel.signed\" or \"<app>.<fn>\"");
+            if (!isDoor(d)) return try std.fmt.allocPrint(a, "door {s}: \"kernel.brc104\", \"kernel.signed\" or \"<app>.<fn>\"", .{try json.quoted(a, d)});
+        };
     }
     var n_checks: usize = 0;
     if (v.get("checks")) |cs| if (cs != .null) {
@@ -196,6 +226,7 @@ pub fn rowOf(v: Value) ?Row {
         .handler = h,
         .op = op,
         .type = if (v.get("type")) |t| (if (t == .null) null else t) else null,
+        .door = if (kind == .event) null else Value.str(v.get("door")),
         .value = v,
     };
 }
