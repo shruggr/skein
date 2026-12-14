@@ -7168,7 +7168,7 @@ test "the BEEF on the type mechanism: a kernel.beef row of the BEEF type written
     try testing.expectEqualStrings(chainlib.record.NOT_CANONICAL, r.refused.reason);
 }
 
-test "the BEEF on the type mechanism: a BEEF whose BUMP is of a block of two transactions — its pointer record links the sibling's hash, a block nobody holds — is admitted (the type's round trip over the blocks that are there), its handler handed the object, and the admitting step hydrated later from what the instance holds" {
+test "the BEEF on the type mechanism: a BEEF whose BUMP is of a block of two transactions — its pointer record links the sibling's hash, a block nobody holds — is admitted (the type's hydrate over the blocks that are there), its handler handed the object, and the admitting step hydrated later from what the instance holds" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -10538,7 +10538,7 @@ test "request types by hash: the fixture's manifest names each type by the CID o
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_][2][]const u8{ .{ "/typed/split", "split" }, .{ "/typed/lossy", "lossy" }, .{ "/typed/brc33", "brc33" } }) |x| {
+    for ([_][2][]const u8{ .{ "/typed/split", "split" }, .{ "/typed/brc33", "brc33" } }) |x| {
         try testing.expectEqualStrings(try cidm.format(a, try typedModule(a, x[1])), try typedRowType(a, x[0]));
     }
     const run = try Kern.fresh();
@@ -10549,15 +10549,15 @@ test "request types by hash: the fixture's manifest names each type by the CID o
     defer k.close();
     const rec = (try @import("on.zig").appRecord(a, k.store(), "typed")).?;
     const ts = rec.get("types").?;
-    try testing.expectEqual(@as(usize, 3), ts.array.len);
-    for ([_][]const u8{ "split", "lossy", "brc33" }, ts.array) |n, l| {
+    try testing.expectEqual(@as(usize, 2), ts.array.len);
+    for ([_][]const u8{ "split", "brc33" }, ts.array) |n, l| {
         const m = try typedModule(a, n);
         try testing.expectEqualSlices(u8, m, Value.cidOf(l).?);
         try testing.expect(try k.store().has(m));
     }
 }
 
-test "request types by hash: a typed row end to end — map, the round trip, the stored form, door.type; the check and the handler handed the object and ids; the handler's stateId of a handed id; a typed fact stated and read back hydrated with the kernel part's `types`; the admitting step read by an app hydrated" {
+test "request types by hash: a typed row end to end — map, hydrate, the stored form, door.type; the check and the handler handed the object and ids; the handler's stateId of a handed id; a typed fact stated and read back hydrated with the kernel part's `types`; the admitting step read by an app hydrated" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -10675,7 +10675,7 @@ fn admittedFactId(a: std.mem.Allocator, s: Store, tick: i128) ![]const u8 {
     return Value.cidOf(sr.array[0].get("id")).?;
 }
 
-test "request types by hash: the type's own refusal from map is answered as given; a check's refusal after it; a stored form that does not give the body back is the module's fault (500 ERR_CHECK naming the type); nothing written" {
+test "request types by hash: the type's own refusal from map is answered as given; a check's refusal after it; nothing written" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -10694,11 +10694,6 @@ test "request types by hash: the type's own refusal from map is answered as give
     const no = try k.enter(try reqIn(a, try plain(a, "/typed/split", "a,no"), 0, try stamp(a, 2)));
     try testing.expectEqual(@as(i128, 403), no.refused.status);
     try testing.expectEqualStrings("ERR_NO", no.refused.code.?);
-    const l = try k.enter(try reqIn(a, try plain(a, "/typed/lossy", "a,b"), 0, try stamp(a, 3)));
-    try testing.expectEqual(@as(i128, 500), l.refused.status);
-    try testing.expectEqualStrings("ERR_CHECK", l.refused.code.?);
-    const want = try std.fmt.allocPrint(a, "type {s}: the stored form does not give the body back", .{try cidm.format(a, try typedModule(a, "lossy"))});
-    try testing.expectEqualStrings(want, l.refused.reason);
     try testing.expectEqualSlices(u8, before, (try k.store().latestStep(a)).?.cid);
 }
 

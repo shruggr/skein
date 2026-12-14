@@ -11,11 +11,13 @@
 //!   {op: "hydrate", stored, blocks: [{cid, bytes}]}   → {bytes, object, ids: [<CID>]}
 //!
 //! Each run has its own meter (the instance's `callFuelLimit`, as a check's), never part of a step's
-//! recorded fuel. `admit` maps a body and checks that hydrating what it answered gives the body back
-//! byte for byte; `hydrate` resolves a stored form for a hand-out — the blocks it links read from the
+//! recorded fuel. `admit` maps a body and hydrates what it answered (the object and ids the checks
+//! are handed); `hydrate` resolves a stored form for a hand-out — the blocks it links read from the
 //! ones handed first, then the store. A stored form may link a hash that names no block the instance
 //! holds (a BUMP's sibling hash, a txid-only entry's transaction): such a link is not handed, and is
-//! no fault by itself. What the kernel checks is each block's hash against its CID and the round trip.
+//! no fault by itself. What the kernel checks is each block's hash against its CID. That a type gives
+//! back the bytes it mapped (lossless) is the type module's own test, not the kernel's: the bundles
+//! are packaged with the code they trust.
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
@@ -71,10 +73,10 @@ fn faultf(a: std.mem.Allocator, type_cid: []const u8, comptime f: []const u8, ar
     return std.fmt.allocPrint(a, "type {s}: {s}", .{ nameOf(a, type_cid), try std.fmt.allocPrint(a, f, args) });
 }
 
-/// MAP, then the round trip (`admit` of a request's body, a typed fact's bytes): the map's answer,
-/// each block's bytes hashed against its CID, then hydrate over the blocks the stored form links that
-/// are there (the map's, then the store's); the bytes it gives must be `body` byte for byte. `headers`: the request's (null: a typed fact's,
-/// none).
+/// MAP, then HYDRATE (`admit` of a request's body, a typed fact's bytes): the map's answer, each
+/// block's bytes hashed against its CID, then hydrate over the blocks the stored form links that are
+/// there (the map's, then the store's) for the object and its ids. `headers`: the request's (null: a
+/// typed fact's, none).
 pub fn admit(c: Ctx, a: std.mem.Allocator, type_cid: []const u8, body: []const u8, headers: ?Value) !Admitted {
     var in = cbor.MapBuilder.init(a);
     try in.put("op", cbor.string("map"));
@@ -105,7 +107,6 @@ pub fn admit(c: Ctx, a: std.mem.Allocator, type_cid: []const u8, body: []const u
         .fault => |f| return .{ .fault = f },
         .ok => |x| x,
     };
-    if (!std.mem.eql(u8, h.bytes, body)) return .{ .fault = try faultf(a, type_cid, "the stored form does not give the body back", .{}) };
     return .{ .ok = .{ .stored = stored, .blocks = blocks, .object = h.object, .ids = h.ids } };
 }
 

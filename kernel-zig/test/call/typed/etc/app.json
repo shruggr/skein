@@ -5,14 +5,13 @@
   "programs": {
     "typed": "bin/typed.wasm"
   },
-  "types": ["split", "lossy", "brc33"],
+  "types": ["split", "brc33"],
   "requires": [],
   "roles": {},
   "routes": [
-    { "kind": "request", "path": "/typed/split", "role": "anyone", "type": "bafkreihnqcia3n7w3bi5q2yx6brspvccqsyiw4ev2iy6at2ngysodgxhmm", "checks": ["typed.sees"], "handler": "typed.take" },
-    { "kind": "request", "path": "/typed/lossy", "role": "anyone", "type": "bafkreidqvvtjqkcquz2yr7rxfvusi6nvd74p273aauj7bn36timch4wzqq", "checks": ["typed.sees"], "handler": "typed.take" },
+    { "kind": "request", "path": "/typed/split", "role": "anyone", "type": "bafkreidt7o5f2mvygji4y5vxnrjmrpn6uf3uct4xaivrmkpqx2r7wali24", "checks": ["typed.sees"], "handler": "typed.take" },
     { "kind": "request", "path": "/typed/brc33", "role": "anyone", "type": "bafkreibpmiioc56a6kt47xfccxohntpweilp5bow3cadq63qnww7tkbkz4", "checks": ["typed.sees"], "handler": "typed.take" },
     { "kind": "request", "path": "/typed/plain", "role": "anyone", "checks": ["typed.plain"], "handler": "typed.plain" }
   ],
-  "description": "Request types by hash: rows that name types (two of the app's own, built with the SDK's types module, and the SDK's BRC-33 type), a check and a handler handed the type's object, a typed fact stated and read back; and a row that names none."
+  "description": "Request types by hash: rows that name types (one of the app's own, built with the SDK's types module, and the SDK's BRC-33 type), a check and a handler handed the type's object, a typed fact stated and read back; and a row that names none."
 }

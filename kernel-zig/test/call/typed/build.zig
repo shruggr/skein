@@ -1,10 +1,10 @@
 // The fixture app `typed` (kernel-zig/test/call/typed; request types by hash): an app whose rows name
-// types, written with the SDK, and two type modules of its own built outside the kernel with the SDK's
+// types, written with the SDK, and a type module of its own built outside the kernel with the SDK's
 // `types` module (a custom type needs no custom kernel), beside the SDK's BRC-33 type. Zig 0.16.0,
 // wasm32-wasi.
 //
-//   zig build bin   bin/typed.wasm (the app's program), bin/split.wasm and bin/lossy.wasm (its types,
-//                   ReleaseSafe: their bytes are their names), bin/brc33.wasm (the SDK's); committed.
+//   zig build bin   bin/typed.wasm (the app's program), bin/split.wasm (its type,
+//                   ReleaseSafe: its bytes are its name), bin/brc33.wasm (the SDK's); committed.
 //                   etc/app.json names each type by the CID text of its file (the kernel's test checks
 //                   them against the files).
 const std = @import("std");
@@ -19,7 +19,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "cid", .module = sdk.module("cid") },
     };
     const bin = b.addUpdateSourceFiles();
-    for ([_][]const u8{ "typed", "split", "lossy" }) |name| {
+    for ([_][]const u8{ "typed", "split" }) |name| {
         const exe = b.addExecutable(.{ .name = name, .root_module = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
             .target = wasi,

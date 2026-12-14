@@ -21,8 +21,8 @@
 //                                  in-VM callees only
 //   stateTyped(name, len, type, len, bytes, len, out, cap) → n   (request types by hash) a TYPED
 //                                  fact: `bytes` mapped by the type module `type` (its binary CID;
-//                                  types.zig) — map, each block's hash, hydrate, the bytes given back
-//                                  byte for byte, else -1 (the type's refusal or fault named) — its
+//                                  types.zig) — map, each block's hash, hydrate, else -1 (the
+//                                  type's refusal or fault named) — its
 //                                  blocks put, the stored form put and listed under `name` (as
 //                                  `state`'s), the IDs the object resolved handed to the step, the
 //                                  type recorded in the step's kernel part (`types: [{i, type}]`). A

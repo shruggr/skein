@@ -307,8 +307,8 @@ imports in `program.zig`):
   of the step's request or firing, the `id` of every row a `facts` lookup of this step answered (its
   in-VM callees' included, and the `ids` a typed request or a typed fact handed), or what this step
   stated — else the call fails and says why. `stateTyped(name, len, type, len, bytes, len, out, cap)`
-  states a typed fact: the bytes mapped by the type module `type` (its binary CID; `types.zig`), the
-  round trip checked, the blocks put, the stored form listed under the name and its type recorded in
+  states a typed fact: the bytes mapped by the type module `type` (its binary CID; `types.zig`), each
+  block's hash checked, the blocks put, the stored form listed under the name and its type recorded in
   the step's own part (`types: [{i, type}]`); it answers the stored form's ID, and a `facts` row of
   it hands the type's object as `record`, with `ids`. One content under many names is one block. `facts(query)` answers rows `{name, version: {tick, i}, record, id}`
   (the running step's own facts: `version: {i}`, "this step, place i": they have no tick until the

@@ -324,11 +324,11 @@ operations: `map` takes a body apart into a stored form and blocks, and `hydrate
 from them, with the body resolved (an **object**) and the IDs it resolved. On such a row:
 
 1. Before the checks, the kernel maps the request's body with the type. A body the type cannot map is
-   refused with the type's own status, code and description. Then it hydrates what `map` answered:
-   the bytes must be the body exactly, else the request is refused 500 `ERR_CHECK` naming the type
-   ("the stored form does not give the body back"), as for any other fault of the module. A stored
-   form may link a hash that names no block (a BUMP's sibling hash): such a link is not handed to
-   `hydrate`, and is no fault by itself.
+   refused with the type's own status, code and description. Then it hydrates what `map` answered,
+   for the object and its IDs. The kernel does not compare the bytes `hydrate` gives with the body:
+   that a type gives back what it mapped is the type module's own test (a bundle trusts the code it
+   is packaged with). A stored form may link a hash that names no block (a BUMP's sibling hash): such
+   a link is not handed to `hydrate`, and is no fault by itself.
 2. The stored request holds the stored form as its body; its blocks are stored with the admitting
    step, and the door names the type.
 3. The checks and the handler are handed the object as `body`, and `ids`. A step can state any of

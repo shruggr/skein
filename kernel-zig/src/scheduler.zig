@@ -745,11 +745,10 @@ pub const Runtime = struct {
 
     /// REQUEST TYPES BY HASH, at entry: the row names a type (`type: "<CID text>"`, its module's
     /// raw CID), and the request's body is MAPPED by that module (types.zig admit) — the type's own
-    /// refusal answered as given; then hydrating what it answered must give the body back byte for
-    /// byte. The package's body becomes the stored form, its blocks go with the admitting step
-    /// (door.blocks), and the object and ids are kept for the checks. A type that is not a CID, not
-    /// held, does not compile, answers no form, or whose stored form does not give the body back:
-    /// the module's fault, 500 ERR_CHECK naming the type. Null: mapped.
+    /// refusal answered as given; then what it answered is hydrated for the object and ids. The
+    /// package's body becomes the stored form, its blocks go with the admitting step (door.blocks),
+    /// and the object and ids are kept for the checks. A type that is not a CID, not held, does not
+    /// compile, or answers no form: the module's fault, 500 ERR_CHECK naming the type. Null: mapped.
     fn typedAdmit(rt: *Runtime, a: std.mem.Allocator, tv: Value, pkg: *Pkg) !?Refusal {
         const text = Value.str(tv) orelse return refusal(500, "ERR_CHECK", "the row's type is not a CID's text");
         const ty = cidm.parse(a, text) catch return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "type {s}: not a CID", .{text}));
@@ -3740,7 +3739,7 @@ pub const Runtime = struct {
 
     /// The `stateTyped` import (request types by hash): the TYPED fact `name` (under the stating
     /// app's name, as `state`'s) — `bytes` mapped by the type module `ty` (its CID; types.zig
-    /// admit): each block's hash checked, then hydrate must give `bytes` back byte for byte. The
+    /// admit): each block's hash checked, then hydrated for the IDs its object resolved. The
     /// blocks are put, the stored form put and listed under `name`, the IDs its object resolved
     /// handed to the step, and the step's kernel part records the type at the fact's position
     /// (`types`). A type's refusal or fault fails the import, naming it. → the stored form's ID.

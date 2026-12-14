@@ -24,7 +24,7 @@ const None = struct {};
 
 /// The type `split`'s name (bin/split.wasm's raw CID), as the program states a typed fact with it:
 /// the same text etc/app.json names, parsed.
-const split_text = "bafkreihnqcia3n7w3bi5q2yx6brspvccqsyiw4ev2iy6at2ngysodgxhmm";
+const split_text = "bafkreidt7o5f2mvygji4y5vxnrjmrpn6uf3uct4xaivrmkpqx2r7wali24";
 
 pub fn main() u8 {
     return sk.program(.{
