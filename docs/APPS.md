@@ -76,8 +76,9 @@ The fields. Any other field refuses the install. <!-- kernel-zig/src/boot_manife
   each one.
 - `calls`: optional `{<app>: [<name>, …] | "*"}`: the names under which this app asks to call another
   app's functions (§8). The image's install grants them.
-- `services`: optional, a list of kernel services the app needs: `"chain"` to hand BEEFs to the chain,
-  `"signer"` for the one app that signs (§9). The image's install grants them.
+- `services`: optional, a list of kernel services the app needs: `"chain"` for the one app that hands
+  the chain transactions, proofs and headers (the chain app, §10), `"signer"` for the one app that
+  signs (§9). The image's install grants them.
 
 ### Rows
 
@@ -584,24 +585,26 @@ instance's key: `check` is `"verified"`); what cannot be checked is recorded as 
 
 ## 10. The chain
 
-An app that hands transactions to the chain asks for the service in its manifest:
-`"services": ["chain"]`. Then:
+The chain is reached through the CHAIN APP (app name `chain`, repo skein-chain), installed before the
+apps that use it. It alone holds the kernel service `chain`. An app follows a transaction one of two
+ways:
 
-- The chain takes a BEEF as the **BEEF object** (the SDK's `chain.record.Object`): `Object.fromWire(a,
-  bytes)` makes one from a BEEF's bytes, or gives the BEEF type's refusal; `o.wire(a)` gives the bytes
-  back ([CHAIN.md](CHAIN.md)).
-- `c.submit(object)` in a step, a check or a call: `.pass = {txid, version, status}` or `.refused`.
-  What the chain would record lands with the step (a check's: with the admitting step), or not at all.
-- Or name the kernel's check `kernel.beef` in a request row's `checks`. The row names the BEEF type
+- name the chain app's check `chain.beef` in a request row's `checks`. The row names the BEEF type
   (`"type"`: the CID of the SDK's `beef.wasm`, which the app carries in `types`): the body is mapped
   by it at entry, and the checks after it and the handler get `body` as the BEEF object
   (`sk.CheckInputOf(sk.Value)`, `sk.ArrivalOf(sk.Value)`; read it with `chain.record.Object.decode`).
-  Its entry in `passed` is the chain's pass: `sk.Passed.of(req.passed[i])` gives
-  `{txid, version, status}`.
+  Its entry in `passed` is the chain's pass: `sk.Passed.of(req.passed[i])` gives `{txid}` (32 bytes,
+  internal order). A refusal from the chain is the request's refusal.
+- or, from a step, call the chain app's function `chain.follow` (the app's manifest `calls`:
+  `{"chain": ["follow"]}`) with `{beef: <the BEEF object>}`: `{pass: {txid}}` or `{refused}`. What the
+  chain would record lands with the step, or not at all.
 <!-- kernel-zig/test/call/beefsdk (an SDK app on such a row); kernel-zig/test/call/txstatus;
 skein-sdk lib/thread.zig Passed.of, chain/src/record.zig Object -->
-- After a pass, the instance follows the transaction: `kernel/chain/tx/<txid hex>` is stated now and
-  again for each later status. `sk.on("kernel/chain/tx/<txid hex>", "<class>")` starts a thread on each.
+- After a pass, the instance follows the transaction: the chain app states `chain/tx/<txid hex>`
+  (display order), the BEEF typed. The chain app restates it when a proof arrives (the BEEF with its
+  BUMP), when that proof goes stale, or zeros when the transaction is rejected; and states
+  `chain/spend/<txid hex>.<vout>` when a spend of an output is proven.
+  `sk.on("chain/tx/<txid hex>", "<class>")` starts a thread on each version.
 
 [CHAIN.md](CHAIN.md) has the details.
 

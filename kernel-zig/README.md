@@ -9,13 +9,13 @@ An instance runs the kernel it names, `kernel/code` (below), not the host's: the
 added to an image that carries none. Its unit tests run natively, programs on wasmtime's C API,
 stores in memory.
 
-**skein next (store format 34).** An
+**skein next (store format 37).** An
 instance is its steps, a store, a route table with roles, and programs. An arrival earns its
 admitting step in one of two ways: its SENDER is proven (a signed request: `brc104` or `signed`,
-door.zig) or its CONTENT is proven (its row's checks: the kernel's `kernel.beef`, which asks the
+door.zig) or its CONTENT is proven (its row's checks: the chain app's `chain.beef`, which asks the
 host's chain; a proof check). ONE KERNEL CALL (plan-ka-stage5): `skein_enter(store, {arrival,
 time})` — the arrival a request `{request: {record, base}}`, a due call `{due: <thread>}`, an answer
-`{answer: {from: "chain" | "sub", name, body}}` (the chain's status for a followed transaction; a
+`{answer: {from: "sub", name, body}}` (a
 delivery of a subscribed fact: from an instance the fact itself, body `{route, version, record}`,
 passed in AS A REQUEST TO `route` (a request row): after bookkeeping that proves nothing (the route
 subscribed, 403; the version newer than the one it took, 409) it meets the door a request meets — a
@@ -58,7 +58,7 @@ first step, `kernel/thread/<T>` at place 0 — scheduler.zig carriedOf).
 `kernel/thread/<T>` row's at place 0, is the step's contract `{tick, parent?, thread, at, fuel,
 arrival, facts, ended, client?}` — its arrival as its handler was handed it (a request `{method, path,
 query, headers, body, sender?, id}`: the path rebased by the door's base, a typed row's body the
-type's object (a kernel.beef row's the BEEF object), the sender the door proved; a delivery `{name, record, sender?, id}`; the status or
+type's object (a chain.beef row's the BEEF object), the sender the door proved; a delivery `{name, record, sender?, id}`; the
 image record; a continuation's `{outcomes}`), `client` the answer read by its link; the door's
 `passed` and the kernel part are not handed. A `kernel/thread/<T>` row at a place > 0 (a marker) is T's
 opening, its firing's record read by its link. The same view is a firing's record when an `on` hears a
@@ -92,39 +92,26 @@ makes the call again, with the same time, until written. A due call that fails w
 thread stays due and the call is made again.
 
 THE CHAIN is part of the host interface: the kernel asks it through one host function,
-`chain.check` — `{beef: <the BEEF object>}` for a route's `kernel.beef`, `{reject}` for
-`kernel.reject` — and gets
-`{pass}` or `{refused}`; the chain module runs in the host, as its own wasm, and the host keeps the
-chain's HALF (the records it would write, the versions it read) with the call and adds it to that
-call's write, only that one (a version it read that changed refuses the write). A `kernel.beef`
-row names the BEEF type (the SDK's `beef.wasm`; a row that names none: 500 ERR_CHECK): the type's
-map stores the BEEF's envelope where the body was, with the pointer record, the transactions and the
-BUMPs' merkle nodes as blocks; kernel.beef hands the chain the request's BEEF object and only
-verifies and follows; a check after it and the handler are handed the BEEF object (the type's
-hydrate, rebuilt from the blocks the instance keeps; a hydrate that fails while a linked block is
-not held: the host's fault, nothing
-written), and kernel.beef's `passed` entry is the chain's pass `{txid, version, status}`. That step states the
-FOLLOW FACT `kernel/chain/tx/<txid hex>` `{txid, version, status}` when the instance does not follow
-the transaction yet. The host's chain status service hands each follower the chain's status as the
-arrival `{answer: {from: "chain", name, body}}`: the kernel verifies its proof itself
-(`chain_status.zig`: mined, lost, an output spent; else the chain's word), takes it only when newer
-than what the fact holds, and builds ONE step, `kernel.chain`, stating the fact's next version
-`{txid, version, status, outputs?, last}` — `last` the link to the chain's status record, which the step
-keeps with what it links (the transaction, the proof record and nodes, the header record and header:
-each block once by CID, the chain area's own CIDs; never the answer whole) — and an app hears it with `on`. A PROGRAM hands the chain a
-BEEF object itself with the import `submit` (plan-ka-chain 8) — the same one host function, the same input
-as `kernel.beef`; its app holds the `chain` service — from a step, a check and their in-VM callees,
-any number per step: it gets `{pass: {txid, version, status}}` or the chain's `{refused}`. A later
-submit is checked over the call's earlier halves (the host's pending read) and the host joins them
-into one: in a step the half rides the step's write and the step states the follow fact; in a check
-it rides the admitting write, which states the follow facts of what the checks submitted. A step
-that made chain calls and ends failed has the host drop the half (`chain.drop`): a failed step lands
-nothing, in the chain neither. A read row gets the import's read-only error. A chain fault (no
-chain, the module failed) is the host's: the due call fails, nothing written, or the request is 500
-ERR_CHECK.
+`chain.check`, for the one app holding the `chain` service (the chain app, skein-chain): `{beef: <the
+BEEF object>}` → pass `{txid}`; `{proof: {txid, bump}}` → pass `{txid, height}` only for a proof on our
+best chain; `{header}` → pass `{height}` only for our best chain's header — or the chain's `{refused}`.
+The chain module runs in the host, as its own wasm, and the host keeps the chain's HALF (the records
+it would write, the versions it read) with the call and adds it to that call's write, only that one
+(a version it read that changed refuses the write). A PROGRAM asks with the import `submit`, from a
+step, a check and their in-VM callees, any number per step; a later submit is checked over the call's
+earlier halves. A check's `{beef}` pass makes the admitting step state the FOLLOW FACT
+`<app>/tx/<txid hex>` (display order) — the request's stored body, typed with the row's type — when
+the instance does not follow it yet: the chain app's check `chain.beef` states `chain/tx/<txid>`. A
+step's submit states nothing; the chain app's call function `chain.follow` states the same fact with
+`stateTyped`. The host brings the chain's news (a proof, a stale proof, a proven spend, a rejection)
+as requests to the chain app's rows (`/chain/proof/`, `/chain/stale/`, `/chain/spend/`,
+`/chain/rejected/`); the kernel holds no chain status of its own. A step that made chain calls and
+ends failed has the host drop the half (`chain.drop`): a failed step lands nothing, in the chain
+neither. A read row gets the import's read-only error. A chain fault (no chain, the module failed) is
+the host's: the due call fails, nothing written, or the request is 500 ERR_CHECK.
 
 The row's handler runs directly — an app's class (the request's thread) or a kernel operation
-(objects, head, route, grant, claim, session, fuel; reject only in the chain instance) that returns
+(objects, head, route, grant, claim, session, fuel) that returns
 data. `kernel.session` is the BRC-104 handshake (`POST /.well-known/auth`, role anyone; auth.zig
 initialRequestOf, initialResponse): checked in the admitting call, answered by one step that asks the
 wallet for the signature, states `kernel/session/<hex>` `{nonce, peer, peer_nonce}` (nonce: SHA-384 of
@@ -398,7 +385,6 @@ text on every host.
 | `door.zig`, `authfetch.zig`, `signer.zig` | a request's signature by scheme (brc104, signed), BRC-104's request framing, the kernel's own key questions |
 | `heads.zig`, `on.zig`, `programs.zig` | heads as facts and the install rule (`kernel/code`); subscriptions; program records |
 | `boot_rules.zig`, `boot_manifest.zig`, `boot_json.zig` | the install rules the `{image}` call runs: an image's files and its apps' manifests checked, the image record built |
-| `chain_status.zig` | the kernel's check of a chain status answer and the follow fact's content |
 | `chain_module.zig`, `chain_methods.zig` | the chain module the host runs (`zig build chain`) and its methods |
 | `auth_module.zig`, `auth.zig` | the BRC-103/104 module (`zig build auth`) and its logic |
 | `signer_module.zig`, `signer_ops.zig` | skein's signer, the instance's wallet the host runs (`zig build signer`) |

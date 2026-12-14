@@ -30,7 +30,8 @@ and does not read these stores.
 
 Built and tested: the wasm kernel and its one call; steps and the route table as facts; the native Go
 host with the host instance and the chain instance; unsigned, BRC-104 and `signed` requests; the chain
-(submit, `kernel.beef`, statuses with proofs, a BEEF and a status kept taken apart); `on` within an
+(submit; the chain app with its check `chain.beef`, its function `chain.follow`, and the host's
+proofs, stale proofs, spends and rejections brought to its rows; a BEEF kept taken apart); `on` within an
 instance; subscriptions between instances, whose delivery carries the fact and meets the request door;
 the signer app and the onboard app.
 
@@ -41,14 +42,13 @@ Not built, or open:
   client sends the identical request again.
 - No tool builds an app's records for installing it into a running instance; apps are installed from
   an image when an instance is made.
-- An app cannot today get a followed transaction's status transaction or proof as bytes (CHAIN.md).
 - Allowed today; open: an app may look up the kernel's facts (`kernel/…`) and other apps' facts of its
   instance, and `on` a `kernel/…` name.
 
 Unsettled (built, subject to change):
 
 - `chain` as a source for `facts` and for subscriptions;
-- the chain instance and `kernel.reject`;
+- the chain instance and its rejection statement `chain/rejected/<txid>`;
 - a host service's answer as an arrival for a waiting thread: `srv` has no answer today;
 - attestations between instances;
 - that the gohost package `pool` ties the general wiring (the services `due`, `follow`,

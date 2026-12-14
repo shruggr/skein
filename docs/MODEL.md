@@ -30,7 +30,7 @@ in, what it counted and what it settled:
 
 - `at`: the time of the call that made the step (ms);
 - `arrival`: the step's own arrival — a link to the block it arrived as (the request record, a
-  delivery's package, the chain's status record, the image record), the due call's "continue now", or
+  delivery's package, the image record), the due call's "continue now", or
   the ending steps of the threads it waited for;
 - `fuel`: the fuel its code used, counted by the method the instance states (`kernel/fuel`);
 - `thread`, the `facts` it stated, whether it `ended` its thread, the answer it gave a request's
@@ -88,8 +88,8 @@ thing that arrives. One call is one **arrival** and builds **at most one step**.
 - **a request**: an HTTP request (or a request record handed in by a host service);
 - **a due thread**: a thread that has something to do next (its handler step, a launched thread's
   first step, a waiter whose threads have ended);
-- **an answer**: a followed transaction's new status from the chain, or a delivered fact of another
-  instance the instance subscribed to;
+- **an answer**: a delivered fact of another instance the instance subscribed to (the chain's news
+  arrives as requests to the chain app's rows, CHAIN.md);
 - **an image**: the files an instance is made from (its first step).
 
 The call returns one of two things:
@@ -153,8 +153,8 @@ go with the admitting step. Wherever the request is handed out (the checks, the 
 by an app) the kernel hydrates it with the door's type: the body handed is the object, with `ids`
 beside it. A step states a **typed fact** the same way (`stateTyped`): the stored form is the fact's
 content, the step's own part names its type, and a read of the fact, or a firing of it in the
-instance, hands the object. A BEEF is one such type: a `kernel.beef` row names the BEEF type, and the
-chain takes the BEEF object ([CHAIN.md](CHAIN.md)). The signature
+instance, hands the object. A BEEF is one such type: a row naming the chain app's check `chain.beef` names the BEEF
+type, and the chain takes the BEEF object ([CHAIN.md](CHAIN.md)). The signature
 of a signed request covers the body as sent: re-checking it means hydrating first. A type module runs
 like a check, on its own fuel, with no import but its input; none of it counts in a step's `fuel`.
 The kernel holds no list of types; a row with no type, and a fact stated with `state` or `stateId`,
@@ -216,8 +216,8 @@ Each thing lives under its own name, and the kernel is what crosses between name
 - names under `kernel/` are stated only by the kernel;
 - an app writes files only under its own heads (`<app>/<head>/…`); the app's installed tree,
   `<app>/app`, is never writable by a program;
-- what reaches an instance from outside comes through a door: a request, a chain status, a delivered
-  fact.
+- what reaches an instance from outside comes through a door: a request (the chain's news among them),
+  a delivered fact.
 
 Reading is wider today: an app may look up any fact of its own instance, the kernel's and other apps'
 included, and read any head's files. What an app should be able to see is an open question (see the
@@ -270,7 +270,8 @@ Fixed, asked mid-call and answered before the call goes on:
 - **storage**: read facts and blocks; one write at the end;
 - **the wallet**: the seven ProtoWallet methods (BRC-100) for the instance's key, through a signing
   thread; the key never enters the kernel;
-- **the chain**: check a BEEF object and work out what it would record; statuses come back as arrivals;
+- **the chain**: check a BEEF object, a proof or a header and work out what it would record (asked by
+  the chain app only); the chain's news comes back as requests to the chain app's rows;
 - **run code**: compile and run an app's module, counting its fuel.
 
 By name, **host services**: the kernel states a fact `kernel/srv/<service>/<path>`; a host that has that

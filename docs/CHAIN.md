@@ -1,125 +1,136 @@
 # The chain
 
 The chain is part of the host interface. The host holds the chain's data (headers, transactions,
-proofs) and runs the chain's rules as a wasm module. An instance never reads the chain: it hands a BEEF
-to the chain and gets an answer, and later statuses arrive with their proof. This file describes the
-interface from an app's side and from the host's.
+proofs) and runs the chain's rules as a wasm module, the chain module. An instance never reads the chain
+area's records directly for its own state: it hands the chain a transaction (a BEEF), a proof or a
+header and gets an answer. What an instance follows is the CHAIN APP's: an ordinary app (app name
+`chain`, repo skein-chain) installed in every instance that follows transactions. This file describes
+the interface from an app's side and from the host's.
 
 Terms used here: a **BEEF** is a transaction with its ancestry and merkle proofs (BRC-62, BRC-95,
 BRC-96, BRC-233 forms); a **BUMP** is a merkle path (BRC-74).
 
 ## The one host function
 
-The kernel asks the chain through one host function, `chain.check`:
+The kernel asks the chain through one host function, `chain.check`, with one of three submissions:
 
-- `{beef}`: check this BEEF object and work out what the chain would record for it;
-- `{reject}`: the chain instance's rejection (below).
+- `{beef: <BEEF object>}`: check this transaction (SPV against our headers, and its scripts) and work
+  out what the chain would record for it. Pass `{txid}`.
+- `{proof: {txid, bump: <BUMP object>}}`: check this proof of a transaction the chain holds. Pass
+  `{txid, height}` only for a proof the chain holds proven on our best chain.
+- `{header: <80 bytes>}`: check this header. Pass `{height}` only when it is our best chain's header at
+  that height.
 
 The answer is `{pass}` or `{refused}`. With a pass, the host also keeps the chain's **half** with the
 call: the chain records it would write and the chain versions it read. The chain writes nothing and
 reserves nothing when it answers. The half is written **with the step of the call that asked**, in the
-same write, or not at all. If another instance spent one of the inputs first, a version the half read
-has changed: the write is refused and the call runs again, and this time the chain answers with what
-it now holds.
-<!-- kernel-zig/README.md:68-88; gohost/kernel/kernel.go Peers.ChainCheck -->
+same write, or not at all. If another write changed a version the half read, the write is refused and
+the call runs again, and this time the chain answers with what it now holds.
+<!-- kernel-zig/src/scheduler.zig chainOne, cSubmit, hSubmit; gohost/chain/service.go Check -->
 
-Submitting is following. The step that carries a passed BEEF states the **follow fact**
-`kernel/chain/tx/<txid hex>` (display order) when the instance does not follow that transaction yet.
-Several instances may follow one transaction.
+The chain refuses a BEEF with two spends of one output (`ERR_CONFLICT`), and a BEEF any unproven
+transaction of which (held already or new) spends an output whose proven spender it holds
+(`ERR_SPENT`). Two BEEFs spending one output that neither proves both land: the chain records
+both and the one that is mined decides.
 
-## From an app
+## The chain's facts
 
-An app that hands BEEFs to the chain holds the kernel service `chain`: its manifest says
-`"services": ["chain"]` and root approves it at install (the image's install does this).
-<!-- kernel-zig/src/grants.zig services_known; kernel-zig/test/call/txstatus/etc/app.json -->
+The chain module states these facts in the chain area (never an instance's); each value is a CID, and
+every version is kept:
 
-### The BEEF object
+| fact | value |
+|---|---|
+| `chain/header/hash/<hash>`, `chain/header/root/<root>` | the header's block (`bitcoin-block`) |
+| `chain/header/height/<n>` | our best chain's header there; the `bitcoin-block` zero hash above a shorter branch's tip |
+| `chain/tip` | the record `{height, hash}` |
+| `chain/proof/root/<root>/<txid>` | the BUMP record of a well-formed path covering a held transaction, under its own root |
+| `chain/proof/tx/<txid>` | the BUMP record proving it on our best chain; the `dag-cbor` zero hash when that proof went stale |
+| `chain/spend/<txid>.<vout>` | the proven spender (`bitcoin-tx` CID); the `bitcoin-tx` zero hash when its proof went stale |
 
-The chain takes a BEEF as an object, never as bytes. The **BEEF object** is the BEEF with its pieces
-resolved: `{form, txid, version, txs, marks, bumps: [{height, levels}], subject?, vout?}`, `txs` each
-transaction's bytes (a txid-only entry stays a link). It is defined once, in the SDK's `chain`
-package (`chain.record.Object`): `Object.fromWire(a, bytes)` makes it from a BEEF's bytes (or gives the
-BEEF type's refusal), `o.wire(a)` gives the bytes back, `o.parse(a)` the parsed BEEF, `o.txid(a)`.
-<!-- skein-sdk chain/src/record.zig Object, objectOf, wireOfObject, parseObject -->
+A ZERO HASH is a codec's CID with an all-zero digest: "nothing is there now". A transaction is a
+`bitcoin-tx` block, never a fact. A proof is recorded under its own root whatever our headers say;
+`chain/proof/tx` and the spends it proves are stated when that root is our best chain's, at once or by
+the headers that make it so. A reorg restates the replaced heights and zeroes the proofs and spends
+proven only under a replaced root. A proof recorded while a header write is being made (between its
+reads and its write) is stated by that write's FOLLOW-ON: the host keeps a note with the header write
+(the roots it replaced and took) and, once it has landed, reads the proofs under those roots again and
+states what the header write states for them, deleting the note in the same write; a follow-on that
+fails stays owed and is written before the next header write, or at the next start.
+<!-- skein-sdk chain/src/facts.zig, chain/src/module.zig; gohost/chain/facts.go -->
 
-### The BEEF type
+## The chain app
 
-The BEEF is one of the request types by hash (MODEL.md): the SDK builds the type module `beef.wasm`
-(`zig build beef`; its name, the CID, as the module `beef_name`). Its `map` takes a body's bytes apart:
-the envelope `{beef, txid, …}` as the request's stored body, and as blocks the pointer record, each
-transaction once and the merkle nodes of every BUMP. It refuses bytes that are no BEEF
-(`400 ERR_BEEF`, "not a BEEF: …") and bytes that are not the BEEF's canonical writing. Its `hydrate`
-gives back the bytes as sent, the BEEF object, and the pointer record's ID. An app that takes BEEFs
-carries `bin/beef.wasm` and names it in its manifest's `types`.
+The chain app is the only holder of the kernel service `chain` in an image (its manifest asks
+`"services": ["chain"]`; the image's install grants it). Every other app reaches the chain through it.
+Its facts in a following instance:
 
-The pointer record states what the bytes state: the BEEF's version and form, its entries, and each
-BUMP's height, root and levels. It states nothing the chain decides; which transactions a BUMP proves
-is worked out by the chain under its own root check and stated as the chain's proof facts.
-<!-- skein-sdk types/beef/beef.zig; chain/src/record.zig take, storedOf, pointerRecord -->
+- `chain/tx/<txid hex>` (display order): the instance follows the transaction. Its value is a BEEF of
+  the transaction, typed with the BEEF type, or the `dag-cbor` zero hash (rejected, or the proof its
+  first statement carried went stale).
+- `chain/spend/<txid hex>.<vout>`: the proven transaction spending that output, its `bitcoin-tx` ID;
+  its zero hash when that spender's proof went stale.
+
+### Following a transaction
+
+ONE piece of the chain app hands a BEEF to the chain, two ways:
+
+- as a route CHECK, `chain.beef`: another app's request row names it among its checks. The row names
+  the BEEF type (`"type": "<beef.wasm's CID>"`); a row that names no type is a wiring fault (`500
+  ERR_CHECK`, "the row names no type"). On a pass, the ADMITTING step states `chain/tx/<txid>` — the
+  request's stored body, typed BEEF — when the instance does not follow it yet. The checks after it and
+  the handler get the BEEF object as `body`, and `passed` holds the chain's pass `{txid}`.
+- as a CALL FUNCTION, `chain.follow` (interface `chain/1`), from another app's step: `call("chain.follow",
+  {beef: <BEEF object>})` answers `{pass: {txid}}` or `{refused}`, and on a pass the call states
+  `chain/tx/<txid>`, the object typed BEEF, when not followed yet. The chain's half rides the step's
+  write; a step that fails lands nothing, in the chain neither.
+
+Either way the fact is the same: same name, same typed content. An app hears it like any fact:
+`on("chain/tx/<txid hex>", "<class>")` starts a thread of that class on each later version; `facts`
+hands a typed statement as the BEEF object and a zero hash as no record.
+
+### The chain's messages
+
+The host brings the chain's news to each follower as requests to the chain app's four prefix rows. Each
+path may carry an optional version part, `/<v>`, which the chain app does not read:
+
+| row | role, type, check → handler | what the handler states |
+|---|---|---|
+| `POST /chain/proof/<txid>[/<v>]` | anyone, BUMP type, `chain.proof` → `chain.proven` | `chain/tx/<txid>` = the transaction's BEEF with this BUMP (its bytes from the first statement) |
+| `POST /chain/stale/<txid>[/<v>]` | anyone, header type, `chain.stale` → `chain.unproven` | `chain/tx/<txid>` restated: ZEROS when its first statement already carried the now stale proof, else the first statement again; each `chain/spend/…` whose spender's proof went stale, zeros |
+| `POST /chain/spend/<txid>.<vout>[/<v>]` | anyone, BEEF type, `chain.spend` → `chain.spent` | `chain/spend/<txid>.<vout>` = the spender's ID (the check refuses `422` a subject that does not spend that output) |
+| `POST /chain/rejected/<txid>` | `chain.status`, no check → `chain.rejected` | `chain/tx/<txid>` = zeros, unless it holds a BEEF carrying the transaction's BUMP, or zeros already |
+
+Each check submits to the chain itself (the proof, the header, the spender's proof), so nothing the
+host says is trusted. A message for a transaction the instance does not follow states nothing; the
+request still lands as a step. A later proof restores a zeroed fact.
+<!-- skein-chain src/main.zig, etc/app.json -->
 
 ### `submit`
 
-`submit(object)` is the SDK call (`s.submit`, `c.submit` on a `Step`, `Check` or `Call`); `object` is
-a BEEF object (`chain.record.Object`, or its value). It answers:
+`submit(input)` is the SDK call (`s.submit`, `c.submit` on a `Step`, `Check` or `Call`); `input` is
+`.{ .beef = <object> }`, `.{ .proof = .{ .txid, .bump } }` or `.{ .header = <80 bytes> }`. It answers
+`.pass` (`sk.Passed` `{txid?, height?}`) or `.refused`, the chain's refusal as it is (`{status, code?,
+reason}`: `ERR_BEEF`, `ERR_PROOF`, `ERR_HEADER`, `ERR_CONFLICT`, …). Only an app holding the `chain`
+service may submit — the chain app. A step's submit states nothing; a check's `{beef}` pass is the
+follow above. A later submission in the same call is checked over the call's earlier halves. A read row
+cannot submit.
+<!-- skein-sdk lib/thread.zig Submission, Passed -->
 
-- `.pass`: `{txid, version, status}`, the transaction's txid (32 bytes), the version of the chain's
-  record for it and its status word after the BEEF (`pending`, `mined`, …); or
-- `.refused`: the chain's refusal as it is, `{status, code?, reason}` (for example `ERR_SPENT`,
-  `ERR_HELD`, `ERR_BEEF`).
+## The types
 
-A step, a check and the functions they call in-VM may submit any number of times. A later BEEF in the
-same call is checked over the call's earlier halves, so it may spend what an earlier one carried. From
-a step, the half rides that step's write; from a check, it rides the admitting step's write. A step that
-submits and then fails lands nothing, in the chain neither. A read row cannot submit.
-<!-- skein-sdk lib/thread.zig Step.submit, objectBytes; kernel-zig/test/call/txstatus /txstatus/make -->
+The BEEF, the BUMP and the header are request types by hash (MODEL.md), built by the SDK (`zig build
+beef`, `bump`, `header`) and carried in the chain app's `bin/`:
 
-### `kernel.beef` as a row's check
-
-A request row may name the kernel's own check `kernel.beef` among its checks. The row names the BEEF
-type (`"type": "<beef.wasm's CID>"`): the type maps the body at entry, so a body that is no BEEF is
-refused there, before any check. `kernel.beef` hands the chain the request's BEEF object, exactly as
-`submit` does. One BEEF per request. A refusal from the chain is the request's refusal. Wiring faults
-(the row names no type, the row's app does not hold `chain`, the host has no chain) are
-`500 ERR_CHECK`.
-
-When it passes, the checks after it and the handler get `body` = the BEEF object (the type's
-hydrate), its `ids` the pointer record's. Read it with `chain.record.Object`: `o.wire(a)` is the BEEF
-exactly as sent. Its entry in `passed` is the chain's pass: `sk.Passed.of(req.passed[i])` gives
-`{txid, version, status}`, as `submit` answers.
-
-The instance keeps the BEEF taken apart, never whole: each transaction once, by its txid; the merkle
-nodes its BUMPs reveal, each once; and the pointer record that links them. The object the checks and
-the handler get is rebuilt from those pieces each time; nothing is stored again for it. The chain,
-given the object, arrives at the same pieces as the type's map.
-<!-- kernel-zig/src/scheduler.zig chainCheck, checkArg; kernel-zig/test/call/beefsdk (a check and a
-handler written with the SDK) -->
-
-### Hearing statuses
-
-Every change of a followed transaction's status arrives at the instance with its proof. The kernel
-checks it itself: a `mined` status against its BUMP and header, a `lost` status against the winning
-transaction's proof, an output spent against the spender. What no proof can say (`rejected`, a reorg
-sending it back to `pending`, an output's spend rolled back) is the chain's word. A status is taken only
-when it is newer than what the follow fact holds; it becomes one step, `kernel.chain`, that states the
-follow fact's next version:
-
-```
-kernel/chain/tx/<txid hex>  {txid, version, status, outputs?: {"<vout>": {state, version, by?}}, last?}
-```
-
-An app hears it like any fact: `on("kernel/chain/tx/<txid hex>", "<class>")` starts a thread of that
-class on each later version. Or it looks the fact up with `facts`.
-
-The instance keeps a status as links, not as the answer it arrived in. Each piece is kept once, under
-the chain area's own CIDs: the transaction, the chain's status record and what that record links (for
-`mined`: the proof record, the merkle nodes, the header record and the header; a spender when the
-record names one). The follow fact's `last` links the chain's status record: an ID the app may pass
-back, not open. An app cannot today get a status's transaction or proof as bytes.
-<!-- kernel-zig/src/chain_status.zig:1-26, :272; gohost/chain/status/status.go:1-30 -->
-
-The statuses the chain gives a transaction are `pending`, `mined`, `lost` and `rejected`; an output is
-`spent` or `rolledBack`. These are the chain's own facts (`chain/tx/<txid>`, `chain/output/<txid>.<vout>`,
-names in skein-sdk `chain/src/facts.zig:1-30`), held by the host, not by the instance.
+- the **BEEF type** maps a body's bytes into the envelope `{form, beef, txid, subject?}` (the request's
+  stored body) and blocks: the pointer record, each transaction once, the merkle nodes of every BUMP. It
+  refuses bytes that are no BEEF, or not its canonical writing (`400 ERR_BEEF`). Its `hydrate` gives the
+  **BEEF object** `{form, txid, version, txs, marks, bumps, subject?, vout?}` and as `ids` the pointer
+  record and each transaction's ID. The object is defined once, in the SDK's `chain` package
+  (`chain.record.Object`: `fromWire`, `wire`, `parse`, `txid`).
+- the **BUMP type** maps a BRC-74 path into its BUMP record and nodes (`400 ERR_PROOF` for a path that
+  is none);
+- the **header type** maps the 80 bytes (`400 ERR_HEADER` for anything else).
+<!-- skein-sdk types/beef, types/bump, types/header; chain/src/record.zig -->
 
 ## Proofs as blocks
 
@@ -127,38 +138,56 @@ The chain keeps merkle proofs as content-addressed blocks: a node is 64 bytes, l
 `bitcoin-tx` block whose CID is its merkle hash. A block's tree is sparse: only the nodes some proof
 needs. A BUMP is taken apart into nodes (refused if it disagrees with a node already held); two proofs in
 one block share their nodes; a transaction's proof is rebuilt by walking down from the root by its
-position. The fact `chain/proof/<root>/<txid>` `{offset, depth, root}` says where a transaction sits
-under a root. A BUMP whose root is not our header's at that height is refused.
-<!-- skein-sdk chain/src/merkle.zig, chain/src/read.zig:187-205, chain/src/facts.zig:27, chain/src/module.zig:940 -->
+position (the module's read `bump`).
+<!-- skein-sdk chain/src/merkle.zig, chain/src/read.zig -->
 
 ## From the host
 
 - **The network.** A new home names its network once (`skein run -network main | test | regtest`): the
   chain writes that network's block 0 as its first header, and from then on the chain's block 0 says
   the home's network.
-- **Headers.** `-headers <url>` follows a chaintracks service for new headers. Without it, the chain
-  knows only what it was given.
-- **Broadcasting.** `-arc <url>` with `-arc-events <url>` sends every transaction the chain holds
-  unproven to an ARC / Arcade broadcaster and reads its status stream. Without them, nothing is sent.
+- **Headers.** `-headers <url>` follows a chaintracks service for new headers, taken by the chain
+  directly (`chain.Service.TakeHeaders`). Without it, the chain knows only what it was given.
+- **Broadcasting.** `-arc <url>` with `-arc-events <url>`: the broadcaster (`gohost/broadcast`) is told
+  every instance's follow fact; a transaction the chain holds unproven, and each unproven ancestor it
+  holds, is posted to an ARC / Arcade broadcaster, whose status stream it reads. A merkle path is
+  offered to the chain directly (`OfferProof`); the chain's `chain/proof/tx/<txid>` settles the row.
 - **The chain module.** `gohost/chainwasm` is the committed build of the chain module
   (`kernel-zig/src/chain_module.zig` over skein-sdk `chain`); `gohost/chain` runs it, keeps the header
   memory and writes the chain's records with the step that carries them.
-- **The status service.** `gohost/chain/status` delivers each followed transaction's status to each
-  follower as the arrival `{answer: {from: "chain", name: "kernel/chain/tx/<txid hex>", body}}`. It
-  hands the chain's latest version; the kernel refuses one that is not newer (`409 ERR_NOT_NEWER`), so a
-  delivery too many costs one refused call.
-<!-- gohost/host/host.go:52-62; gohost/hostflags/hostflags.go:81-115; gohost/chain/status/status.go:1-30 -->
+- **The chain-status service.** `gohost/chain/status` is told the chain's saves and brings each message
+  to the instances concerned (`store.Engine.Holders`): a proof (`chain/proof/tx/<txid>` stated) to the
+  transaction's followers, its body the BUMP; a stale proof (a `chain/header/height/<n>` replaced: each
+  transaction proven under the old root) to its followers and the holders of a spend of one of its
+  inputs, its body the header now best there; a spend (`chain/spend/<txid>.<vout>` stated) to the
+  followers of txid, its body the spender's BEEF; a rejection statement (below) as it is. `<v>` is the
+  causing chain fact's version. An instance that begins following a transaction gets at once what the
+  chain already holds of it.
+- **The `chain` instance and rejections.** A new home also makes an instance with the handle `chain`,
+  born unclaimed like the host instance, from an image installing the chain app and the signer app with
+  one row of its own: `POST /chain/reject` (role `chain.status`, granted at its make to the
+  broadcaster's own service key; handler `chain.reject`). The broadcaster's rejection `{txid, reason}`
+  comes there signed; the chain app makes it ONE statement — the request `POST /chain/rejected/<txid>`,
+  signed through the signer app with the instance's key, addressed to anyone (the `signed` scheme
+  without a recipient) — and states it as `chain/rejected/<txid>`. The service hands that record to
+  every follower; each make grants `chain.status` to the `chain` instance's key, so the followers'
+  row takes it, once per follower (a copy again is `409 ERR_REPLAYED`).
+<!-- gohost/host/host.go; gohost/hostflags/hostflags.go; gohost/chain/status/status.go;
+gohost/host/chaininst.go; gohost/chainimage -->
 
 ## Subject to change
 
 These are built and work as described, and are not settled:
 
-- **The chain instance and `kernel.reject`.** A new home also makes an instance with the handle
-  `chain`, born unclaimed like the host instance. Its row `POST /kernel/reject` (role `chain.status`,
-  granted at the make to the broadcaster's own service key) is the only place the kernel honours
-  `kernel.reject`: a signed rejection of a transaction, recorded as the chain's word.
-  <!-- gohost/host/chaininst.go:1-20; kernel-zig/src/dispatch.zig:161-171 -->
 - **`chain` as a source.** A check or a read may look up the chain's own facts with
   `facts({..., source: "chain"})`, and an app may subscribe an event row to a chain fact. A step may
-  not. Rows from the chain carry `version` as the chain's opaque bytes and no `id`.
-  <!-- kernel-zig/src/program.zig:150-186; skein-sdk lib/sk.zig sourceQuery -->
+  not. Rows from the chain carry `version`
+  as the chain's opaque bytes and no `id`; a version that is a zero hash has `record` null.
+  <!-- kernel-zig/src/program.zig; skein-sdk lib/sk.zig sourceQuery -->
+
+## Known gaps
+
+- A heavier branch that is shorter than our chain: a proof at a height above the new tip is told
+  stale to its followers only once our best chain has a header at that height again (the stale message
+  carries the header now best there; until then there is none to send).
+  <!-- gohost/chain/status/status.go stale record -->

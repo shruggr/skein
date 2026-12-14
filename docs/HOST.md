@@ -51,13 +51,14 @@ On a new home the host makes two instances:
 
 - **`host`, the host instance**: its app (`gohost/hostimage`) is how instances are made, stopped,
   started and removed.
-- **`chain`, the chain instance**: the one place a signed rejection of a transaction is taken
-  (CHAIN.md).
+- **`chain`, the chain instance**: the chain app and the signer app installed, and one row, `POST
+  /chain/reject`, where the broadcaster's rejection of a transaction is taken and made one signed
+  statement for every follower (CHAIN.md).
 
 Both are born **unclaimed**: nobody is root. The first signed `POST /kernel/claim` to an instance makes
 its sender root, and removes the claim row in the same step. Claim the host instance before you expose
 the host: until then, anyone may.
-<!-- gohost/host/hosting.go:1-25, chaininst.go:1-20; images/default/etc/routes.json -->
+<!-- gohost/host/hosting.go:1-25, chaininst.go; gohost/chainimage/image/etc/apps.json -->
 
 ## Making instances
 
@@ -233,8 +234,9 @@ reads, the chain's half and the writes. `kernel.Peers` is what the host answers 
 
 - `Wallet`: a BRC-100 request frame → a result frame, for the instance's key (skein's signer module
   answers it: `gohost/signer` over `gohost/signerwasm`);
-- `ChainCheck`: `chain.check` (`gohost/chain` over `gohost/chainwasm`): `{beef: <the BEEF object>}`
-  or `{reject}`; the host hands the object to the chain module as it is and never reads it;
+- `ChainCheck`: `chain.check` (`gohost/chain` over `gohost/chainwasm`): `{beef: <the BEEF object>}`,
+  `{proof: {txid, bump}}` or `{header}`; the host hands the input to the chain module as it is and never
+  reads it;
 - `BRC104`: signs the kernel's answers to BRC-104 requests (`gohost/auth` over `gohost/authwasm`);
 - `Source`: a read-only view of the chain's records (`store.ChainSource`); the kernel asks for no other;
 - `Notify`: the kernel's log lines.
@@ -246,8 +248,8 @@ Then the host must also:
 
 - make a **due call** `{due: <thread>}` for every thread a written step made due: each write states
   `kernel/thread/<T>` for each such thread;
-- deliver chain statuses to followers (`{answer: {from: "chain", …}}`) and, if it offers subscriptions,
-  facts to subscribers (`{answer: {from: "sub", …}}`);
+- bring the chain's news to followers as requests to the chain app's rows (`{request: {record, base:
+  0}}`, CHAIN.md) and, if it offers subscriptions, facts to subscribers (`{answer: {from: "sub", …}}`);
 - make an instance with one `{image}` call (`gohost/boot` reads an image folder and makes it).
 
 Order is the host's to choose. Nothing the kernel answers depends on it, because every write is held
