@@ -42,8 +42,8 @@ func TestCORSPreflight(t *testing.T) {
 	wantCORS(t, w.Header())
 }
 
-// H2: every answer the front writes carries the CORS headers: a host 404, a 401 ERR_SIGNED, a
-// recovered panic's 500.
+// H2: every answer the front writes carries the CORS headers: a host 404, a recovered panic's 500
+// (a request with auth headers among them: the front refuses none).
 func TestCORSEveryAnswer(t *testing.T) {
 	f := newTestFront()
 	w := httptest.NewRecorder()
@@ -58,7 +58,7 @@ func TestCORSEveryAnswer(t *testing.T) {
 	r = httptest.NewRequest("GET", "/@ov/x", nil)
 	r.Header.Set("X-Bsv-Auth-Nonce", "n")
 	f.ServeHTTP(w, r)
-	if w.Code != 401 {
+	if w.Code != 500 {
 		t.Fatalf("%d", w.Code)
 	}
 	wantCORS(t, w.Header())

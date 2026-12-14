@@ -14,6 +14,7 @@ import (
 
 	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/shruggr/skein/gohost/boot"
@@ -236,7 +237,7 @@ func TestHostCreate(t *testing.T) {
 		wantErr(t, v.hostReq(root, "/host/create", `{"handle":"chain","image":"ts"}`), 409, "ERR_HANDLE_RESERVED")
 
 		// a wider create role: root routes the row to host.creator and grants it
-		wide := dagcbor.MustEncode(map[string]any{"op": "add", "row": map[string]any{"kind": "request", "path": "/host/create", "role": "host.creator", "checks": []any{"host.creatable"}, "handler": "host.create"}})
+		wide := dagcbor.MustEncode(map[string]any{"op": "add", "row": map[string]any{"kind": "request", "door": "kernel.brc104", "path": "/host/create", "role": "host.creator", "checks": []any{"host.creatable"}, "handler": "host.create"}})
 		if r := root.fetch(t, "POST", v.at("host", "/kernel/route"), "application/cbor", wide); r.status != 200 {
 			t.Fatalf("the route: %s", r)
 		}
@@ -543,9 +544,10 @@ func TestChainInstanceGenesis(t *testing.T) {
 		if n := rejected(); n != 1 {
 			t.Fatalf("the chain instance stated %d rejections", n)
 		}
-		other := v.client()
+		// /chain/reject names no door (the default door): a rejection signed by a key without the role.
+		ok, _ := ec.NewPrivateKey()
 		rb := dagcbor.MustEncode(map[string]any{"txid": chainhash.Hash{1}.String(), "reason": "REJECTED"})
-		r := other.fetch(t, "POST", v.at(ChainInstance, RejectPath), "application/cbor", rb)
+		r := v.signedPostBy(ok, ChainInstance, nil, RejectPath, rb)
 		if r.status != 403 {
 			t.Fatalf("a rejection by a key without the role: %s", r)
 		}

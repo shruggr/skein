@@ -186,9 +186,10 @@ func TestWriteAnswer(t *testing.T) {
 	}
 }
 
-// A handled thread's answer to a brc104 request: its signature part rendered as the six
-// x-bsv-auth-* headers, all from the part (your-nonce the part's yourNonce); no part: 500, plain. A
-// part on an answer not written as brc104 (a read's, a refusal): not rendered.
+// A kernel answer carrying a brc104 signature part (a handled thread's answer to a request through
+// the brc104 door), written over HTTP: the part rendered as the six x-bsv-auth-* headers, all from
+// the part (your-nonce the part's yourNonce); no part: written plain; a part of another shape: 500,
+// plain. A carrier that is not HTTP (render false, ServeRecord): not rendered.
 func TestWriteAnswerSigned(t *testing.T) {
 	f := newTestFront()
 	id := bytes.Repeat([]byte{2}, 33)
@@ -208,8 +209,13 @@ func TestWriteAnswerSigned(t *testing.T) {
 	}
 	w = httptest.NewRecorder()
 	f.writeAnswer(w, map[string]any{"status": int64(200), "body": []byte("hi")}, true)
-	if w.Code != 500 || w.Header().Get("X-Bsv-Auth-Signature") != "" {
+	if w.Code != 200 || w.Header().Get("X-Bsv-Auth-Signature") != "" {
 		t.Fatalf("no part: %d %v", w.Code, w.Header())
+	}
+	w = httptest.NewRecorder()
+	f.writeAnswer(w, map[string]any{"status": int64(200), "body": []byte("hi"), "signature": map[string]any{"sender": id}}, true)
+	if w.Code != 500 || w.Header().Get("X-Bsv-Auth-Signature") != "" {
+		t.Fatalf("a part of another shape: %d %v", w.Code, w.Header())
 	}
 	w = httptest.NewRecorder()
 	f.writeAnswer(w, map[string]any{"status": int64(200), "body": []byte("hi"), "signature": part}, false)
@@ -218,16 +224,17 @@ func TestWriteAnswerSigned(t *testing.T) {
 	}
 }
 
-// A signed request is refused before anything else: this Front has no pool, store or service, so
-// any other call would panic (answered 500 by the recover).
-func TestSignedRefusedFirst(t *testing.T) {
+// The host only routes: a request with x-bsv-auth-* headers is not refused or read by the front;
+// it goes on to the instance as any request does (this Front has no Stopped: the lookup panics,
+// answered 500 by the recover — the front refused nothing before it).
+func TestSignedNotRefused(t *testing.T) {
 	f := newTestFront()
 	for _, name := range []string{"X-Bsv-Auth-Nonce", "x-bsv-auth-version"} {
 		r := httptest.NewRequest("POST", "/@ov/overlay/submit", strings.NewReader("x"))
 		r.Header.Set(name, "1")
 		w := httptest.NewRecorder()
 		f.ServeHTTP(w, r)
-		if w.Code != 401 || !strings.Contains(w.Body.String(), `"code":"ERR_SIGNED"`) {
+		if w.Code != 500 || !strings.Contains(w.Body.String(), `"code":"ERR_HOST"`) {
 			t.Fatalf("%s: %d %s", name, w.Code, w.Body)
 		}
 	}

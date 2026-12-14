@@ -1310,15 +1310,15 @@ func TestStoppedSubscriberTakesEachVersionAtItsStart(t *testing.T) {
 	})
 }
 
-// signedRecord: a request record signed by k under the `signed` scheme, addressed to recipient.
-func signedRecord(t *testing.T, k *ec.PrivateKey, recipient []byte, body string) map[string]any {
+// signedRecord: a request record signed by k for the default door, its counterparty counterparty.
+func signedRecord(t *testing.T, k *ec.PrivateKey, counterparty []byte, body string) map[string]any {
 	t.Helper()
 	w, err := wallet.NewCompletedProtoWallet(k)
 	if err != nil {
 		t.Fatal(err)
 	}
 	payload := map[string]any{"method": "POST", "path": "/messagebox/sendMessage", "query": "", "headers": map[string]any{}, "body": []byte(body)}
-	sig, err := signed.Signature(context.Background(), w, recipient, payload)
+	sig, err := signed.Signature(context.Background(), w, counterparty, payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1326,8 +1326,9 @@ func signedRecord(t *testing.T, k *ec.PrivateKey, recipient []byte, body string)
 }
 
 // A delivery meets the request door, end to end: src's facts are request records or plain data;
-// x's route /heardu names role `user`. A record signed and addressed to x is taken (its signer
-// proven by the kernel); one addressed to another key is refused by `signed`'s own rule (401); plain
+// x's route /heardu names role `user`. A record signed toward anyone is taken (its signer proven by
+// the kernel's default door with public keys alone: this world answers no wallet); one toward
+// another key is refused by the door's own rule (401); plain
 // data has no proven sender (401); the first record again is the replay key's 409. Each refusal is
 // answered once and never offered again (not after a restart either).
 func TestADeliveryMeetsTheRequestDoor(t *testing.T) {
@@ -1335,7 +1336,7 @@ func TestADeliveryMeetsTheRequestDoor(t *testing.T) {
 		w := newWorld(t, s)
 		w.followSrc("/heardu")
 		k, _ := ec.PrivateKeyFromBytes(bytes.Repeat([]byte{0x33}, 32))
-		mine := signedRecord(t, k, fixture.Identity, "hello")
+		mine := signedRecord(t, k, nil, "hello")
 		putFact(t, s, "src", "next/ping", 1, mine)
 		putFact(t, s, "src", "next/ping", 2, signedRecord(t, k, k.PubKey().Compressed(), "elsewhere"))
 		putFact(t, s, "src", "next/ping", 3, map[string]any{"text": "plain"})

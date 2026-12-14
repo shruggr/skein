@@ -49,8 +49,8 @@ func below(t testing.TB, p *Pool, h string, fn func(w *Writer)) {
 	fn(w)
 }
 
-// signedReq: a `signed` request arrival from k to the test instance (identity), as a host service
-// hands one in (gohost/signed).
+// signedReq: a request arrival signed by k for the default door, counterparty anyone (gohost/signed:
+// verified with public keys alone, no wallet asked), as a host service hands one in.
 func signedReq(t testing.TB, k *ec.PrivateKey, path string, body []byte) arrival {
 	t.Helper()
 	w, err := wallet.NewCompletedProtoWallet(k)
@@ -61,7 +61,7 @@ func signedReq(t testing.TB, k *ec.PrivateKey, path string, body []byte) arrival
 		body = []byte{}
 	}
 	payload := map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{}, "body": body}
-	sig, err := signed.Signature(context.Background(), w, identity, payload)
+	sig, err := signed.Signature(context.Background(), w, nil, payload)
 	if err != nil {
 		t.Fatal(err)
 	}

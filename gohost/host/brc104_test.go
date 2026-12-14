@@ -376,9 +376,9 @@ func (v *env) tapClient() (*client, *tap) {
 // signing thread its first step starts: ends in `next`) — any sender, the check `pass`.
 var brcRows = []any{
 	map[string]any{"kind": "read", "path": "/read", "role": "anyone", "handler": "next.main.read"},
-	map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
-	map[string]any{"kind": "request", "path": "/launch", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.launch"},
-	map[string]any{"kind": "request", "path": "/fieldsrun-sign", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.fieldsrun"},
+	map[string]any{"kind": "request", "door": "kernel.brc104", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
+	map[string]any{"kind": "request", "door": "kernel.brc104", "path": "/launch", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.launch"},
+	map[string]any{"kind": "request", "door": "kernel.brc104", "path": "/fieldsrun-sign", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.fieldsrun"},
 }
 
 // onStore: fn on a view of h's set read straight from the store (a stopped instance too: the pool
@@ -724,10 +724,10 @@ func TestBRC104RefusalsPlain(t *testing.T) {
 		k, _ := ec.NewPrivateKey()
 		w, _ := wallet.NewCompletedProtoWallet(k)
 		v.signAppWith("sk", []any{
-			map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
-			map[string]any{"kind": "request", "path": "/admin", "role": "next.admin", "handler": "next.main.handle"},
-			map[string]any{"kind": "request", "path": "/refused", "role": "anyone", "checks": []any{"next.main.pass", "next.main.reject"}, "handler": "next.main.handle"},
-			map[string]any{"kind": "request", "path": "/kernel/route", "role": "root", "handler": "kernel.route"},
+			map[string]any{"kind": "request", "door": "kernel.brc104", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
+			map[string]any{"kind": "request", "door": "kernel.brc104", "path": "/admin", "role": "next.admin", "handler": "next.main.handle"},
+			map[string]any{"kind": "request", "door": "kernel.brc104", "path": "/refused", "role": "anyone", "checks": []any{"next.main.pass", "next.main.reject"}, "handler": "next.main.handle"},
+			map[string]any{"kind": "request", "door": "kernel.brc104", "path": "/kernel/route", "role": "root", "handler": "kernel.route"},
 		}, map[string][]string{"root": {hex.EncodeToString(k.PubKey().Compressed())}})
 		c := newClient(k, w, dialer(v.h.Addr().String()))
 		if r := c.fetch(t, "POST", v.at("sk", "/ping"), "application/octet-stream", []byte("first")); r.status != 200 || !signedReply(r) {

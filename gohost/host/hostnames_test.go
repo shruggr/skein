@@ -47,7 +47,7 @@ func TestHostNameTable(t *testing.T) {
 				t.Fatalf("signed at %s: %s", host, r)
 			}
 			d := v.tipDoor("app")
-			if d["scheme"] != "brc104" || !bytes.Equal(d["principal"].([]byte), k.PubKey().Compressed()) {
+			if d["scheme"] != "kernel.brc104" || !bytes.Equal(d["principal"].([]byte), k.PubKey().Compressed()) {
 				t.Fatalf("at %s: door %v", host, d)
 			}
 		}

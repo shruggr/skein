@@ -21,12 +21,12 @@ var dropped = map[string]bool{
 func validStatus(s int64) bool { return s >= 200 && s <= 599 }
 
 // writeAnswer: a kernel answer {status, type?, headers?, body, signature?} as given (kernel-zig/src/
-// scheduler.zig Answer). The body is never parsed or rewritten. brc104: the answer is a handled
-// thread's ending step's to a brc104 request: its signature part (made by the kernel's call
-// `brc104.sign` while that step was built) is rendered as the six x-bsv-auth-* headers; none (the
-// signer signed none) is 500 ERR_HOST, plain. Every other answer (a read's, a refusal) is written as
-// it is, plain.
-func (f *Front) writeAnswer(w http.ResponseWriter, ans map[string]any, brc104 bool) {
+// scheduler.zig Answer). The body is never parsed or rewritten. render (the HTTP carrier): an answer
+// that carries a brc104 signature part (made by the kernel's call `brc104.sign` while a handled
+// thread's ending step was built: the request came through the kernel's brc104 door) has it rendered
+// as the six x-bsv-auth-* headers; a part of another shape is 500 ERR_HOST, plain. An answer with no
+// part (a read's, a refusal, any other door's) is written as it is, plain.
+func (f *Front) writeAnswer(w http.ResponseWriter, ans map[string]any, render bool) {
 	status, _ := ans["status"].(int64)
 	if !validStatus(status) {
 		f.log.Warn("front: an answer with a status net/http does not write", "status", ans["status"])
@@ -34,11 +34,10 @@ func (f *Front) writeAnswer(w http.ResponseWriter, ans map[string]any, brc104 bo
 		return
 	}
 	var auth map[string]string
-	if brc104 {
-		part, _ := ans["signature"].(map[string]any)
+	if part, ok := ans["signature"].(map[string]any); render && ok {
 		hs, ok := rendered(part)
 		if !ok {
-			f.log.Error("front: a kernel answer to a brc104 request carries no signature")
+			f.log.Error("front: a kernel answer's signature part is not a brc104 one")
 			writeError(w, http.StatusInternalServerError, "ERR_HOST", "the host could not sign its answer")
 			return
 		}

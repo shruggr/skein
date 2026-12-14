@@ -21,20 +21,10 @@ type hostError struct {
 
 func (e *hostError) Error() string { return e.desc }
 
-// signedPrefix: the BRC-104 headers (the kernel's own prefix, kernel-zig/src/authfetch.zig:47).
-// A request with any of them is a signed request (signed.go): its headers are gathered into its
-// record's signature; the kernel's door reads its session and checks it.
+// signedPrefix: the BRC-104 headers (the kernel's own prefix, kernel-zig/src/authfetch.zig). A
+// request's are handed to the kernel with the rest (its brc104 door reads them); an app's answer
+// header of this prefix is not passed (reply.go: only the kernel's signature part renders them).
 const signedPrefix = "x-bsv-auth"
-
-// signed: whether any request header is a BRC-104 auth header.
-func signed(h http.Header) bool {
-	for k := range h {
-		if strings.HasPrefix(strings.ToLower(k), signedPrefix) {
-			return true
-		}
-	}
-	return false
-}
 
 // pathOf: the request's path exactly as the client sent it (and signed it): the raw request target
 // (r.RequestURI) up to its first "?", not decoded and not re-encoded. r.URL.EscapedPath is not that:
@@ -171,17 +161,17 @@ type Record struct {
 	Headers map[string]string
 	// Body: nil = empty.
 	Body []byte
-	// Signature: the record's `signature`, embedded as it is: the module's bytes for brc104; for
-	// `signed`, dag-cbor {scheme: "signed", sender, recipient?, nonce, signature} (kernel-zig/src/
-	// log.zig:28-45); nil = an unsigned request (the record has no `signature` key). Never read by
-	// the front: the kernel's check verifies it.
+	// Signature: the record's signature part, embedded as it is — the default door's, dag-cbor
+	// {sender, protocol, keyID, counterparty, signature} (package signed; kernel-zig/src/door.zig
+	// signedPart); nil = none (the record has no `signature` key). Never read by the front: the
+	// row's door verifies it.
 	Signature dagcbor.Raw
 }
 
 // Payload: the record's payload exactly as the kernel gets it — {method, path, query, headers, body},
 // nil Headers and Body as an empty map and empty bytes (what an HTTP request with none gives). A
-// `signed` sender signs dag-cbor {sender, recipient?, nonce, payload: Payload()} (kernel-zig/src/
-// door.zig signedPreimage; no recipient: a statement any instance it reaches verifies alike).
+// sender for the default door signs the dag-cbor of Payload() (package signed; kernel-zig/src/
+// door.zig signedData).
 func (r Record) Payload() map[string]any {
 	hs := r.Headers
 	if hs == nil {

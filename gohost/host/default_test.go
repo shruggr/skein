@@ -86,7 +86,7 @@ func TestDefaultInstance(t *testing.T) {
 		if r := c.fetch(t, "POST", "http://"+bare+"/ping", "application/octet-stream", []byte("root")); r.status != 200 {
 			t.Fatalf("signed at the bare origin: %s", r)
 		}
-		if d := v.tipDoor("app"); d["scheme"] != "brc104" || !bytes.Equal(d["principal"].([]byte), k.PubKey().Compressed()) {
+		if d := v.tipDoor("app"); d["scheme"] != "kernel.brc104" || !bytes.Equal(d["principal"].([]byte), k.PubKey().Compressed()) {
 			t.Fatalf("door: %v", d)
 		}
 		if p := v.logged("app")[0]; p["path"] != "/ping" {

@@ -204,9 +204,9 @@ func (h *held) RoundTrip(r *http.Request) (*http.Response, error) {
 	return nil, errors.New("held")
 }
 
-// signedRecord: what a carrier does with a signed request before ServeRecord — the signature
-// gathered by the host's module — and the Record. (The session is the instance's fact: the door reads
-// it.)
+// signedRecord: what a carrier does with a BRC-104 request before ServeRecord — nothing: its
+// headers, the x-bsv-auth-* ones among them, go in the Record as they came (the row's brc104 door
+// reads them; the session is the instance's fact).
 func (v *env) signedRecord(t testing.TB, s sent) (string, front.Record) {
 	t.Helper()
 	u, err := url.Parse(s.url)
@@ -217,15 +217,11 @@ func (v *env) signedRecord(t testing.TB, s sent) (string, front.Record) {
 	for k, vs := range s.header {
 		hs[strings.ToLower(k)] = strings.Join(vs, ", ")
 	}
-	req, err := v.h.au.Request(context.Background(), hs)
-	if err != nil || req.Refused != nil {
-		t.Fatalf("gathering: %v %+v", err, req.Refused)
-	}
 	q := ""
 	if u.RawQuery != "" {
 		q = "?" + u.RawQuery
 	}
-	return u.Host, front.Record{Method: s.method, Path: u.EscapedPath(), Query: q, Headers: hs, Body: s.body, Signature: req.Signature}
+	return u.Host, front.Record{Method: s.method, Path: u.EscapedPath(), Query: q, Headers: hs, Body: s.body}
 }
 
 // H1: a signed record handed in is checked by the kernel. The answers equal the HTTP answers to the
@@ -270,10 +266,11 @@ func TestServeRecordSigned(t *testing.T) {
 		// A signature that does not verify (the read's, on the /ping record): the kernel's 401.
 		tip := v.tipOf("appa")
 		bad := recP
-		sp, _ := dagcbor.Map(recP.Signature)
-		sr, _ := dagcbor.Map(recR.Signature)
-		sp["signature"] = sr["signature"]
-		bad.Signature = dagcbor.MustEncode(sp)
+		bad.Headers = map[string]string{}
+		for k, x := range recP.Headers {
+			bad.Headers[k] = x
+		}
+		bad.Headers["x-bsv-auth-signature"] = recR.Headers["x-bsv-auth-signature"]
 		r := v.handIn(hostP, bad)
 		wantErr(t, r, 401, "ERR_AUTH_FAILED")
 		if v.tipOf("appa") != tip {
@@ -282,7 +279,7 @@ func TestServeRecordSigned(t *testing.T) {
 
 		sameAnswer(t, "signed ping", ping, v.handIn(hostP, recP))
 		d := v.tipDoor("appa")
-		if d["scheme"] != "brc104" || !bytes.Equal(d["principal"].([]byte), k.PubKey().Compressed()) {
+		if d["scheme"] != "kernel.brc104" || !bytes.Equal(d["principal"].([]byte), k.PubKey().Compressed()) {
 			t.Fatalf("door %v", d)
 		}
 		// Again: the kernel's `kernel/unique` fact refuses it.

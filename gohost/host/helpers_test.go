@@ -40,7 +40,7 @@ var root = filepath.Join("..", "..")
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 // identity: the identity key h's wallet answers as (the test app's genesis states it: the key the
-// kernel checks a request addressed to h against and signs h's handshake with).
+// kernel verifies a default-door signature toward h with and signs h's handshake with).
 func (v *env) identity(h string) []byte {
 	v.t.Helper()
 	id, err := v.h.Keys().Identity(h)
@@ -381,12 +381,16 @@ func (v *env) headers(raws ...[]byte) {
 var handshakeRow = map[string]any{"kind": "request", "path": "/.well-known/auth", "role": "anyone", "handler": "kernel.session"}
 
 // appRows: the test app's rows (kernel-zig/test/call/next.wasm as the app `next`) and the handshake's.
+// The rows a wallet reaches name the brc104 door (`kernel.brc104`); /sping and /sread are the same
+// rows at the default door (a record with a signature part, handed in by a host service).
 var appRows = []any{
 	handshakeRow,
-	map[string]any{"kind": "read", "path": "/read", "role": "anyone", "handler": "next.main.read"},
-	map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
-	map[string]any{"kind": "request", "path": "/echo/", "prefix": true, "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"}, // WP-H11: any route under /echo/, answered with the route as the kernel gave it
-	map[string]any{"kind": "request", "path": "/spend", "role": "anyone", "checks": []any{"next.main.unspent"}, "handler": "next.main.handle"},
+	map[string]any{"kind": "read", "path": "/read", "role": "anyone", "door": "kernel.brc104", "handler": "next.main.read"},
+	map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "door": "kernel.brc104", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
+	map[string]any{"kind": "request", "path": "/echo/", "prefix": true, "role": "anyone", "door": "kernel.brc104", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"}, // WP-H11: any route under /echo/, answered with the route as the kernel gave it
+	map[string]any{"kind": "request", "path": "/spend", "role": "anyone", "door": "kernel.brc104", "checks": []any{"next.main.unspent"}, "handler": "next.main.handle"},
+	map[string]any{"kind": "read", "path": "/sread", "role": "anyone", "handler": "next.main.read"},
+	map[string]any{"kind": "request", "path": "/sping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
 }
 
 func rawCID(b []byte) cid.Cid {

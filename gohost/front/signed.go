@@ -1,13 +1,9 @@
 package front
 
 import (
-	"context"
 	"encoding/hex"
 	"net"
-	"net/http"
 	"strings"
-
-	"github.com/shruggr/skein/gohost/dagcbor"
 )
 
 // InstanceOf: the instance a request names (WP-H9), and where its route starts in the path — the
@@ -117,24 +113,6 @@ func routeOf(path string, base int) string {
 		return "/"
 	}
 	return path[base:]
-}
-
-// gather: a signed request's x-bsv-auth-* headers gathered into the record's brc104 signature (the
-// module's `request` op: no key work). Malformed headers: 400, plain, nothing reaches the kernel.
-// Whether the request names a session of the instance, and whether its signature verifies, is the
-// kernel's door (the session is the instance's fact).
-func (f *Front) gather(ctx context.Context, w http.ResponseWriter, h string, hs map[string]string) (dagcbor.Raw, bool) {
-	req, err := f.o.Auth.Request(ctx, hs)
-	if err != nil {
-		f.log.Error("front: gathering a signed request's headers", "handle", h, "error", err)
-		writeError(w, http.StatusInternalServerError, "ERR_HOST", "the host could not read the request's BRC-104 headers")
-		return nil, false
-	}
-	if req.Refused != nil {
-		writeError(w, req.Refused.Status, req.Refused.Code, req.Refused.Reason)
-		return nil, false
-	}
-	return req.Signature, true
 }
 
 // rendered: a kernel answer's brc104 signature part (made by the kernel's call `brc104.sign` while

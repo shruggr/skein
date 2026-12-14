@@ -19,7 +19,6 @@ import (
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/signed"
-	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
 
 // cardOf: the card answer at host (a Host header) and target, decoded; the raw answer beside it.
@@ -35,13 +34,13 @@ func (v *env) cardOf(host, target string) (front.Card, reply) {
 	return c, r
 }
 
-// signedTo: one `signed` POST of path (an empty dag-cbor map) from w to the instance h, ADDRESSED to
-// recipient, handed in through ServeRecord: its status and body.
-func (v *env) signedTo(w *wallet.CompletedProtoWallet, h string, recipient []byte, path string) reply {
+// signedTo: one POST of path (an empty dag-cbor map) from w to the instance h signed for the default
+// door with counterparty (package signed), handed in through ServeRecord: its status and body.
+func (v *env) signedTo(w *wallet.CompletedProtoWallet, h string, counterparty []byte, path string) reply {
 	v.t.Helper()
 	body := dagcbor.MustEncode(map[string]any{})
 	hs := map[string]string{"content-type": "application/cbor"}
-	sig, err := signed.Signature(context.Background(), w, recipient, map[string]any{"method": http.MethodPost, "path": path, "query": "", "headers": hs, "body": body})
+	sig, err := signed.Signature(context.Background(), w, counterparty, map[string]any{"method": http.MethodPost, "path": path, "query": "", "headers": hs, "body": body})
 	if err != nil {
 		v.t.Fatal(err)
 	}
@@ -65,8 +64,10 @@ func identityOf(t testing.TB, c front.Card) []byte {
 // request reaching the kernel (the log does not move): {handle, identity, origin} — the released host's
 // card (skein v0.9.1 router.ts:2142-2151) without `claimed`: whether an instance is claimed is the claim
 // route's answer (the first claim taken, a second refused; one born granted root refuses the first).
-// identity is the key a signed request to the instance is checked against (a request addressed to it is
-// taken; one addressed to another key refused by the kernel, door.zig:145). origin: the released rule
+// identity is the instance's key: a request signed for the default door toward it is verified (the
+// instance's wallet derives the sender's key); toward another key refused by the kernel (door.zig
+// signed). The claim (`/kernel/claim`, the brc104 door) is a wallet's BRC-104 request at the
+// instance's origin. origin: the released rule
 // with no settings —
 // http://<handle>.localhost:<port>, a handle no host name can name at http://127.0.0.1:<port>/@<handle>;
 // the -host-name table not consulted. A missing or stopped instance: 404 ERR_NO_INSTANCE. A POST at the path goes to the instance as before.
@@ -75,11 +76,13 @@ func TestInstanceCard(t *testing.T) {
 		v := newEnv(t, b, opt{dflt: "u", hostNames: map[string]string{"id.localhost": "g"}})
 		ctx := context.Background()
 		img := image(t, rootApp(t))
-		claimant := apptest.Root(t)
+		key, _ := ec.NewPrivateKey()
+		claimant, _ := wallet.NewCompletedProtoWallet(key)
 		ck, err := claimant.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, "")
 		if err != nil {
 			t.Fatal(err)
 		}
+		bc := newClient(key, claimant, dialer(v.h.Addr().String()))
 		for _, h := range []string{"u", "c", "a_1"} {
 			if _, err := v.h.Maker().Create(ctx, h, img); err != nil {
 				t.Fatal(err)
@@ -111,7 +114,7 @@ func TestInstanceCard(t *testing.T) {
 		if r.status != 200 || gc.Handle != "g" || gc.Origin != "http://g.localhost:"+port {
 			t.Fatalf("g at id.localhost: %s", r)
 		}
-		if r := v.signedTo(claimant, "g", identityOf(t, gc), "/kernel/claim"); r.status == 200 {
+		if r := v.claimAt(bc, "g"); r.status == 200 {
 			t.Fatalf("a claim of g, born granted root, was taken: %s", r)
 		}
 		// A handle no host name can name: its origin is /@<handle> on the host's own.
@@ -119,23 +122,24 @@ func TestInstanceCard(t *testing.T) {
 			t.Fatalf("a_1: %s", r)
 		}
 
-		// identity: the key the kernel checks a signed request against. Addressed to another key: refused
-		// (the kernel's 401); addressed to the card's identity: the claim is taken, and a second refused.
+		// The claim over BRC-104: taken, and a second refused.
 		cc, _ := v.cardOf(bare, "/@c/.well-known/skein")
-		other, _ := ec.NewPrivateKey()
-		if r := v.signedTo(claimant, "c", other.PubKey().Compressed(), "/kernel/claim"); r.status != 401 || !has(r.body, "addressed to another key") {
-			t.Fatalf("a claim addressed to another key: %s", r)
+		if r := v.claimAt(bc, "c"); r.status != 200 {
+			t.Fatalf("the claim: %s", r)
 		}
-		if r := v.signedTo(claimant, "c", identityOf(t, cc), "/kernel/claim"); r.status != 200 {
-			t.Fatalf("a claim addressed to the card's identity: %s", r)
-		}
-		if r := v.signedTo(claimant, "c", identityOf(t, cc), "/kernel/claim"); r.status == 200 {
+		if r := v.claimAt(bc, "c"); r.status == 200 {
 			t.Fatalf("a second claim was taken: %s", r)
 		}
 		if c2, r := v.cardOf(bare, "/@c/.well-known/skein"); c2.Identity != cc.Identity {
 			t.Fatalf("after the claim: %s", r)
 		}
-		// The claimant's root request is taken (the claim wrote root): the same key, through the card's identity.
+		// identity: the key a default-door signature names as its counterparty. Toward another key:
+		// refused (the kernel's 401); toward the card's identity: the claimant's root request is taken
+		// (the claim wrote root).
+		other, _ := ec.NewPrivateKey()
+		if r := v.signedTo(claimant, "c", other.PubKey().Compressed(), "/next/root"); r.status != 401 || !has(r.body, "another key") {
+			t.Fatalf("a request toward another key: %s", r)
+		}
 		if r := v.signedTo(claimant, "c", identityOf(t, cc), "/next/root"); r.status != 200 {
 			t.Fatalf("the claimant's root request: %s", r)
 		}
@@ -191,15 +195,17 @@ func mustIdentity(t testing.TB, h *Host, handle string) string {
 	return hex.EncodeToString(pk)
 }
 
-// BUILD-host-3 under a shared key name: every instance's card names the name's one key, and a signed
-// request addressed to it is what the kernel takes (the claim); with no key name every instance has its
-// own key (TestInstanceCard).
+// BUILD-host-3 under a shared key name: every instance's card names the name's one key, and a request
+// signed toward it is what the kernel takes (after a BRC-104 claim, the root request); with no key
+// name every instance has its own key (TestInstanceCard).
 func TestInstanceCardSharedName(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{keyName: "exchange"})
 		ctx := context.Background()
 		img := image(t, rootApp(t))
-		claimant := apptest.Root(t)
+		key, _ := ec.NewPrivateKey()
+		claimant, _ := wallet.NewCompletedProtoWallet(key)
+		bc := newClient(key, claimant, dialer(v.h.Addr().String()))
 		one := mustIdentity(t, v.h, "exchange")
 		for _, h := range []string{"s1", "s2"} {
 			if _, err := v.h.Maker().Create(ctx, h, img); err != nil {
@@ -209,11 +215,14 @@ func TestInstanceCardSharedName(t *testing.T) {
 			if r.status != 200 || c.Identity != one {
 				t.Fatalf("%s: %s (the name's key %s)", h, r, one)
 			}
-			if r := v.signedTo(claimant, h, identityOf(t, c), "/kernel/claim"); r.status != 200 {
-				t.Fatalf("%s: a claim addressed to the card's identity: %s", h, r)
+			if r := v.claimAt(bc, h); r.status != 200 {
+				t.Fatalf("%s: the claim: %s", h, r)
 			}
-			if r := v.signedTo(claimant, h, identityOf(t, c), "/kernel/claim"); r.status == 200 {
+			if r := v.claimAt(bc, h); r.status == 200 {
 				t.Fatalf("%s: a second claim was taken: %s", h, r)
+			}
+			if r := v.signedTo(claimant, h, identityOf(t, c), "/next/root"); r.status != 200 {
+				t.Fatalf("%s: a root request toward the card's identity: %s", h, r)
 			}
 		}
 		// no key name: two instances, two keys

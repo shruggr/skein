@@ -77,42 +77,6 @@ func random32() (r [auth.MessageNonceLen]byte) {
 	return
 }
 
-// A request's headers gathered into the record's signature, the dag-cbor the module made.
-func TestRequest(t *testing.T) {
-	each(t, func(t *testing.T, x *fixture) {
-		pk := x.client.PubKey()
-		r, err := x.m.Request(context.Background(), map[string]string{
-			"x-bsv-auth-version": "0.1", "x-bsv-auth-identity-key": pk.ToDERHex(), "x-bsv-auth-nonce": "n1",
-			"x-bsv-auth-your-nonce": "ours", "x-bsv-auth-request-id": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32)),
-			"x-bsv-auth-signature": "3006020101020102", "content-type": "application/cbor"})
-		if err != nil || r.Refused != nil {
-			t.Fatal(err, r.Refused)
-		}
-		if r.Session != "ours" || r.Nonce != "n1" || !bytes.Equal(r.Peer, pk.Compressed()) {
-			t.Fatalf("%+v", r)
-		}
-		sig, err := dagcbor.Map(r.Signature)
-		if err != nil {
-			t.Fatal(err)
-		}
-		want := map[string]any{"scheme": "brc104", "version": "0.1", "identityKey": pk.Compressed(), "nonce": "n1", "yourNonce": "ours",
-			"requestId": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32)), "signature": []byte{0x30, 6, 2, 1, 1, 2, 1, 2}}
-		if fmt.Sprint(sig) != fmt.Sprint(want) {
-			t.Fatalf("signature %v", sig)
-		}
-		// The record embeds it as the module made it.
-		rec, _ := dagcbor.Encode(map[string]any{"signature": r.Signature})
-		back, _ := dagcbor.Map(rec)
-		if fmt.Sprint(back["signature"]) != fmt.Sprint(want) {
-			t.Fatalf("embedded %v", back)
-		}
-		bad, err := x.m.Request(context.Background(), map[string]string{"x-bsv-auth-version": "0.1"})
-		if err != nil || bad.Refused == nil || bad.Refused.Code != "ERR_AUTH_MALFORMED" {
-			t.Fatalf("%v %+v", err, bad)
-		}
-	})
-}
-
 // The reply's signature: go-sdk's wallet verifies it for the client over go-sdk's own reply framing
 // (authpayload.FromResponse), key ID "<nonce> <their initialNonce>".
 func TestReplySignature(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -74,9 +75,10 @@ func (s *brcSigner) of(rid string) []signCall {
 // brcRows: the handshake (`kernel.session`), /spend (the check `unspent`; the handler reads
 // next/spent/v and writes it, or answers 409 ERR_SPENT when it is there) and /ping, for any proven
 // sender or none.
+// /spend names the brc104 door; /ping none (the default door: a signature part).
 var brcRows = []any{
 	map[string]any{"kind": "request", "path": "/.well-known/auth", "role": "anyone", "handler": "kernel.session"},
-	map[string]any{"kind": "request", "path": "/spend", "role": "anyone", "checks": []any{"next.main.unspent"}, "handler": "next.main.handle"},
+	map[string]any{"kind": "request", "path": "/spend", "role": "anyone", "door": "kernel.brc104", "checks": []any{"next.main.unspent"}, "handler": "next.main.handle"},
 	map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
 }
 
@@ -114,7 +116,8 @@ func shake(t testing.TB, p *Pool, h string, from *ec.PrivateKey) string {
 // brc104To: a brc104 request record from `from` to the instance whose identity is to's public key, as
 // a stock client signs it (go-sdk: BRC-104's request payload, authpayload.FromHTTPRequest; its
 // BRC-42 child toward the instance, [2, "auth message signature"], key ID "<nonce> <yourNonce>") and
-// the host's module gathers it: POST path, content-type application/octet-stream, body. Its
+// as the host hands it in, its x-bsv-auth-* headers among its headers (the row's brc104 door reads
+// them): POST path, content-type application/octet-stream, body. Its
 // requestId (base64), the signer's request_id. your: the session's nonce (shake).
 func brc104To(t testing.TB, from, to *ec.PrivateKey, your, path string, body []byte) (arrival, string) {
 	t.Helper()
@@ -149,10 +152,11 @@ func brc104Typed(t testing.TB, from, to *ec.PrivateKey, your, path, ctype string
 		t.Fatal(err)
 	}
 	r := base64.StdEncoding.EncodeToString(rid)
-	sig := map[string]any{"scheme": "brc104", "version": "0.1", "identityKey": from.PubKey().Compressed(), "nonce": nonce,
-		"yourNonce": your, "requestId": r, "signature": s.Signature.Serialize()}
-	payload := map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{"content-type": ctype}, "body": body}
-	return requestOf(map[string]any{"kind": "request", "payload": payload, "signature": sig}), r
+	hs := map[string]any{"content-type": ctype, "x-bsv-auth-version": "0.1", "x-bsv-auth-identity-key": from.PubKey().ToDERHex(),
+		"x-bsv-auth-nonce": nonce, "x-bsv-auth-your-nonce": your, "x-bsv-auth-request-id": r,
+		"x-bsv-auth-signature": hex.EncodeToString(s.Signature.Serialize())}
+	payload := map[string]any{"method": "POST", "path": path, "query": "", "headers": hs, "body": body}
+	return requestOf(map[string]any{"kind": "request", "payload": payload}), r
 }
 
 // partOf: the signature part of thread th's ending step's `client` on a view of h (nil: none), and

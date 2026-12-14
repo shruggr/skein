@@ -52,10 +52,11 @@ func TestDrawReentersTheSuspendedKernel(t *testing.T) {
 	c := &drawCaptured{}
 	_, _ = (&substrates.WalletWireTransceiver{Wire: c}).Encrypt(context.Background(), wallet.EncryptArgs{EncryptionArgs: enc, Plaintext: plaintext}, "")
 	encrypt := c.frame
-	// The POST /sign arrival, signed by the client to the instance (role "user": any proven sender).
+	// The POST /sign arrival, signed by the client toward anyone (role "user": any proven sender; the
+	// default door verifies it with public keys alone, no wallet asked).
 	cw, _ := wallet.NewCompletedProtoWallet(client)
 	payload := map[string]any{"method": "POST", "path": "/sign", "query": "", "headers": map[string]any{}, "body": encrypt}
-	sig, err := signed.Signature(context.Background(), cw, ik.PubKey().Compressed(), payload)
+	sig, err := signed.Signature(context.Background(), cw, nil, payload)
 	if err != nil {
 		t.Fatal(err)
 	}

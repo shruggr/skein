@@ -15,19 +15,6 @@ type Refusal struct {
 	Reason string
 }
 
-// Request: a signed request's x-bsv-auth-* headers gathered, or a refusal.
-type Request struct {
-	// Signature: the request record's `signature` (kernel-zig/src/log.zig brc104), dag-cbor as the
-	// module made it: embed it in the record as it is.
-	Signature dagcbor.Raw
-	// Session: the server nonce the request names (x-bsv-auth-your-nonce); Peer: its identity key;
-	// Nonce: its own message nonce (x-bsv-auth-nonce).
-	Session string
-	Peer    []byte
-	Nonce   string
-	Refused *Refusal
-}
-
 // ReplyIn: what a signed reply is made from.
 type ReplyIn struct {
 	RequestID string                // the request's x-bsv-auth-request-id, as received
@@ -43,43 +30,6 @@ type ReplyIn struct {
 // refuses any other length (dist/esm/src/auth/AuthMessageValidation.js:312); go-sdk makes its own so
 // (auth/peer.go:275 RandomBase64(32)).
 const MessageNonceLen = 32
-
-// Request gathers a request's x-bsv-auth-* headers (names lower-cased; other headers are ignored)
-// into the record's brc104 signature. No key work, no check of the signature (the kernel's).
-func (m *Module) Request(ctx context.Context, headers map[string]string) (Request, error) {
-	hs := make(map[string]any, len(headers))
-	for k, v := range headers {
-		hs[k] = v
-	}
-	ok, err := m.call(ctx, "", nil, "request", map[string]any{"headers": hs})
-	if err != nil {
-		return Request{}, err
-	}
-	fs, err := dagcbor.Fields(ok)
-	if err != nil {
-		return Request{}, fmt.Errorf("auth: request: the answer: %w", err)
-	}
-	if r, isRefusal, err := refusalOf(fs); isRefusal || err != nil {
-		return Request{Refused: r}, err
-	}
-	r := Request{Signature: fs["signature"]}
-	for k, dst := range map[string]*string{"session": &r.Session, "nonce": &r.Nonce} {
-		x, err := dagcbor.Decode(fs[k])
-		if err != nil {
-			return Request{}, fmt.Errorf("auth: request: %s: %w", k, err)
-		}
-		*dst, _ = x.(string)
-	}
-	x, err := dagcbor.Decode(fs["peer"])
-	if err != nil {
-		return Request{}, fmt.Errorf("auth: request: peer: %w", err)
-	}
-	r.Peer, _ = x.([]byte)
-	if r.Signature == nil || r.Session == "" || r.Nonce == "" || len(r.Peer) != 33 {
-		return Request{}, fmt.Errorf("auth: request: an answer of another shape")
-	}
-	return r, nil
-}
 
 // Reply signs a reply for the instance `handle` to a client's request on its session: the six
 // x-bsv-auth-* headers its answer is written with.

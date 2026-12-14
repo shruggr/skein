@@ -259,7 +259,7 @@ func (h *Host) start(ctx context.Context) error {
 	if h.svc, err = chain.New(chain.Config{Store: st, Network: chain.Network(c.Network), Log: h.log, Runtime: h.rt}); err != nil {
 		return err
 	}
-	// WP-H9: the BRC-103/104 module on the same engine, its key work the instances' own keys.
+	// WP-H9: the BRC-104 module on the same engine (reply signing), its key work the instances' own keys.
 	if h.au, err = auth.New(h.rt, authwasm.Bytes(), h.ks.Answer); err != nil {
 		return err
 	}
@@ -271,7 +271,7 @@ func (h *Host) start(ctx context.Context) error {
 		return err
 	}
 	h.fr = front.New(front.Options{Pool: h.p, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
-		Auth: h.au, HostNames: c.HostNames, Stopped: h.Stopped, Default: c.DefaultInstance,
+		HostNames: c.HostNames, Stopped: h.Stopped, Default: c.DefaultInstance,
 		Card: h.Card}) // BUILD-host-3 (card.go)
 	if h.fl, err = follow.New(follow.Config{Pool: h.p, Store: st, Log: h.log}); err != nil {
 		return err

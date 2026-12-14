@@ -234,10 +234,10 @@ func TestSigned(t *testing.T) {
 			t.Fatalf("the handshake went to %s", hs.url)
 		}
 		e, d := v.tipAdmitted("appa")
-		if d["scheme"] != "brc104" || !bytes.Equal(d["principal"].([]byte), c.key.PubKey().Compressed()) || d["unique"] == nil {
+		if d["scheme"] != "kernel.brc104" || !bytes.Equal(d["principal"].([]byte), c.key.PubKey().Compressed()) || d["unique"] == nil {
 			t.Fatalf("door %v", d)
 		}
-		// The record's signature is the module's map; its path the path as sent, base 0.
+		// The stored record's signature part is the one the brc104 door read from the headers; its path the path as sent, base 0.
 		var rec map[string]any
 		if err := v.h.Pool().View(context.Background(), "appa", func(s store.View) error {
 			rec = getMap(t, s, e["request"].(cid.Cid))

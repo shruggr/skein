@@ -169,7 +169,9 @@ func keyRequests(t testing.TB, ik, client *ec.PrivateKey) map[string][]byte {
 	}
 }
 
-// signedTo: a `signed` request arrival from `from` to the instance whose identity is to's public key.
+// signedTo: a request arrival signed by `from` for the default door, counterparty anyone (no wallet
+// asked at the door: the tests count the signing threads' asks); to: the instance's key, unused by
+// the signature.
 func signedTo(t testing.TB, from, to *ec.PrivateKey, path string, body []byte) arrival {
 	t.Helper()
 	w, err := wallet.NewCompletedProtoWallet(from)
@@ -177,7 +179,8 @@ func signedTo(t testing.TB, from, to *ec.PrivateKey, path string, body []byte) a
 		t.Fatal(err)
 	}
 	payload := map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{}, "body": body}
-	sig, err := signed.Signature(context.Background(), w, to.PubKey().Compressed(), payload)
+	_ = to
+	sig, err := signed.Signature(context.Background(), w, nil, payload)
 	if err != nil {
 		t.Fatal(err)
 	}

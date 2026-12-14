@@ -32,16 +32,16 @@ var signRows = []any{
 }
 
 // waitRows (D2): a request whose own step starts a signing thread and waits on it — the fixture's
-// fieldsrun on /fieldsrun-sign, its body the frame (anyone, the check `pass`), answered {n: 2, note:
-// the body} once the thread has ended.
+// fieldsrun on /fieldsrun-sign, its body the frame (anyone, the check `pass`, the brc104 door: BRC-104
+// clients and plain requests reach it), answered {n: 2, note: the body} once the thread has ended.
 var waitRows = []any{
-	map[string]any{"kind": "request", "path": "/fieldsrun-sign", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.fieldsrun"},
+	map[string]any{"kind": "request", "door": "kernel.brc104", "path": "/fieldsrun-sign", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.fieldsrun"},
 }
 
-// stillRows: a request that waits on the thread its body names (anyone, the check `pass`), and
-// root's kernel.objects — what keeps a request waiting with no answer coming (stillThread).
+// stillRows: a request that waits on the thread its body names (anyone, the check `pass`, the brc104
+// door), and root's kernel.objects — what keeps a request waiting with no answer coming (stillThread).
 var stillRows = []any{
-	map[string]any{"kind": "request", "path": "/awaitthread", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.awaitthread"},
+	map[string]any{"kind": "request", "door": "kernel.brc104", "path": "/awaitthread", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.awaitthread"},
 	map[string]any{"kind": "request", "path": "/kernel/objects", "role": "root", "handler": "kernel.objects"},
 }
 
@@ -125,19 +125,20 @@ func (v *env) signAppWith(h string, rows []any, grants map[string][]string) []by
 	return id
 }
 
-// signedPost: a `signed` POST of body to path of the instance h (identity recipient) from a fresh key,
+// signedPost: a POST of body to path of the instance h signed for the default door (counterparty the
+// instance's identity) from a fresh key,
 // handed in through ServeRecord from the test's goroutine: the answer.
-func (v *env) signedPost(h string, recipient []byte, path string, body []byte) reply {
+func (v *env) signedPost(h string, counterparty []byte, path string, body []byte) reply {
 	v.t.Helper()
 	k, err := ec.NewPrivateKey()
 	if err != nil {
 		v.t.Fatal(err)
 	}
-	return v.signedPostBy(k, h, recipient, path, body)
+	return v.signedPostBy(k, h, counterparty, path, body)
 }
 
 // signedPostBy: signedPost from the key k.
-func (v *env) signedPostBy(k *ec.PrivateKey, h string, recipient []byte, path string, body []byte) reply {
+func (v *env) signedPostBy(k *ec.PrivateKey, h string, counterparty []byte, path string, body []byte) reply {
 	v.t.Helper()
 	w, err := wallet.NewCompletedProtoWallet(k)
 	if err != nil {
@@ -145,7 +146,7 @@ func (v *env) signedPostBy(k *ec.PrivateKey, h string, recipient []byte, path st
 	}
 	hs := map[string]string{"content-type": "application/octet-stream"}
 	rec := front.Record{Method: http.MethodPost, Path: path, Headers: hs, Body: body}
-	if rec.Signature, err = signed.Signature(context.Background(), w, recipient, rec.Payload()); err != nil {
+	if rec.Signature, err = signed.Signature(context.Background(), w, counterparty, rec.Payload()); err != nil {
 		v.t.Fatal(err)
 	}
 	rw := httptest.NewRecorder()

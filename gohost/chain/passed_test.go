@@ -1,12 +1,12 @@
 package chain_test
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/ipfs/go-cid"
-	mh "github.com/multiformats/go-multihash"
 
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
@@ -119,11 +119,12 @@ func TestRerunSameArrivalSameTimeScriptsOnce(t *testing.T) {
 			if k["method"] != "kernel.commit" || st.At != x.at.UnixMilli() {
 				t.Fatalf("the admitting step: method %v, at %v; want kernel.commit at %d", k["method"], st.At, x.at.UnixMilli())
 			}
-			// A kernel.beef request's record is stored with its body replaced by the BEEF's envelope
-			// (scheduler.zig chainCheck, KF3); the record as received is named by its hash, the
-			// door's `received`: it must be the hash of the arrival's record.
+			// The stored request is the one its door built, its body as the row's type mapped it (format
+			// 38: no `received`; the stored record's hash is the thread's): its method, path, query and
+			// headers the arrival's.
 			dc, ok := k["door"].(cid.Cid)
-			if _, req := st.Arrival["request"].(cid.Cid); !ok || !req || k["request"] != nil {
+			ac, req := st.Arrival["request"].(cid.Cid)
+			if !ok || !req || k["request"] != nil {
 				t.Fatalf("the kernel part names no door, or the arrival no request record: %v %v", k, st.Arrival)
 			}
 			db, ok, err := v.Get(dc.Bytes())
@@ -134,12 +135,23 @@ func TestRerunSameArrivalSameTimeScriptsOnce(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			want, err := cid.Prefix{Version: 1, Codec: cid.DagCBOR, MhType: mh.SHA2_256, MhLength: -1}.Sum(dagcbor.MustEncode(rec))
+			if _, has := door["received"]; has {
+				t.Fatalf("the door names a record received: %v", door)
+			}
+			sb, ok, err := v.Get(ac.Bytes())
+			if err != nil || !ok {
+				t.Fatalf("the stored request: %v %v", ok, err)
+			}
+			stored, err := dagcbor.Map(sb)
 			if err != nil {
 				return err
 			}
-			if got, ok := door["received"].(cid.Cid); !ok || !got.Equals(want) {
-				t.Fatalf("the record received %v, want the arrival's %s", door["received"], want)
+			sp, _ := stored["payload"].(map[string]any)
+			ap, _ := rec.(map[string]any)["payload"].(map[string]any)
+			for _, f := range []string{"method", "path", "query", "headers"} {
+				if fmt.Sprint(sp[f]) != fmt.Sprint(ap[f]) {
+					t.Fatalf("the stored request's %s %v, the arrival's %v", f, sp[f], ap[f])
+				}
 			}
 			return nil
 		}); err != nil {

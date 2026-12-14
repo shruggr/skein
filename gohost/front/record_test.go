@@ -35,7 +35,7 @@ func TestRecordValue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sig := dagcbor.Raw(dagcbor.MustEncode(map[string]any{"scheme": "brc104", "x": []byte{1}}))
+	sig := dagcbor.Raw(dagcbor.MustEncode(map[string]any{"sender": []byte{2}, "x": []byte{1}}))
 	got = dagcbor.MustEncode(Record{Method: "POST", Path: "/@a/x", Query: "?q", Headers: hs, Body: []byte("hi"), Signature: sig}.value())
 	if !bytes.Equal(got, want(map[string]any{"x-a": "1, 2", "content-type": "text/plain"}, []byte("hi"), sig)) {
 		t.Fatalf("full: %x", got)
