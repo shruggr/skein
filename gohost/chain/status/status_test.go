@@ -770,6 +770,69 @@ func TestSeveralFollowersStaleAndReproof(t *testing.T) {
 	})
 }
 
+// A HEAVIER BRANCH SHORTER THAN OURS: a transaction proven two blocks above the fork, a branch of one
+// harder header from the fork (more work, a lower tip) — the best chain has no header at the proof's
+// height. The STALE message is sent all the same, its body the new tip's header; the follower's chain
+// app asks the chain about the proof it holds, the chain refuses it (not on the active chain), and the
+// follow fact goes back to its first statement, the spend fact of its input to the zero hash. Before
+// the reorg, a stale message while the proof is still on the active chain states nothing.
+func TestShorterHeavierBranchStale(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		f := w.funded(1)
+		w.boot("s")
+		w.submit("s", f)
+		w.boot("a")
+		tx := w.c.Spend(f, 0, 900, nil)
+		w.submit("a", tx)
+		spend := fmt.Sprintf("%s%s.0", store.ChainSpendPrefix, f.TxID())
+		base := w.c.Height()
+		if _, err := w.svc.TakeHeaders(w.ctx, base+1, [][]byte{w.c.Empty()}); err != nil {
+			t.Fatal(err)
+		}
+		w.mine(tx) // at base+2
+		w.waitVersions("a", FollowName(*tx.TxID()), 2)
+		w.waitVersions("s", spend, 1)
+		w.quiet()
+
+		// Still on the active chain: a stale message (the tip's header) states nothing.
+		tip, err := w.svc.HeaderAt(w.svc.Tip().Height)
+		if err != nil || tip == nil {
+			t.Fatalf("%v %v", tip, err)
+		}
+		steps := w.steps("a")
+		if code := w.deliver("a", message(stalePath(*tx.TxID())+"0", tip)); code != "" {
+			t.Fatalf("a stale message over a proof on the active chain: %q", code)
+		}
+		w.quiet()
+		if fs := w.follows("a", *tx.TxID()); len(fs) != 2 || !w.provenIn("a", fs[1], *tx.TxID()) || w.steps("a") != steps+2 {
+			t.Fatalf("a proof on the active chain: %v", fs)
+		}
+
+		w.c.Fork(base)
+		if r, err := w.svc.TakeHeaders(w.ctx, base+1, [][]byte{w.c.Harder(0x1f7fffff)}); err != nil || r.Tip != base+1 {
+			t.Fatalf("a shorter heavier branch: %+v %v", r, err)
+		}
+		if h, err := w.svc.HeaderAt(base + 2); err != nil || h != nil {
+			t.Fatalf("a header at the proof's height: %v %v", h, err)
+		}
+		fs := w.waitVersions("a", FollowName(*tx.TxID()), 3)
+		if !fs[2].Equals(fs[0]) || w.provenIn("a", fs[2], *tx.TxID()) {
+			t.Fatalf("the stale restatement is not the first statement: %v", fs)
+		}
+		if sp := w.waitVersions("s", spend, 2); !chain.IsZero(sp[1]) {
+			t.Fatalf("the spend fact after the stale proof: %s", sp[1])
+		}
+		w.quiet()
+		for _, h := range []string{"a", "s"} {
+			ds := w.deliveries(h, stalePath(*tx.TxID()))
+			if len(ds) != 1 || taken(ds) != 1 {
+				t.Fatalf("%s's stale messages: %+v", h, ds)
+			}
+		}
+	})
+}
+
 // A PROVEN SPEND (successor of the output-spent test): another instance's submit spends output 0 of a
 // followed transaction; both mined: the follower gets the SPEND message POST /chain/spend/<txid>.0/<v>,
 // its body the spender's BEEF with its BUMP, and its spend fact names the spender's transaction; the

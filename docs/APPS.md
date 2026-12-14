@@ -602,7 +602,8 @@ ways:
 skein-sdk lib/thread.zig Passed.of, chain/src/record.zig Object -->
 - After a pass, the instance follows the transaction: the chain app states `chain/tx/<txid hex>`
   (display order), the BEEF typed. The chain app restates it when a proof arrives (the BEEF with its
-  BUMP), when that proof goes stale, or zeros when the transaction is rejected; and states
+  BUMP), when the chain no longer holds that proof on the active chain, or zeros when the transaction
+  is rejected; and states
   `chain/spend/<txid hex>.<vout>` when a spend of an output is proven.
   `sk.on("chain/tx/<txid hex>", "<class>")` starts a thread on each version.
 

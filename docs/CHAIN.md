@@ -44,8 +44,8 @@ every version is kept:
 | `chain/header/height/<n>` | our best chain's header there; the `bitcoin-block` zero hash above a shorter branch's tip |
 | `chain/tip` | the record `{height, hash}` |
 | `chain/proof/root/<root>/<txid>` | the BUMP record of a well-formed path covering a held transaction, under its own root |
-| `chain/proof/tx/<txid>` | the BUMP record proving it on our best chain; the `dag-cbor` zero hash when that proof went stale |
-| `chain/spend/<txid>.<vout>` | the proven spender (`bitcoin-tx` CID); the `bitcoin-tx` zero hash when its proof went stale |
+| `chain/proof/tx/<txid>` | the BUMP record proving it on our best chain; the `dag-cbor` zero hash when that proof is no longer on it |
+| `chain/spend/<txid>.<vout>` | the proven spender (`bitcoin-tx` CID); the `bitcoin-tx` zero hash when its proof is no longer on our best chain |
 
 A ZERO HASH is a codec's CID with an all-zero digest: "nothing is there now". A transaction is a
 `bitcoin-tx` block, never a fact. A proof is recorded under its own root whatever our headers say;
@@ -66,9 +66,9 @@ Its facts in a following instance:
 
 - `chain/tx/<txid hex>` (display order): the instance follows the transaction. Its value is a BEEF of
   the transaction, typed with the BEEF type, or the `dag-cbor` zero hash (rejected, or the proof its
-  first statement carried went stale).
+  first statement carried is not on the active chain).
 - `chain/spend/<txid hex>.<vout>`: the proven transaction spending that output, its `bitcoin-tx` ID;
-  its zero hash when that spender's proof went stale.
+  its zero hash when that spender's proof is not on the active chain.
 
 ### Following a transaction
 
@@ -96,13 +96,22 @@ path may carry an optional version part, `/<v>`, which the chain app does not re
 | row | role, type, check → handler | what the handler states |
 |---|---|---|
 | `POST /chain/proof/<txid>[/<v>]` | anyone, BUMP type, `chain.proof` → `chain.proven` | `chain/tx/<txid>` = the transaction's BEEF with this BUMP (its bytes from the first statement) |
-| `POST /chain/stale/<txid>[/<v>]` | anyone, header type, `chain.stale` → `chain.unproven` | `chain/tx/<txid>` restated: ZEROS when its first statement already carried the now stale proof, else the first statement again; each `chain/spend/…` whose spender's proof went stale, zeros |
+| `POST /chain/stale/<txid>[/<v>]` | anyone, header type, `chain.stale` → `chain.unproven` | the proofs the instance holds asked of the chain again (below): `chain/tx/<txid>` restated when its proof is refused — ZEROS when its first statement already carried a proof, else the first statement again; each `chain/spend/…` whose spender's proof is refused, zeros; a proof still on the active chain, nothing |
 | `POST /chain/spend/<txid>.<vout>[/<v>]` | anyone, BEEF type, `chain.spend` → `chain.spent` | `chain/spend/<txid>.<vout>` = the spender's ID (the check refuses `422` a subject that does not spend that output) |
 | `POST /chain/rejected/<txid>` | `chain.status`, no check → `chain.rejected` | `chain/tx/<txid>` = zeros, unless it holds a BEEF carrying the transaction's BUMP, or zeros already |
 
 Each check submits to the chain itself (the proof, the header, the spender's proof), so nothing the
 host says is trusted. A message for a transaction the instance does not follow states nothing; the
 request still lands as a step. A later proof restores a zeroed fact.
+
+A STALE PROOF is decided by asking the chain about the proof the instance holds, never by comparing
+heights or roots. The stale message's header, which `chain.stale` checks is on our best chain, only
+triggers the re-check. `chain.unproven` hands the chain (`submit`, `{proof}`, as `chain.proof` does)
+the BUMP of the latest `chain/tx/<txid>` BEEF, and the spender's BUMP of each `chain/spend/…` this
+transaction made (the spend message's BEEF, by the walk: fact → step → its thread's admitting step →
+the request). The chain passes a proof only on our best chain: a pass means it is still on the active
+chain and nothing is stated; a refusal is the chain's answer, writes nothing and fails nothing, and
+the handler restates.
 <!-- skein-chain src/main.zig, etc/app.json -->
 
 ### `submit`
@@ -159,7 +168,8 @@ position (the module's read `bump`).
   to the instances concerned (`store.Engine.Holders`): a proof (`chain/proof/tx/<txid>` stated) to the
   transaction's followers, its body the BUMP; a stale proof (a `chain/header/height/<n>` replaced: each
   transaction proven under the old root) to its followers and the holders of a spend of one of its
-  inputs, its body the header now best there; a spend (`chain/spend/<txid>.<vout>` stated) to the
+  inputs, its body a header on the active chain — the one now best at that height, or the tip's when a
+  heavier branch shorter than ours left none there; a spend (`chain/spend/<txid>.<vout>` stated) to the
   followers of txid, its body the spender's BEEF; a rejection statement (below) as it is. `<v>` is the
   causing chain fact's version. An instance that begins following a transaction gets at once what the
   chain already holds of it.
@@ -185,9 +195,3 @@ These are built and work as described, and are not settled:
   as the chain's opaque bytes and no `id`; a version that is a zero hash has `record` null.
   <!-- kernel-zig/src/program.zig; skein-sdk lib/sk.zig sourceQuery -->
 
-## Known gaps
-
-- A heavier branch that is shorter than our chain: a proof at a height above the new tip is told
-  stale to its followers only once our best chain has a header at that height again (the stale message
-  carries the header now best there; until then there is none to send).
-  <!-- gohost/chain/status/status.go stale record -->

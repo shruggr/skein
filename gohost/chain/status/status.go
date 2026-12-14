@@ -19,8 +19,10 @@
 //   - the chain's `chain/header/height/<n>` replacing a header (a reorg): each transaction proven
 //     under the replaced header's merkle root (`chain/proof/root/<old root>/`, the version before
 //     read: every version is kept) gets the STALE message, POST /chain/stale/<txid hex>/<v>, its
-//     body the 80-byte header now best at that height (chain.Service.HeaderAt), to each follower of
-//     the transaction and each holder of a spend of one of its inputs;
+//     body a header on the active chain — the 80-byte header now best at that height, or the tip's
+//     when the best chain has none there (a heavier branch shorter than ours) (chain.Service.HeaderAt)
+//     — to each follower of the transaction and each holder of a spend of one of its inputs; the
+//     follower's chain app asks the chain again about the proof it holds;
 //   - the `chain` instance's `chain/rejected/<txid>` (the signed rejection statement the chain app
 //     made there): the stated record AS IS, to each follower of the transaction;
 //   - an instance's FIRST version of `chain/tx/<txid>` (it began following): to that instance, the
@@ -599,7 +601,7 @@ func (s *Service) ended(ws []*tell.Work) {
 }
 
 // record: the request record j delivers, as the chain holds it now (nil: nothing to deliver — a
-// proof or spender gone since, no header at the height now, the rejection not held).
+// proof or spender gone since, the rejection not held).
 func (s *Service) record(j job) (any, string, error) {
 	msg := func(path string, body []byte) (any, string, error) {
 		rec := front.Record{Method: http.MethodPost, Path: path, Headers: map[string]string{"content-type": "application/octet-stream"}, Body: body}
@@ -620,7 +622,13 @@ func (s *Service) record(j job) (any, string, error) {
 		}
 		return msg(fmt.Sprintf("%s%s.%d%s", SpendPath, j.txid, j.vout, v), b)
 	case kStale:
+		// A header on the active chain: the best chain's at that height, or — a reorg to a heavier
+		// branch shorter than ours left none there — the tip's. It only makes the follower's chain
+		// app ask the chain again about the proof it holds.
 		b, err := s.c.Chain.HeaderAt(j.height)
+		if err == nil && b == nil {
+			b, err = s.c.Chain.HeaderAt(s.c.Chain.Tip().Height)
+		}
 		if err != nil || b == nil {
 			return nil, "", err
 		}
