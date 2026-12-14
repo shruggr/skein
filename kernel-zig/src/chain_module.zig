@@ -1,7 +1,7 @@
 // The chain module (kernel-app section 6): the root of `zig build chain` → zig-out/chain/skein-chain.wasm.
 // The chain is part of the host interface: the SDK's chain module, built to its own wasm and run by
 // the host as it runs the auth and fuel modules — never inside the kernel. Its public methods and
-// their wire shapes are chain_methods.zig's (headers, follow, proof, network, beef, reject, status).
+// their wire shapes are chain_methods.zig's (headers, network, beef, proof, header, bump, spendBeef).
 // The Go host's loader is gohost/chain (module.go), its committed copy gohost/chainwasm.
 //
 // The kernel's conventions (wasm.zig):

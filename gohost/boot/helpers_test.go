@@ -26,6 +26,7 @@ import (
 	"github.com/shruggr/skein/gohost/store/mem"
 	"github.com/shruggr/skein/gohost/store/pebble"
 	"github.com/shruggr/skein/gohost/testsupport/duetest"
+	"github.com/shruggr/skein/gohost/testsupport/fixture"
 )
 
 // The repository root (gohost/boot → ..).
@@ -171,19 +172,22 @@ func jsonList(l []string) (string, error) {
 	return s + "]", nil
 }
 
-// layout: a temp dir with ts/ (installs ../txstatus), ov/ (installs ../overlay), and txstatus/,
-// overlay/ copied from the committed kernel-zig fixtures (test/call/txstatus, test/boot/overlay; or
-// the overlay from overlayDir when given: its etc/ and bin/).
-type layout struct{ dir, ts, ov, txstatus, overlay string }
+// layout: a temp dir with ts/ (installs ../chain, ../txstatus), ov/ (installs ../chain, ../overlay),
+// and chain/, txstatus/, overlay/ copied from the committed kernel-zig fixtures (test/boot/chain — or
+// SKEIN_CHAIN_DIR, fixture.Chain — test/call/txstatus, test/boot/overlay; or the overlay from
+// overlayDir when given: its etc/ and bin/). The chain app comes first: the others' rows name its
+// check chain.beef.
+type layout struct{ dir, ts, ov, chain, txstatus, overlay string }
 
 func newLayout(t testing.TB, overlayDir string) layout {
 	t.Helper()
 	d := t.TempDir()
-	l := layout{dir: d, ts: filepath.Join(d, "ts"), ov: filepath.Join(d, "ov"), txstatus: filepath.Join(d, "txstatus"), overlay: filepath.Join(d, "overlay")}
-	image(t, l.ts, "../txstatus")
-	image(t, l.ov, "../overlay")
+	l := layout{dir: d, ts: filepath.Join(d, "ts"), ov: filepath.Join(d, "ov"), chain: filepath.Join(d, "chain"), txstatus: filepath.Join(d, "txstatus"), overlay: filepath.Join(d, "overlay")}
+	image(t, l.ts, "../chain", "../txstatus")
+	image(t, l.ov, "../chain", "../overlay")
 	for _, sub := range []string{"etc", "bin"} {
 		copyDir(t, filepath.Join(root, "kernel-zig", "test", "call", "txstatus", sub), filepath.Join(l.txstatus, sub))
+		copyDir(t, filepath.Join(fixture.Chain(), sub), filepath.Join(l.chain, sub))
 	}
 	if overlayDir == "" {
 		copyDir(t, filepath.Join(root, "kernel-zig", "test", "boot", "overlay"), l.overlay)

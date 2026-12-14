@@ -1,5 +1,6 @@
 // Package fixture boots the chain slice's fixture app txstatus (kernel-zig/test/call/txstatus; its
-// README says how) for a test: the files skein_boot reads, as git blobs in a source store.
+// README says how) over the chain app (Chain) for a test: the files skein_boot reads, as git blobs in a
+// source store.
 package fixture
 
 import (
@@ -24,8 +25,21 @@ func Root() string {
 	return filepath.Join(filepath.Dir(f), "..", "..", "..")
 }
 
-// Txstatus: the fixture app's folder.
+// Txstatus: the fixture app's folder. Its rows name the chain app's check chain.beef and its
+// handlers call chain.follow: an image installs the chain app (Chain) before it.
 func Txstatus() string { return filepath.Join(Root(), "kernel-zig", "test", "call", "txstatus") }
+
+// ChainEnv: the variable naming a skein-chain folder (etc/app.json, bin/*.wasm).
+const ChainEnv = "SKEIN_CHAIN_DIR"
+
+// Chain: the chain app's folder: SKEIN_CHAIN_DIR when set, else the kernel's committed copy
+// (kernel-zig/test/boot/chain).
+func Chain() string {
+	if d := os.Getenv(ChainEnv); d != "" {
+		return d
+	}
+	return filepath.Join(Root(), "kernel-zig", "test", "boot", "chain")
+}
 
 // Identity: the secp256k1 generator, compressed (a valid identity key).
 var Identity, _ = hex.DecodeString("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")

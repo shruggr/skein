@@ -34,6 +34,7 @@ import (
 	"github.com/shruggr/skein/gohost/store/mem"
 	"github.com/shruggr/skein/gohost/store/pebble"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
+	"github.com/shruggr/skein/gohost/testsupport/fixture"
 	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
@@ -302,7 +303,7 @@ type countingView struct {
 }
 
 var headerKeys = [][]byte{
-	append([]byte{'v'}, chain.HeaderPrefix...),
+	append([]byte{'v'}, chain.App+"/header/"...), // every header fact: by height, hash and root
 	append(append([]byte{'v'}, chain.TipName...), 0),
 }
 
@@ -414,7 +415,7 @@ type env struct {
 	c    *chaintest.Chain
 
 	mu     sync.Mutex
-	saved  []store.Fact // the chain facts reported, in order
+	saved  []store.Fact // the chain facts and the instances' follow facts reported, in order
 	booted map[string]bool
 }
 
@@ -439,7 +440,7 @@ func (e *env) openPool(base store.Engine) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		for _, f := range s.Facts {
-			if f.Chain {
+			if f.Chain || strings.HasPrefix(f.Name, store.ChainTxPrefix) {
 				e.saved = append(e.saved, f)
 			}
 		}
@@ -474,37 +475,22 @@ func (e *env) start(c chain.Config) (*chain.Service, error) {
 	return s, s.Start(e.ctx)
 }
 
-// broadcasts: the transactions whose status the store reported saved pending, once per (txid,
-// version), in order: what the broadcaster is told to send (gohost/broadcast).
+// broadcasts: the transactions an instance's follow fact (chain/tx/<txid>) was reported saved for,
+// its value not the zero hash, once per transaction, in order: what the broadcaster is told to take
+// (gohost/broadcast: a row per transaction, keyed by txid).
 func (e *env) broadcasts() []chainhash.Hash {
 	e.t.Helper()
 	e.mu.Lock()
 	saved := append([]store.Fact(nil), e.saved...)
 	e.mu.Unlock()
-	v, err := e.base.ChainView()
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	defer v.Close()
 	var out []chainhash.Hash
 	seen := map[string]bool{}
 	for _, f := range saved {
-		t, ok := strings.CutPrefix(f.Name, chain.App+"/tx/")
-		if !ok || seen[f.Name+"\x00"+string(f.Version)] {
+		t, ok := strings.CutPrefix(f.Name, store.ChainTxPrefix)
+		if f.Chain || !ok || seen[t] || chain.IsZero(f.Record) {
 			continue
 		}
-		seen[f.Name+"\x00"+string(f.Version)] = true
-		b, ok, err := v.Get(f.Record.Bytes())
-		if err != nil || !ok {
-			e.t.Fatalf("the record of %s: %v %v", f.Name, ok, err)
-		}
-		rec, err := dagcbor.Map(b)
-		if err != nil {
-			e.t.Fatal(err)
-		}
-		if rec["status"] != "pending" {
-			continue
-		}
+		seen[t] = true
 		h, err := chainhash.NewHashFromHex(t)
 		if err != nil {
 			e.t.Fatal(err)
@@ -514,13 +500,15 @@ func (e *env) broadcasts() []chainhash.Hash {
 	return out
 }
 
-// firedNames: the names of the chain facts the store reported saved, in order.
+// firedNames: the names of the chain area's facts the store reported saved, in order.
 func (e *env) firedNames() []string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	var out []string
 	for _, f := range e.saved {
-		out = append(out, f.Name)
+		if f.Chain {
+			out = append(out, f.Name)
+		}
 	}
 	return out
 }
@@ -542,57 +530,86 @@ func (e *env) funded(n int) *transaction.Transaction {
 	return f
 }
 
-func (e *env) status(tx *transaction.Transaction) string {
+// proven: whether tx is proven on our best chain (chain/proof/tx/<txid> names a BUMP record).
+func (e *env) proven(tx *transaction.Transaction) bool {
 	e.t.Helper()
-	r, err := e.s.Status(e.ctx, *tx.TxID())
+	ok, err := e.s.Proven(*tx.TxID())
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if r == nil {
-		return ""
-	}
-	return r.Text("status")
+	return ok
 }
 
-func (e *env) wantStatus(tx *transaction.Transaction, want string) *chain.Record {
+// wantProven: tx proven on our best chain: chain/proof/tx/<txid> names the BUMP record that
+// chain/proof/root/<root>/<txid> names under the root of tx's path, the record held, at height.
+func (e *env) wantProven(tx *transaction.Transaction, height uint32) {
 	e.t.Helper()
-	r, err := e.s.Status(e.ctx, *tx.TxID())
+	r, err := e.s.Latest(chain.ProofTxName(*tx.TxID()))
+	if err != nil || r == nil || chain.IsZero(r.CID) {
+		e.t.Fatalf("%s: not proven (%v %v)", tx.TxID(), r, err)
+	}
+	if h, ok := r.Uint("height"); !ok || h != uint64(height) {
+		e.t.Fatalf("%s: proven at %v, want %d", tx.TxID(), r.Fields["height"], height)
+	}
+	root, err := tx.MerklePath.ComputeRoot(tx.TxID())
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	got := ""
-	if r != nil {
-		got = r.Text("status")
+	u, err := e.s.Latest(proofRootName(*root, *tx.TxID()))
+	if err != nil || u == nil || !u.CID.Equals(r.CID) {
+		e.t.Fatalf("%s: the proof under its root %v %v, want %s", tx.TxID(), u, err, r.CID)
 	}
-	if got != want {
-		e.t.Fatalf("%s: status %q, want %q (%v)", tx.TxID(), got, want, r)
-	}
-	return r
 }
 
-// wantReorged: tx back to pending, reason reorged (the old chain's "seen").
-func (e *env) wantReorged(tx *transaction.Transaction) {
+// wantUnproven: tx is not proven on our best chain: no chain/proof/tx/<txid>, or the zero hash.
+func (e *env) wantUnproven(tx *transaction.Transaction) {
 	e.t.Helper()
-	if r := e.wantStatus(tx, "pending"); r.Text("reason") != "reorged" {
-		e.t.Fatalf("%s: %v, want pending, reorged", tx.TxID(), r.Fields)
+	if e.proven(tx) {
+		e.t.Fatalf("%s: proven", tx.TxID())
 	}
 }
 
-func outputName(tx *transaction.Transaction, vout uint32) string {
-	return fmt.Sprintf("chain/output/%s.%d", tx.TxID(), vout)
+// wantStale: tx's proof went stale: chain/proof/tx/<txid> was a BUMP record and is now the dag-cbor
+// zero hash.
+func (e *env) wantStale(tx *transaction.Transaction) {
+	e.t.Helper()
+	vs, err := e.s.Versions(chain.ProofTxName(*tx.TxID()))
+	if err != nil || len(vs) < 2 {
+		e.t.Fatalf("%s: %d versions of its proof fact %v", tx.TxID(), len(vs), err)
+	}
+	if last := vs[len(vs)-1]; !last.CID.Equals(chain.ZeroDagCbor) || chain.IsZero(vs[len(vs)-2].CID) {
+		e.t.Fatalf("%s: its proof fact %s after %s, want the dag-cbor zero after a BUMP record", tx.TxID(), last.CID, vs[len(vs)-2].CID)
+	}
 }
 
-func (e *env) wantOutput(src *transaction.Transaction, vout uint32, state string, by *transaction.Transaction) {
+// proofRootName: chain/proof/root/<root>/<txid>.
+func proofRootName(root, txid chainhash.Hash) string {
+	return fmt.Sprintf("%s/proof/root/%s/%s", chain.App, root, txid)
+}
+
+// wantSpend: chain/spend/<src>.<vout>: by nil — no such fact; else the bitcoin-tx CID of by (by
+// proven on our best chain spends it).
+func (e *env) wantSpend(src *transaction.Transaction, vout uint32, by *transaction.Transaction) {
 	e.t.Helper()
-	r, err := e.s.Latest(outputName(src, vout))
+	r, err := e.s.Latest(chain.SpendName(*src.TxID(), vout))
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if r == nil || r.Text("state") != state {
-		e.t.Fatalf("output %s.%d: %v, want %s by %s", src.TxID(), vout, r, state, by.TxID())
+	switch {
+	case by == nil && r != nil:
+		e.t.Fatalf("output %s.%d: spent by %s, want no spend fact", src.TxID(), vout, r.CID)
+	case by != nil && (r == nil || !r.CID.Equals(chain.TxCID(*by.TxID()))):
+		e.t.Fatalf("output %s.%d: %v, want spent by %s", src.TxID(), vout, r, by.TxID())
 	}
-	if l, ok := r.Link("spentBy"); !ok || !l.Equals(chain.TxCID(*by.TxID())) {
-		e.t.Fatalf("output %s.%d: spent by %v, want %s", src.TxID(), vout, r.Fields["spentBy"], by.TxID())
+}
+
+// wantSpendZero: chain/spend/<src>.<vout> named a spender and is now the bitcoin-tx zero hash (that
+// spender's proof went stale).
+func (e *env) wantSpendZero(src *transaction.Transaction, vout uint32) {
+	e.t.Helper()
+	vs, err := e.s.Versions(chain.SpendName(*src.TxID(), vout))
+	if err != nil || len(vs) < 2 || !vs[len(vs)-1].CID.Equals(chain.ZeroTx) || chain.IsZero(vs[len(vs)-2].CID) {
+		e.t.Fatalf("output %s.%d: %v %v, want a spender then the bitcoin-tx zero", src.TxID(), vout, vs, err)
 	}
 }
 
@@ -707,8 +724,8 @@ func (e *env) image(h string, given map[string][]byte, image []any, apps map[str
 	}
 }
 
-// boot: instance h made (once) from the default image with the fixture app txstatus installed
-// (kernel-zig/test/call/txstatus).
+// boot: instance h made (once) from the default image with the chain app (fixture.Chain) installed
+// first, then the fixture app txstatus over it (kernel-zig/test/call/txstatus).
 func (e *env) boot(h string) {
 	e.t.Helper()
 	if e.booted[h] {
@@ -716,9 +733,10 @@ func (e *env) boot(h string) {
 	}
 	given := map[string][]byte{}
 	img := walk(e.t, given, filepath.Join(root, "images", "default"))
-	img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": gitBlob(e.t, given, []byte(`{"install": ["../txstatus"]}`))})
+	img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": gitBlob(e.t, given, []byte(`{"install": ["../chain", "../txstatus"]}`))})
+	ch := walk(e.t, given, fixture.Chain())
 	app := walk(e.t, given, filepath.Join(root, "kernel-zig", "test", "call", "txstatus"))
-	e.image(h, given, img, map[string]any{"../txstatus": app})
+	e.image(h, given, img, map[string]any{"../chain": ch, "../txstatus": app})
 	e.booted[h] = true
 }
 
@@ -947,10 +965,67 @@ func (e *env) versions(h, name string) []map[string]any {
 	return out
 }
 
-// follows: every version of instance h's follow fact of tx (kernel/chain/tx/<txid>), oldest first.
+// follows: every version of instance h's follow fact of tx (the chain app's chain/tx/<txid>), oldest
+// first, each its record decoded (a typed BEEF's: the BEEF type's envelope {form, beef, txid, …}).
 func (e *env) follows(h string, tx *transaction.Transaction) []map[string]any {
 	e.t.Helper()
-	return e.versions(h, "kernel/chain/tx/"+tx.TxID().String())
+	return e.versions(h, store.ChainTxPrefix+tx.TxID().String())
+}
+
+// followsIn: whether instance h's set holds a follow fact of tx, read on the store itself (not
+// through the pool: a save hook may ask it).
+func (e *env) followsIn(h string, tx *transaction.Transaction) bool {
+	e.t.Helper()
+	v, err := e.base.View(h)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer v.Close()
+	fs, err := store.Under(v, store.ChainTxPrefix+tx.TxID().String())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return len(fs) > 0
+}
+
+// wantFollows: instance h follows tx: one statement of chain/tx/<txid>, a typed BEEF of tx (its
+// envelope names tx; the read row reads it back as the BEEF object).
+func (e *env) wantFollows(h string, tx *transaction.Transaction) map[string]any {
+	e.t.Helper()
+	fs := e.follows(h, tx)
+	if len(fs) != 1 || fs[0]["txid"] != tx.TxID().String() {
+		e.t.Fatalf("%s follows %s: %v", h, tx.TxID(), fs)
+	}
+	if _, ok := fs[0]["beef"].(cid.Cid); !ok {
+		e.t.Fatalf("%s follows %s: not a BEEF envelope %v", h, tx.TxID(), fs[0])
+	}
+	if w := e.followed(h, tx); w != "beef" {
+		e.t.Fatalf("%s follows %s: read as %q, want beef", h, tx.TxID(), w)
+	}
+	return fs[0]
+}
+
+// followed: what instance h's read row /txstatus/tx/<txid> answers its follow fact of tx is: "beef"
+// (a typed BEEF, hydrated), "zero", "other"; "" none (the row answers 404 when it holds nothing).
+func (e *env) followed(h string, tx *transaction.Transaction) string {
+	e.t.Helper()
+	rec := map[string]any{"kind": "request", "payload": map[string]any{"method": "GET", "path": "/txstatus/tx/" + tx.TxID().String(), "query": "", "headers": map[string]any{}, "body": []byte{}}}
+	x := e.checkArrival(h, arrival{a: map[string]any{"request": map[string]any{"record": rec}}, at: tick()})
+	if x.e.Response == nil {
+		e.t.Fatalf("the read of %s at %s: no response", tx.TxID(), h)
+	}
+	if x.e.Response.Status == 404 {
+		return ""
+	}
+	if x.e.Response.Status != 200 {
+		e.t.Fatalf("the read of %s at %s: %+v", tx.TxID(), h, x.e.Response.Map())
+	}
+	body, err := dagcbor.Map(x.e.Response.Body)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	w, _ := body["followed"].(string)
+	return w
 }
 
 // wantCommitted: r is a committed submit of tx (200, the txid answered).

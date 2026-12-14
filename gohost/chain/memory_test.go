@@ -65,13 +65,9 @@ func TestMemoryEqualsStoreAfterReorg(t *testing.T) {
 		}
 		memEqualsStore(t, e)
 		for h := uint32(4); h <= 5; h++ {
-			r, err := e.s.Latest(chain.HeaderName(h))
-			if err != nil || r == nil {
-				t.Fatalf("the fact at %d: %v", h, err)
-			}
-			n, ok := r.Uint("height")
-			if !ok || n != uint64(h) || r.Fields["hash"] != nil || r.Fields["header"] != nil || len(r.Fields) != 4 { // kind, event, app, height
-				t.Fatalf("the fact at %d: %v", h, r.Fields)
+			r, err := e.s.Latest(chain.HeightName(h))
+			if err != nil || r == nil || !r.CID.Equals(chain.ZeroBlock) || r.Fields != nil {
+				t.Fatalf("the fact at %d: %v %v, want the bitcoin-block zero hash", h, r, err)
 			}
 			if _, header := chain.Mem(e.s).At(h); header {
 				t.Fatalf("memory holds a header at %d", h)
@@ -111,8 +107,8 @@ func TestMemoryUnchangedWhenWriteRefused(t *testing.T) {
 }
 
 // A header write whose outcome is unknown (it landed; the engine said it failed) leaves memory
-// stale: the next write reloads it from the store, and the follow-on of the write that landed is
-// written (a transaction mined under the header it replaced goes back).
+// stale: the next write reloads it from the store; the write that landed stated what the reorg moved
+// (a transaction proven under the header it replaced: its proof and its spend the zero hash).
 func TestMemoryReloadedAfterWriteError(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(1)
@@ -134,7 +130,8 @@ func TestMemoryReloadedAfterWriteError(t *testing.T) {
 		if e.s.Tip().Height != base+3 {
 			t.Fatalf("tip %+v", e.s.Tip())
 		}
-		e.wantReorged(g)
+		e.wantStale(g)
+		e.wantSpendZero(f, 0)
 	})
 }
 
@@ -218,8 +215,7 @@ func TestPartWhileMemoryLagsRefused(t *testing.T) {
 		if !ran || !errors.Is(err, pool.ErrContended) {
 			t.Fatalf("a part made while memory lagged: ran %v, %v", ran, err)
 		}
-		e.wantStatus(g, "")
-		if e.logLen("a") != n {
+		if e.holds(g) || e.proven(g) || len(e.follows("a", g)) != 0 || e.logLen("a") != n {
 			t.Fatal("written")
 		}
 		memEqualsStore(t, e)

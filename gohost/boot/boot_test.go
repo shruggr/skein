@@ -15,6 +15,7 @@ import (
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/apptest"
+	"github.com/shruggr/skein/gohost/testsupport/fixture"
 )
 
 var bg = context.Background()
@@ -50,7 +51,7 @@ func TestTxstatusAndOverlay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.Join(ts.Apps, ",") != "kernel,txstatus" { // the app kernel: the kernel this host added (plan-ka-kernelcode K-N4)
+			if strings.Join(ts.Apps, ",") != "chain,kernel,txstatus" { // the app kernel: the kernel this host added (plan-ka-kernelcode K-N4)
 				t.Fatalf("%+v", ts)
 			}
 			// one Writer for Made's look, one per skein_boot call (need, then made; kernel-app stage 4:
@@ -58,17 +59,17 @@ func TestTxstatusAndOverlay(t *testing.T) {
 			if n := sp.count(sp.writers, tsHandle); n != 3 {
 				t.Errorf("ts: %d writers of the set", n)
 			}
-			if n := rows(t, p, tsHandle); n != 15 { // the default image's 6 and txstatus's 9
+			if n := rows(t, p, tsHandle); n != 18 { // the default image's 6, the chain app's 4 and txstatus's 8
 				t.Errorf("ts: %d rows", n)
 			}
 			ov, err := m.Create(bg, "ov1", l.ov)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.Join(ov.Apps, ",") != "kernel,overlay" {
+			if strings.Join(ov.Apps, ",") != "chain,kernel,overlay" {
 				t.Fatalf("%+v", ov)
 			}
-			if n := rows(t, p, "ov1"); n != 21 {
+			if n := rows(t, p, "ov1"); n != 25 { // the default image's 6, the chain app's 4 and the overlay's 15
 				t.Errorf("overlay: %d rows", n)
 			}
 			// made: its set's first step; nothing of the host's written
@@ -112,21 +113,22 @@ func TestInsideEntry(t *testing.T) {
 	s := newSpy(newMemStore())
 	m, p, _ := newMaker(t, firstEngine(t), s)
 	d := t.TempDir()
-	img := image(t, filepath.Join(d, "img"), "apps/txstatus")
+	img := image(t, filepath.Join(d, "img"), "apps/chain", "apps/txstatus")
 	for _, sub := range []string{"etc", "bin"} {
+		copyDir(t, filepath.Join(fixture.Chain(), sub), filepath.Join(img, "apps", "chain", sub))
 		copyDir(t, filepath.Join(root, "kernel-zig", "test", "call", "txstatus", sub), filepath.Join(img, "apps", "txstatus", sub))
 	}
 	in, err := m.Create(bg, "inside", img)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(in.Apps, ",") != "kernel,txstatus" {
+	if strings.Join(in.Apps, ",") != "chain,kernel,txstatus" {
 		t.Fatalf("%+v", in)
 	}
 	if n := s.count(s.writers, "inside"); n != 2 {
 		t.Errorf("%d writers: want Made's and one skein_boot", n)
 	}
-	if n := rows(t, p, "inside"); n != 15 { // the default image's 6 and txstatus's 9
+	if n := rows(t, p, "inside"); n != 18 { // the default image's 6, the chain app's 4 and txstatus's 8
 		t.Errorf("%d rows", n)
 	}
 }
@@ -217,7 +219,7 @@ func TestExists(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if n := rows(t, p, "ov1"); n != 21 || in.Handle != "ov1" {
+	if n := rows(t, p, "ov1"); n != 25 || in.Handle != "ov1" {
 		t.Errorf("%d rows", n)
 	}
 }

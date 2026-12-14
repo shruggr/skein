@@ -9,6 +9,8 @@ package slice
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -30,6 +32,7 @@ import (
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/testsupport/apptest"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
+	"github.com/shruggr/skein/gohost/testsupport/fixture"
 )
 
 // The repository root (gohost/slice → ..).
@@ -59,8 +62,9 @@ func diskDir(t testing.TB) string {
 	return d
 }
 
-// image: a folder images/default's etc/ + etc/apps.json installing the app folder (absolute).
-func image(t testing.TB, dir, app string) string {
+// image: a folder images/default's etc/ + etc/apps.json installing the app folders (absolute), in
+// order.
+func image(t testing.TB, dir string, apps ...string) string {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Join(dir, "etc"), 0o755); err != nil {
 		t.Fatal(err)
@@ -74,11 +78,19 @@ func image(t testing.TB, dir, app string) string {
 			t.Fatal(err)
 		}
 	}
-	abs, err := filepath.Abs(app)
+	install := make([]string, len(apps))
+	for i, app := range apps {
+		abs, err := filepath.Abs(app)
+		if err != nil {
+			t.Fatal(err)
+		}
+		install[i] = abs
+	}
+	b, err := json.Marshal(map[string]any{"install": install})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "etc", "apps.json"), []byte(fmt.Sprintf(`{"install": [%q]}`, abs)), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "etc", "apps.json"), b, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	return dir
@@ -90,6 +102,7 @@ type opts struct {
 	disk   bool                    // the home on the real disk
 	answer time.Duration           // AnswerWait; 0 → the host's default
 	app    func(testing.TB) string // the app the instances are made from; nil → apptest.Overlay
+	chain  bool                    // the chain app (fixture.Chain) installed first (an app naming chain.beef); always with the overlay
 }
 
 // env: a whole host started by host.Start, its chain builder and tracker, an HTTP client.
@@ -135,11 +148,20 @@ func prepare(t testing.TB, b enginetest.Backend, o opts) *env {
 	}
 	e := &env{t: t, b: b, c: chaintest.New(t), tr: newTracker(), demo: o.app == nil, root: apptest.Root(t),
 		client:  &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 256}},
-		ovImage: image(t, filepath.Join(t.TempDir(), "ov"), ovApp)}
+		ovImage: image(t, filepath.Join(t.TempDir(), "ov"), apps(o, ovApp)...)}
 	e.cfg = host.Config{Home: home, Network: host.Regtest, Listen: "127.0.0.1:0",
 		Runtime: b.New, Log: quiet, AnswerWait: o.answer}
 	t.Cleanup(e.stop)
 	return e
+}
+
+// apps: what the instances' image installs: the chain app first when o asks for it (or the app is the
+// overlay), then app.
+func apps(o opts, app string) []string {
+	if o.chain || o.app == nil {
+		return []string{fixture.Chain(), app}
+	}
+	return []string{app}
 }
 
 // start: host.Start on the env's home and Config, then the instances the env made started.
@@ -182,7 +204,9 @@ func (e *env) stop() {
 	e.h = nil
 }
 
-// overlays: overlay instances made through the Maker, GOMAXPROCS at a time.
+// overlays: overlay instances made through the Maker, GOMAXPROCS at a time, each granting
+// chain.status to the chain instance's key as the stock host's make does (its signed rejections pass
+// the chain app's row /chain/rejected/).
 func (e *env) overlays(handles ...string) {
 	e.t.Helper()
 	work := make(chan string)
@@ -193,7 +217,8 @@ func (e *env) overlays(handles ...string) {
 		go func() {
 			defer wg.Done()
 			for hd := range work {
-				if _, err := e.h.Maker().Create(context.Background(), hd, e.ovImage); err != nil {
+				grants := map[string][]string{host.RejectRole: {hex.EncodeToString(e.identity(host.ChainInstance))}}
+				if _, err := e.h.Maker().CreateGranting(context.Background(), hd, e.ovImage, grants); err != nil {
 					errs <- fmt.Errorf("%s: %w", hd, err)
 				} else if e.madeHere(hd); e.demo {
 					if err := e.setUp(hd); err != nil {

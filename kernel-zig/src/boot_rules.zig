@@ -429,7 +429,7 @@ fn run(c: *Ctx, in: Input) Err!Plan {
             if (!met) return c.no("{s}: requires {s}: no installed app provides it", .{ x.checked.name, r });
         }
         for (x.checked.routes) |r| {
-            for (try bm.refsOf(a, r)) |ref| try refCheck(c, apps.items, i, ref, r, x.checked.asks("chain")); // R67
+            for (try bm.refsOf(a, r)) |ref| try refCheck(c, apps.items, i, ref, r); // R67
             try keyCheck(c, rows.items, r, "row"); // R68
             try rows.append(r); // R71
         }
@@ -441,11 +441,9 @@ fn run(c: *Ctx, in: Input) Err!Plan {
     };
     for (own) |r| {
         try keyCheck(c, rows.items, r, "etc/apps.json: routes:");
-        const h = Value.str(r.get("handler")) orelse "";
-        const owner: ?usize = if (dispatch.fnRef(h)) |f| appIndex(apps.items, f.app) else null;
         for (try bm.refsOf(a, r)) |ref| {
-            if (std.mem.startsWith(u8, ref, "kernel.") and !std.mem.eql(u8, ref, "kernel.beef")) continue;
-            try refCheck(c, apps.items, null, ref, r, if (owner) |o| apps.items[o].checked.asks("chain") else false);
+            if (std.mem.startsWith(u8, ref, "kernel.")) continue;
+            try refCheck(c, apps.items, null, ref, r);
         }
         try rows.append(r);
     }
@@ -583,17 +581,10 @@ fn keyCheck(c: *Ctx, held: []const Value, r: Value, what: []const u8) Err!void {
 
 /// R67, R75 (ruling Q1): a function reference names the row's own
 /// app or an app installed by an earlier entry (`self` null: any app of the image: root's own rows).
-/// `kernel.beef` is the kernel's BEEF check (kernel-app section 6: the chain is part of the host
-/// interface, never an app), accepted only when the row's app asks `services: ["chain"]` (a rejection
-/// is the kernel operation `reject`). A
-/// role is an own key of the app's programs (J1); "<app>.<fn>" needs exactly one program.
-fn refCheck(c: *Ctx, apps: []const App, self: ?usize, ref: []const u8, row: Value, asks_chain: bool) Err!void {
+/// A role is an own key of the app's programs (J1); "<app>.<fn>" needs exactly one program.
+fn refCheck(c: *Ctx, apps: []const App, self: ?usize, ref: []const u8, row: Value) Err!void {
     const f = dispatch.fnRef(ref) orelse return; // the row rule refused it already
     const key = try bm.Key.of(row).show(c.a);
-    if (std.mem.eql(u8, ref, "kernel.beef")) {
-        if (asks_chain) return;
-        return c.no("row {s}: {s}: the row's app does not ask the chain service (services: [\"chain\"])", .{ key, ref });
-    }
     var target: ?usize = null;
     if (self) |s| {
         if (std.mem.eql(u8, apps[s].checked.name, f.app)) return; // its own: checked with the manifest (R51)

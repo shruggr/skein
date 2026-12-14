@@ -16,7 +16,7 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
-	"github.com/shruggr/skein/gohost/chain"
+	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
@@ -64,7 +64,7 @@ func TestKillChild(t *testing.T) {
 // Start after a kill at many points: a host process SIGKILLed at random moments while submissions to
 // the fixture app run, started again on the same home each time (real disk under /var/tmp). Every
 // start completes; at the end every submission (answered before or not) sent again is answered, the
-// chain holds each transaction once, and the follower records each one's status.
+// chain holds each transaction, ts follows each once (its follow fact stated once), and records it.
 func TestKill(t *testing.T) {
 	if testing.Short() {
 		t.Skip("short")
@@ -148,9 +148,17 @@ func TestKill(t *testing.T) {
 		}
 	}
 	for i := 0; i < next; i++ {
-		v.wantStatus("ts", *txs[i].TxID(), "pending")
-		if vs, err := v.h.Chain().Versions(chain.TxName(*txs[i].TxID())); err != nil || len(vs) != 1 {
-			t.Fatalf("submission %d: the chain's status fact has %d versions (%v)", i, len(vs), err)
+		v.wantStatus("ts", *txs[i].TxID(), followed)
+		if _, err := v.h.Chain().Tx(context.Background(), *txs[i].TxID()); err != nil {
+			t.Fatalf("submission %d: the chain does not hold it: %v", i, err)
+		}
+		if err := v.h.Pool().View(context.Background(), "ts", func(s store.View) error {
+			if vs := versionsOf(t, s, store.ChainTxPrefix+txs[i].TxID().String()); len(vs) != 1 {
+				t.Fatalf("submission %d: ts's follow fact has %d versions", i, len(vs))
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

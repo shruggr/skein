@@ -1,4 +1,4 @@
-// The fixture app `beefsdk` (kernel-zig/test/call/beefsdk): a kernel.beef row written with the SDK.
+// The fixture app `beefsdk` (kernel-zig/test/call/beefsdk): a BEEF row naming chain.beef, written with the SDK.
 // Zig 0.16.0, wasm32-wasi, over the SDK (`cbor`, `sk`, `chain`).
 //
 //   zig build        → zig-out/bin/beefsdk.wasm

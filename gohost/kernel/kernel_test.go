@@ -170,21 +170,22 @@ func TestBoot(t *testing.T) {
 			k := newKernel(t, e)
 			dst := mustWriter(t, se, "ts")
 			given := map[string][]byte{}
-			img := image(t, given, `{"install": ["../txstatus"]}`)
+			img := image(t, given, `{"install": ["../chain", "../txstatus"]}`)
 			at := time.Unix(1764547200, 0)
 			need, err := k.Enter(dst, frame(t, map[string]any{"image": bootInput(given, img, map[string]any{}, "ts")}, at), given, quiet)
 			if err != nil || need.Response == nil || need.Response.Status != 200 || need.Step != nil {
 				t.Fatalf("%+v", need)
 			}
 			nm, _ := dagcbor.Map(need.Response.Body)
-			if l, _ := nm["need"].([]any); len(l) != 1 || l[0] != "../txstatus" {
+			if l, _ := nm["need"].([]any); len(l) != 2 || l[0] != "../chain" || l[1] != "../txstatus" {
 				t.Fatalf("%v", nm)
 			}
 			if has, _ := store.Made(dst); has {
 				t.Fatal("a need wrote a step")
 			}
+			chainApp := walk(t, given, root+"/kernel-zig/test/boot/chain")
 			app := walk(t, given, root+"/kernel-zig/test/call/txstatus")
-			input := bootInput(given, img, map[string]any{"../txstatus": app}, "ts")
+			input := bootInput(given, img, map[string]any{"../chain": chainApp, "../txstatus": app}, "ts")
 			arrival := map[string]any{"image": input}
 			en, _, err := run(k, dst, frame(t, arrival, at), given, quiet, 4)
 			if err != nil || en.Step == nil {
@@ -232,7 +233,7 @@ func TestBoot(t *testing.T) {
 			if h, ok, _ := store.Latest(dst, "kernel/head/main"); !ok || !h.Record.Equals(asCID(t, genesis["tree"])) {
 				t.Fatal("head main")
 			}
-			// The one app installed and the kernel's own (what boot.Apps reads from the first step; the
+			// The two apps installed (the chain app, then txstatus) and the kernel's own (what boot.Apps reads from the first step; the
 			// image's etc/kernel.wasm: plan-ka-kernelcode).
 			var apps []string
 			for _, f := range first.Facts {
@@ -241,7 +242,7 @@ func TestBoot(t *testing.T) {
 				}
 			}
 			slices.Sort(apps) // the statement order is the kernel's test (runtime_test, plan-ka-kernelcode 11)
-			if strings.Join(apps, ",") != "kernel/head/kernel/app,kernel/head/txstatus/app" {
+			if strings.Join(apps, ",") != "kernel/head/chain/app,kernel/head/kernel/app,kernel/head/txstatus/app" {
 				t.Fatalf("apps %v", apps)
 			}
 			if _, ok, _ := store.Latest(dst, "kernel/route/path/"+hex.EncodeToString([]byte("/txstatus/submit"))); !ok {

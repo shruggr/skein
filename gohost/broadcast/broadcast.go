@@ -4,17 +4,19 @@
 // certifier is: it decides nothing about a transaction. It is a durable service of the host's tool
 // (Service, given to host.Config.Services). Four parts, one Service:
 //
-//   - the QUEUE (queue.go): told every save of a transaction's status fact, a pending one gets a row
-//     (in memory and in the service's own list in host records), a mined, rejected or lost one loses
-//     it. At Start the list is read; a row's `since` is when it was told or read in this run.
+//   - the QUEUE (queue.go): told every save of an instance's follow fact `chain/tx/<txid>` not zero,
+//     the transaction and each unproven ancestor the chain holds get a row (in memory and in the
+//     service's own list in host records); told the chain's `chain/proof/tx/<txid>` naming a BUMP
+//     record, the row settles; a rejection the `chain` instance's intake took (200) settles it too. At
+//     Start the list is read; a row's `since` is when it was told or read in this run.
 //   - the SENDER posts each queued transaction through go-sdk's transaction.Broadcaster (the setting;
 //     go-sdk's broadcaster.Arc first), in Extended Format built from the chain's own transactions
 //     (chain.Service.Tx), a row waiting while a parent of it is still queued and not taken. A failed
 //     post is retried with back-off; it is never a rejection.
 //   - the INTAKE takes one status at a time (Take: txid, status word, optional merkle path): a path
 //     (MINED / IMMUTABLE) is offered to the chain as a proof (chain.Service.OfferProof); a rejection
-//     word (REJECTED, INVALID, MALFORMED) a signed request to the chain instance, with the
-//     broadcaster's own key (host.Host.Reject; plan-chain-module.md 5.4). Arcade's stream (arcadeclient Subscribe, then GetStatus for a
+//     word (REJECTED, INVALID, MALFORMED) a signed request to the `chain` instance's intake, with the
+//     broadcaster's own key (host.Host.Reject: POST /chain/reject). Arcade's stream (arcadeclient Subscribe, then GetStatus for a
 //     terminal status) feeds it now; web callbacks can feed the same Take later.
 //   - the RECONCILE asks the status of every queued transaction (arcadeclient GetStatus) at start and
 //     periodically, so a status the stream lost is taken, and a transaction Arcade never got is posted
@@ -39,6 +41,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/shruggr/skein/gohost/host"
+	"github.com/shruggr/skein/gohost/tell"
 )
 
 // Defaults.
@@ -110,6 +113,7 @@ type Service struct {
 	items  map[string]*item
 	order  []string                     // queued txids in the order told (parents first inside one save)
 	holds  map[string]map[hold]struct{} // the waits on a txid's outcome (taken.go)
+	early  []*tell.Work                 // told before Start: taken at Start
 
 	// Test hooks (nil in use).
 	onPost   func(txid string, ok bool, code string)
@@ -190,7 +194,18 @@ func (s *Service) Start(h *host.Host) error {
 	for _, it := range s.items {
 		it.taken = true // asked by the start's reconcile first
 	}
-	s.log.Info("broadcast: started", "queued", len(s.items), "listed", n)
+	early := s.early
+	s.early = nil
+	s.log.Info("broadcast: started", "queued", len(s.items), "listed", n, "told", len(early))
+	if len(early) > 0 {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			for _, w := range early {
+				s.takeDone(w)
+			}
+		}()
+	}
 	s.wg.Add(2)
 	go s.sendLoop()
 	go s.tickLoop()

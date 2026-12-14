@@ -42,8 +42,8 @@
 // request(op, v) → the answer (blocking: `wallet`, a BRC-100 frame to the instance's wallet — the
 // door's getPublicKey for a brc104 request, and a signing thread's one step (scheduler.zig
 // signStep); `brc104.sign`, the host's signer of a brc104 request's answer (door.zig
-// answerSignature: the ending step's `client`, a `{response}`); `chain.check`, the chain's one host function (scheduler.zig chainSubmit: a BEEF or a
-// rejection → pass | refused, its half kept by the host with the call), `chain.drop`, or a failure
+// answerSignature: the ending step's `client`, a `{response}`); `chain.check`, the chain's one host function (scheduler.zig chainSubmit: a BEEF, a proof or
+// a header → pass | refused, its half kept by the host with the call), `chain.drop`, or a failure
 // text), notify(op, v) (`say`: a log line; `panic`: the kernel's last words), take. The kernel hands
 // no fact to the host: the host's store indexes what a write saves (plan-host-events.md section 9).
 const std = @import("std");

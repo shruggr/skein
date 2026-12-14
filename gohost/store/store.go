@@ -49,8 +49,8 @@
 // written; a refused save, and a commit that puts no fact, takes none. In the same batch as its facts
 // it writes one ENTRY per fact version it puts — the set's fact keys in put order, then its chain
 // part's fact keys in order; nothing for a delete, a put the same batch deleted again, or
-// a key that is no fact's (the chain's owed notes) — and, for each set fact whose name starts with
-// SrvPrefix or ChainTxPrefix (Named), a NAME KEY naming the set (Holders). Entries and name keys are permanent: nothing
+// a key that is no fact's — and, for each set fact whose name starts with SrvPrefix, ChainTxPrefix or
+// ChainSpendPrefix (Named), a NAME KEY naming the set (Holders). Entries and name keys are permanent: nothing
 // deletes them, DeleteSet leaves them. Numbers start at 1; an open continues after the highest
 // stored. Taking a number is a short lock on the counter: no save waits on another save's write.
 //
@@ -377,15 +377,20 @@ type Engine interface {
 // (plan-host-events.md 9.2, `kernel/srv/<service>/<path>`). A set fact under it gets a name key.
 const SrvPrefix = "kernel/srv/"
 
-// ChainTxPrefix: the names of an instance's follow facts, `kernel/chain/tx/<txid hex>` (the chain is
-// part of the host interface, not a service by name: kernel-app section 6). A set fact under it gets
-// a name key, so the chain's status deliveries find every instance following a transaction.
-const ChainTxPrefix = "kernel/chain/tx/"
+// ChainTxPrefix: the names of an instance's follow facts, `chain/tx/<txid hex>` (the chain app's
+// fact: a BEEF of the transaction, or zeros). A set fact under it gets a name key, so the chain's
+// messages find every instance following a transaction.
+const ChainTxPrefix = "chain/tx/"
 
-// Named: whether a set fact of this name gets a name key (Holders): a service request
-// (SrvPrefix) or a follow fact (ChainTxPrefix).
+// ChainSpendPrefix: the names of an instance's proven spends, `chain/spend/<txid hex>.<vout>` (the
+// chain app's fact: the spender's ID, or zeros). A set fact under it gets a name key, so a stale proof
+// of the spender reaches every instance holding the spend.
+const ChainSpendPrefix = "chain/spend/"
+
+// Named: whether a set fact of this name gets a name key (Holders): a service request (SrvPrefix),
+// a follow fact (ChainTxPrefix) or a proven spend (ChainSpendPrefix).
 func Named(name string) bool {
-	return strings.HasPrefix(name, SrvPrefix) || strings.HasPrefix(name, ChainTxPrefix)
+	return strings.HasPrefix(name, SrvPrefix) || strings.HasPrefix(name, ChainTxPrefix) || strings.HasPrefix(name, ChainSpendPrefix)
 }
 
 // Fact: one entry of the save index, a fact version a save put.

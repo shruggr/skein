@@ -115,7 +115,7 @@ func say() map[string]any {
 var sayAt = time.Unix(1764547300, 0)
 
 // txstatusImage: the txstatus fixture as instance handle — images/default with ../txstatus installed
-// (images/default and fixture.Txstatus(), walked by files below) — as the {image} call's given side
+// (images/default, fixture.Chain() and fixture.Txstatus(), walked by files below) — as the {image} call's given side
 // (every file's git blob and the input object, by CID bytes) and the input object's CID.
 func txstatusImage(t testing.TB, handle string) (map[string][]byte, cid.Cid) {
 	t.Helper()
@@ -160,9 +160,9 @@ func txstatusImage(t testing.TB, handle string) (map[string][]byte, cid.Cid) {
 		return out
 	}
 	img := files(filepath.Join(fixture.Root(), "images", "default"))
-	img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": blob([]byte(`{"install": ["../txstatus"]}`))})
+	img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": blob([]byte(`{"install": ["../chain", "../txstatus"]}`))})
 	img, _ = imagetest.WithKernel(given, img) // the shipped kernel, as the stock host adds it
-	apps := map[string]any{"../txstatus": files(fixture.Txstatus())}
+	apps := map[string]any{"../chain": files(fixture.Chain()), "../txstatus": files(fixture.Txstatus())}
 	b := dagcbor.MustEncode(map[string]any{"image": img, "apps": apps, "identity": fixture.Identity, "handle": handle})
 	in, err := cid.Prefix{Version: 1, Codec: cid.DagCBOR, MhType: mh.SHA2_256, MhLength: -1}.Sum(b)
 	if err != nil {

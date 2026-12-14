@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+
 	"github.com/shruggr/skein/gohost/store"
 )
 
@@ -38,9 +40,6 @@ func KeepValidated(s *Service, n int) {
 // CodecBitcoinBlock: a header block's CID codec.
 const CodecBitcoinBlock = codecBitcoinBlock
 
-// OwedKey: the owed note a header write that moved the tip fact to version v leaves.
-func OwedKey(v uint64) []byte { return owedKey(v) }
-
 // MemEqualsStore: nil when the chain the store holds, loaded as at start, is s's memory.
 func MemEqualsStore(s *Service) error {
 	m, err := load(s.st)
@@ -61,7 +60,11 @@ func MemEqualsStore(s *Service) error {
 func Mem(s *Service) *memory {
 	s.mem.mu.RLock()
 	defer s.mem.mu.RUnlock()
-	return &memory{hs: append([]held(nil), s.mem.hs...), tip: s.mem.tip, tipH: s.mem.tipH, tipV: s.mem.tipV, tipC: s.mem.tipC}
+	by := make(map[chainhash.Hash]uint32, len(s.mem.by))
+	for k, v := range s.mem.by {
+		by[k] = v
+	}
+	return &memory{hs: append([]held(nil), s.mem.hs...), by: by, tip: s.mem.tip, tipH: s.mem.tipH, tipV: s.mem.tipV, tipC: s.mem.tipC}
 }
 
 // Equal: m holds the chain x holds.
@@ -70,7 +73,7 @@ func (m *memory) Equal(x *memory) bool { return m.equal(x) }
 // Heights: how many heights memory holds a header fact of.
 func (m *memory) Heights() int { return len(m.hs) }
 
-// At: the version of the header fact at height h, whether it names a header (false: "no header").
+// At: the version of the header fact at height h, whether it names a header (false: the zero hash).
 func (m *memory) At(h uint32) (version uint64, header bool) {
 	if int(h) >= len(m.hs) {
 		return 0, false
@@ -84,3 +87,6 @@ func Stale(s *Service) bool {
 	defer s.mu.Unlock()
 	return s.mem.stale
 }
+
+// OwedKey: the owed note a header write that moved the tip fact to version v leaves.
+func OwedKey(v uint64) []byte { return owedKey(v) }

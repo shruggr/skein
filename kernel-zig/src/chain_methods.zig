@@ -4,16 +4,18 @@
 // kernel. Its reads are answered by the host over the peer channel `chain`; its public methods and
 // their outputs on the wire are here (a test host runs them natively: runtime_test.zig ChainHost).
 //
-// THE READS (5.2.0). Each is one dag-cbor request {op, …} to the host; the host answers headers and
-// the tip from its memory and every other read from ONE chain view it opens at the frame's first
+// THE READS (5.2.0). Each is one dag-cbor request {op, …} to the host; the host answers headers, heights
+// and the tip from its memory and every other read from ONE chain view it opens at the frame's first
 // chain read and closes when the export returns (these reads are never Ranges: the module states
-// what it relied on itself). Hashes are 32 bytes in internal order; versions are counters from 1.
+// what it relied on itself). Hashes are 32 bytes in internal order; versions are counters from 1; a
+// fact's value is a CID (a block's, or a codec's zero hash: nothing there).
 //
 //   {op: "header", height}   → null | {version, cid, header?: {hash, root, time, bits}} (no `header`:
-//                              a "no header" fact)
+//                              the zero hash, no header there now)
+//   {op: "height", hash}     → null | uint (the height of a header our best chain has)
 //   {op: "tip"}              → null | {height, hash, version, cid}
-//   {op: "latest", name}     → null | {name, version, cid, record: bytes}
-//   {op: "under", prefix}    → [{name, version, cid, record: bytes}] (each fact's latest, name order)
+//   {op: "latest", name}     → null | {name, version, cid}
+//   {op: "under", prefix}    → [{name, version, cid}] (each fact's latest, name order)
 //   {op: "get", cid}         → null | bytes (a chain-area block)
 //   {op: "validated", txid}  → bool (the host's set of txids whose scripts this host's module passed)
 //   {op: "verified", txids}  → null (the check's passes, added to that set; Q-F: only ever a reason to
@@ -23,25 +25,28 @@
 //   headers {from?, raws: [bytes(80)], network?: "main" | "test" | "regtest"} →
 //       {ok: {result: {added, replaced, known, ignored, tip}, part, owed: {replaced, taken: [{height,
 //       root}]}, headers: [{height, hash, root, time, bits}]}} | {refused: {status: 400, code, reason}}
-//   follow {replaced, taken: [{height, root}]} → {ok: {part}}
-//   proof {txid, path: bytes (BRC-74)} → {ok: {part}} | {refused: {status, code, reason}}
+//       (the proofs under the roots it takes proven, those under the roots it replaces stated stale, in
+//       the same part; `owed` the roots its follow-on reads again)
+//   follow {replaced, taken: [{height, root}]} → {ok: {part}} (the follow-on of a header write that
+//       landed: the proofs recorded under those roots stated as headers states them)
 //   network {} → {ok: {network: "main" | "test" | "regtest" | null}} (the chain's, its block 0's;
 //       null: no chain yet)
-//   beef {beef: <the BEEF object>} → {ok: {pass: {txid: bytes(32) (internal order), version,
-//       status}, part}} | {refused} — the host's `chain.check` (kernel-app section 6: the check and
-//       its whole half, module.checkBeef over the object, the SDK's record.zig shape; not a BEEF
-//       object: refused 400 ERR_BEEF; the scripts that passed told to the host's validated set,
-//       `verified`). The host keeps `part` with the call and hands the kernel `{pass}` (or
-//       `{refused}`) as it is.
-//   reject {txid: bytes(32) (internal order), reason, statement: bytes (the signed request record)}
-//       → {ok: {pass: {txid}, part}} | {refused} — `chain.check` for kernel.reject (module.rejectRecord)
-//   status {txid: bytes(32) (internal order), vout?} → {ok: {status: null | <the body>}} — a followed
-//       transaction's status as the chain holds it now, with its proof (module.statusOf): the body the
-//       host delivers to each follower (chain_status.zig reads it); null: not held, or no such output
-// A part (module.Part, the half the host keeps with a `chain.check` call and adds to the write of
-// the step that carries it):
+//   THE SUBMISSIONS (the host's `chain.check`: the kernel's submit hands {beef} | {proof} | {header}):
+//   beef {beef: <the BEEF object>} → {ok: {pass: {txid: bytes(32) (internal order)}, part}} | {refused}
+//       (module.checkBeef over the object, the SDK's record.zig shape; not a BEEF object: refused 400
+//       ERR_BEEF; the scripts that passed told to the host's validated set, `verified`)
+//   proof {txid, path: bytes (BRC-74)} (the host's: recorded under its own root) | {txid, bump: <the
+//       BUMP type's object>} (a check's: passed only on our best chain) → {ok: {pass: {txid, height},
+//       part}} | {refused}
+//   header {header: bytes(80)} → {ok: {pass: {height}, part}} (our best chain's header at that height;
+//       the part empty) | {refused}
+//   THE READS THE HOST'S MESSAGES TAKE:
+//   bump {txid} → {ok: {bump: null | bytes (BRC-74)}} (its proof on our best chain)
+//   spendBeef {txid, vout} → {ok: {beef: null | bytes (Atomic BEEF)}} (the proven spender of the output)
+// The host keeps a submission's `part` with the call and hands the kernel `{pass}` (or `{refused}`) as
+// it is. A part (module.Part, the half the host adds to the write of the step that carries it, or
+// commits alone for its own writes):
 //   {writes: [{name, base, was?, cid}], relied: [{name, version, cid?}], blocks: [{cid, bytes}]}
-//   (no hand-off list: the broadcaster reads each pending status fact, plan-host-events.md section 9)
 const std = @import("std");
 const chainlib = @import("chain");
 
@@ -71,7 +76,7 @@ pub const Reads = struct {
         return .{ .ptr = r, .vt = &vt };
     }
 
-    const vt = read.Reader.VTable{ .header = header, .tip = tip, .latest = latest, .under = under, .get = get, .validated = validated };
+    const vt = read.Reader.VTable{ .header = header, .height = heightOf, .tip = tip, .latest = latest, .under = under, .get = get, .validated = validated };
 
     fn self(p: *anyopaque) *Reads {
         return @ptrCast(@alignCast(p));
@@ -105,30 +110,36 @@ pub const Reads = struct {
         return .{ .version = v.getUint("version") orelse return error.BadAnswer, .cid = v.getCid("cid") orelse return error.BadAnswer, .header = h };
     }
 
+    fn heightOf(p: *anyopaque, a: Allocator, h: [32]u8) anyerror!?u32 {
+        const v = try self(p).request(a, &.{ .{ .key = "op", .value = .{ .text = "height" } }, .{ .key = "hash", .value = .{ .bytes = &h } } });
+        return switch (v) {
+            .null => null,
+            .uint => |n| std.math.cast(u32, n) orelse error.BadAnswer,
+            else => error.BadAnswer,
+        };
+    }
+
     fn tip(p: *anyopaque, a: Allocator) anyerror!?read.Tip {
         const v = try self(p).request(a, &.{.{ .key = "op", .value = .{ .text = "tip" } }});
         if (v == .null) return null;
         return .{ .height = try uint32(v, "height"), .hash = try hash(v, "hash"), .version = v.getUint("version") orelse return error.BadAnswer, .cid = v.getCid("cid") orelse return error.BadAnswer };
     }
 
-    fn factOf(a: Allocator, v: V) !read.Fact {
-        const rec = v.getBytes("record") orelse return error.BadAnswer;
-        const cid = v.getCid("cid") orelse return error.BadAnswer;
-        if (!std.mem.eql(u8, &cv.cidOf(rec), cid)) return error.BadAnswer;
-        return .{ .name = v.getText("name") orelse return error.BadAnswer, .version = v.getUint("version") orelse return error.BadAnswer, .cid = cid, .record = cv.decode(a, rec) catch return error.BadAnswer };
+    fn factOf(v: V) !read.Fact {
+        return .{ .name = v.getText("name") orelse return error.BadAnswer, .version = v.getUint("version") orelse return error.BadAnswer, .cid = v.getCid("cid") orelse return error.BadAnswer };
     }
 
     fn latest(p: *anyopaque, a: Allocator, name: []const u8) anyerror!?read.Fact {
         const v = try self(p).request(a, &.{ .{ .key = "op", .value = .{ .text = "latest" } }, .{ .key = "name", .value = .{ .text = name } } });
         if (v == .null) return null;
-        return try factOf(a, v);
+        return try factOf(v);
     }
 
     fn under(p: *anyopaque, a: Allocator, prefix: []const u8) anyerror![]const read.Fact {
         const v = try self(p).request(a, &.{ .{ .key = "op", .value = .{ .text = "under" } }, .{ .key = "prefix", .value = .{ .text = prefix } } });
         if (v != .array) return error.BadAnswer;
         const out = try a.alloc(read.Fact, v.array.len);
-        for (v.array, out) |x, *o| o.* = try factOf(a, x);
+        for (v.array, out) |x, *o| o.* = try factOf(x);
         return out;
     }
 
@@ -197,10 +208,6 @@ fn refusedValue(a: Allocator, r: module.Refusal) !V {
     }) } }}) };
 }
 
-fn okValue(a: Allocator, v: V) !V {
-    return .{ .map = try a.dupe(E, &.{.{ .key = "ok", .value = v }}) };
-}
-
 fn rootsValue(a: Allocator, xs: []const module.RootAt) !V {
     const out = try a.alloc(V, xs.len);
     for (xs, out) |x, *o| o.* = .{ .map = try a.dupe(E, &.{ .{ .key = "height", .value = .{ .uint = x.height } }, .{ .key = "root", .value = .{ .bytes = try a.dupe(u8, &x.root) } } }) };
@@ -217,6 +224,23 @@ fn rootsOf(a: Allocator, v: ?V) ![]const module.RootAt {
         o.* = .{ .height = std.math.cast(u32, x.getUint("height") orelse return error.BadFrame) orelse return error.BadFrame, .root = r[0..32].* };
     }
     return out;
+}
+
+fn okValue(a: Allocator, v: V) !V {
+    return .{ .map = try a.dupe(E, &.{.{ .key = "ok", .value = v }}) };
+}
+
+fn txidOf(v: V) ![32]u8 {
+    const t = v.getBytes("txid") orelse return error.BadFrame;
+    if (t.len != 32) return error.BadFrame;
+    return t[0..32].*;
+}
+
+fn passed(a: Allocator, pass: []const E, part: module.Part) !V {
+    return okValue(a, .{ .map = try a.dupe(E, &.{
+        .{ .key = "pass", .value = .{ .map = try a.dupe(E, pass) } },
+        .{ .key = "part", .value = try partValue(a, part) },
+    }) });
 }
 
 /// One public method over the reads → its answer (see the file comment).
@@ -280,49 +304,41 @@ pub fn handle(a: Allocator, reads: *Reads, frame: []const u8) !V {
             .refused => |x| refusedValue(a, x),
             .pass => |x| blk: {
                 try reads.verified(a, x.pass.verified);
-                break :blk okValue(a, .{ .map = try a.dupe(E, &.{
-                    .{ .key = "pass", .value = .{ .map = try a.dupe(E, &.{
-                        .{ .key = "txid", .value = .{ .bytes = try a.dupe(u8, &x.pass.txid) } },
-                        .{ .key = "version", .value = .{ .uint = x.version } },
-                        .{ .key = "status", .value = .{ .text = x.status } },
-                    }) } },
-                    .{ .key = "part", .value = try partValue(a, x.part) },
-                }) });
+                break :blk passed(a, &.{.{ .key = "txid", .value = .{ .bytes = try a.dupe(u8, &x.pass.txid) } }}, x.part);
             },
         };
     }
-    if (std.mem.eql(u8, op, "reject")) {
-        const t = v.getBytes("txid") orelse return error.BadFrame;
-        if (t.len != 32) return error.BadFrame;
-        const reason = v.getText("reason") orelse return error.BadFrame;
-        const st = v.getBytes("statement") orelse return error.BadFrame;
-        return switch (try module.rejectRecord(a, r, t[0..32].*, reason, try a.dupe(u8, &cv.cidOf(st)), st)) {
-            .refused => |x| refusedValue(a, x),
-            .ok => |p| okValue(a, .{ .map = try a.dupe(E, &.{
-                .{ .key = "pass", .value = .{ .map = try a.dupe(E, &.{.{ .key = "txid", .value = .{ .bytes = t } }}) } },
-                .{ .key = "part", .value = try partValue(a, p) },
-            }) }),
-        };
-    }
-    if (std.mem.eql(u8, op, "status")) {
-        const t = v.getBytes("txid") orelse return error.BadFrame;
-        if (t.len != 32) return error.BadFrame;
-        const vout: ?u32 = if (v.get("vout")) |o| switch (o) {
-            .uint => |n| std.math.cast(u32, n) orelse return error.BadFrame,
-            .null => null,
-            else => return error.BadFrame,
-        } else null;
-        const body: V = (try module.statusOf(a, r, t[0..32].*, vout)) orelse .null;
-        return okValue(a, .{ .map = try a.dupe(E, &.{.{ .key = "status", .value = body }}) });
-    }
     if (std.mem.eql(u8, op, "proof")) {
-        const t = v.getBytes("txid") orelse return error.BadFrame;
-        if (t.len != 32) return error.BadFrame;
-        const path = v.getBytes("path") orelse return error.BadFrame;
-        return switch (try module.proof(a, r, t[0..32].*, path)) {
+        const t = try txidOf(v);
+        const out = if (v.getBytes("path")) |path|
+            try module.proofBytes(a, r, t, path, .host)
+        else if (v.get("bump")) |b|
+            try module.proofObject(a, r, t, b, .check)
+        else
+            return error.BadFrame;
+        return switch (out) {
             .refused => |x| refusedValue(a, x),
-            .ok => |p| okValue(a, .{ .map = try a.dupe(E, &.{.{ .key = "part", .value = try partValue(a, p) }}) }),
+            .ok => |x| passed(a, &.{
+                .{ .key = "txid", .value = .{ .bytes = try a.dupe(u8, &t) } },
+                .{ .key = "height", .value = .{ .uint = x.height } },
+            }, x.part),
         };
+    }
+    if (std.mem.eql(u8, op, "header")) {
+        const raw = v.getBytes("header") orelse return error.BadFrame;
+        return switch (try module.header(a, r, raw)) {
+            .refused => |x| refusedValue(a, x),
+            .pass => |h| passed(a, &.{.{ .key = "height", .value = .{ .uint = h } }}, .{}),
+        };
+    }
+    if (std.mem.eql(u8, op, "bump")) {
+        const b: V = if (try module.bump(a, r, try txidOf(v))) |x| .{ .bytes = x } else .null;
+        return okValue(a, .{ .map = try a.dupe(E, &.{.{ .key = "bump", .value = b }}) });
+    }
+    if (std.mem.eql(u8, op, "spendBeef")) {
+        const vout = std.math.cast(u32, v.getUint("vout") orelse return error.BadFrame) orelse return error.BadFrame;
+        const b: V = if (try module.spendBeef(a, r, try txidOf(v), vout)) |x| .{ .bytes = x } else .null;
+        return okValue(a, .{ .map = try a.dupe(E, &.{.{ .key = "beef", .value = b }}) });
     }
     return error.BadFrame;
 }

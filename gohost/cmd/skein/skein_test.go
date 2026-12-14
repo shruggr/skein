@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,8 +29,8 @@ import (
 	"github.com/shruggr/skein/gohost/testsupport/fixture"
 )
 
-// image: images/default's etc/ + etc/apps.json installing the app folder.
-func image(t *testing.T, app string) string {
+// image: images/default's etc/ + etc/apps.json installing the app folders, in order.
+func image(t *testing.T, apps ...string) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "image")
 	os.MkdirAll(filepath.Join(dir, "etc"), 0o755)
@@ -40,30 +41,35 @@ func image(t *testing.T, app string) string {
 		}
 		os.WriteFile(filepath.Join(dir, "etc", f), b, 0o644)
 	}
-	os.WriteFile(filepath.Join(dir, "etc", "apps.json"), []byte(fmt.Sprintf(`{"install": [%q]}`, app)), 0o644)
+	install, _ := json.Marshal(map[string]any{"install": apps})
+	os.WriteFile(filepath.Join(dir, "etc", "apps.json"), install, 0o644)
 	return dir
 }
 
-// tsImage: an image installing the chain slice's fixture app txstatus (its etc/ and bin/ copied).
+// tsImage: an image installing the chain app and the chain slice's fixture app txstatus (their etc/
+// and bin/ copied).
 func tsImage(t *testing.T) string {
 	t.Helper()
-	app := filepath.Join(t.TempDir(), "txstatus")
-	for _, sub := range []string{"etc", "bin"} {
-		from := filepath.Join(fixture.Txstatus(), sub)
-		ents, err := os.ReadDir(from)
-		if err != nil {
-			t.Fatal(err)
-		}
-		os.MkdirAll(filepath.Join(app, sub), 0o755)
-		for _, x := range ents {
-			b, err := os.ReadFile(filepath.Join(from, x.Name()))
+	d := t.TempDir()
+	chainApp, app := filepath.Join(d, "chain"), filepath.Join(d, "txstatus")
+	for _, c := range [][2]string{{fixture.Chain(), chainApp}, {fixture.Txstatus(), app}} {
+		for _, sub := range []string{"etc", "bin"} {
+			from := filepath.Join(c[0], sub)
+			ents, err := os.ReadDir(from)
 			if err != nil {
 				t.Fatal(err)
 			}
-			os.WriteFile(filepath.Join(app, sub, x.Name()), b, 0o644)
+			os.MkdirAll(filepath.Join(c[1], sub), 0o755)
+			for _, x := range ents {
+				b, err := os.ReadFile(filepath.Join(from, x.Name()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				os.WriteFile(filepath.Join(c[1], sub, x.Name()), b, 0o644)
+			}
 		}
 	}
-	return image(t, app)
+	return image(t, chainApp, app)
 }
 
 // host: a `skein run` process; its address read from its log.

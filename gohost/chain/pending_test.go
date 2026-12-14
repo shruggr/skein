@@ -1,8 +1,12 @@
 package chain_test
 
 import (
+	"bytes"
 	"errors"
+	"reflect"
 	"testing"
+
+	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/store"
@@ -48,9 +52,11 @@ func join(t testing.TB, earlier, later *store.ChainPart) *store.ChainPart {
 // plan-ka-chain 8.2 (the unit part of 8.6 test 2): several BEEFs in one frame. A later call is
 // worked out over the chain with the frame's earlier halves on top: B, naming A by txid alone, is
 // refused alone (A is not held) and passes over A's half; their joined half lands in one write, A
-// and B together, B spending A's output. A second spender of A's input over A's half is ERR_SPENT;
-// A again over its own half is the same pass and records nothing new. Two halves merely concatenated
-// would never land: every condition is checked against the committed state before any put.
+// and B together, B spending A's output. A second spender of A's input over A's half passes too (A is
+// unproven: both are recorded; the proof decides); A again over its own half is the same pass and
+// records nothing new. Two halves merely concatenated would never land (B's whole BEEF over A's half
+// stands on A's half's proof of their parent): every condition is checked against the committed state
+// before any put.
 func TestSeveralBEEFsInOneFrame(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(1)
@@ -62,21 +68,27 @@ func TestSeveralBEEFsInOneFrame(t *testing.T) {
 		if _, code, _ := e.checkWith(txidOnly(t, b, a), nil); code != "ERR_HELD" {
 			t.Fatalf("B alone: %q, want ERR_HELD", code)
 		}
+		if !bytes.Equal(passTxid(passA), a.TxID()[:]) {
+			t.Fatalf("A: %v", passA)
+		}
 		passB, _, halfB := e.checkWith(txidOnly(t, b, a), halfA)
-		if passB["status"] != "pending" {
+		if !bytes.Equal(passTxid(passB), b.TxID()[:]) {
 			t.Fatalf("B over A: %v", passB)
 		}
-		if _, code, _ := e.checkWith(beefOf(t, a2), halfA); code != "ERR_SPENT" {
-			t.Fatalf("A's input spent again over A: %q, want ERR_SPENT", code)
+		// B's whole BEEF (A, and A's parent with its proof) over A's half: it stands on A's half's
+		// proof of the parent (a condition on a key that half writes).
+		_, _, halfBW := e.checkWith(beefOf(t, b), halfA)
+		if p, code, _ := e.checkWith(beefOf(t, a2), halfA); code != "" || !bytes.Equal(passTxid(p), a2.TxID()[:]) {
+			t.Fatalf("A's input spent again over A: %q %v, want its pass", code, p)
 		}
 		again, _, halfAA := e.checkWith(beefOf(t, a), halfA)
-		if again["version"] != passA["version"] || again["status"] != passA["status"] || len(halfAA.Puts) != 0 {
+		if !reflect.DeepEqual(again, passA) || len(halfAA.Puts) != 0 {
 			t.Fatalf("A twice: %v then %v, the second half puts %d", passA, again, len(halfAA.Puts))
 		}
 
 		naive := &store.ChainPart{
-			Conds: append(append([]store.Cond(nil), halfA.Conds...), halfB.Conds...),
-			Puts:  append(append([]store.KV(nil), halfA.Puts...), halfB.Puts...),
+			Conds: append(append([]store.Cond(nil), halfA.Conds...), halfBW.Conds...),
+			Puts:  append(append([]store.KV(nil), halfA.Puts...), halfBW.Puts...),
 		}
 		if err := e.base.ChainCommit(*naive); !errors.Is(err, store.ErrRefused) {
 			t.Fatalf("the halves concatenated: %v, want refused", err)
@@ -86,20 +98,31 @@ func TestSeveralBEEFsInOneFrame(t *testing.T) {
 		}
 
 		j := join(t, join(t, nil, halfA), halfB)
+		j = join(t, j, halfBW)
 		j = join(t, j, halfAA)
 		if err := e.base.ChainCommit(*j); err != nil {
 			t.Fatal(err)
 		}
-		e.wantStatus(a, "pending")
-		e.wantStatus(b, "pending")
-		e.wantOutput(f, 0, "spent", a)
-		e.wantOutput(a, 0, "spent", b)
+		for _, tx := range []*transaction.Transaction{a, b} {
+			if !e.holds(tx) || e.proven(tx) {
+				t.Fatalf("%s: held %v, proven %v", tx.TxID(), e.holds(tx), e.proven(tx))
+			}
+		}
+		e.wantProven(f, f.MerklePath.BlockHeight)
+		e.wantSpend(f, 0, nil)
+		e.wantSpend(a, 0, nil)
 	})
 }
 
-// All or nothing (8.2): the joined half of A and B is refused whole when another writer spends A's
-// input first — neither A nor B is recorded; worked out again from the new state, A is ERR_SPENT and
-// B (naming A by txid alone) ERR_HELD.
+// passTxid: a pass's txid {txid: bytes(32), internal order}.
+func passTxid(p map[string]any) []byte {
+	b, _ := p["txid"].([]byte)
+	return b
+}
+
+// All or nothing (8.2): the joined half of A and B is refused whole when another writer's transaction,
+// proven by its BEEF, spends A's input first — neither A nor B is recorded; worked out again from the
+// new state, A is ERR_SPENT and B (naming A by txid alone) ERR_HELD.
 func TestSeveralBEEFsLandTogetherOrNotAtAll(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(1)
@@ -111,6 +134,7 @@ func TestSeveralBEEFsLandTogetherOrNotAtAll(t *testing.T) {
 		_, _, halfB := e.checkWith(txidOnly(t, b, a), halfA)
 		j := join(t, halfA, halfB)
 
+		e.headers(e.c.Height()+1, e.c.Mine(other))
 		_, _, halfO := e.checkWith(beefOf(t, other), nil)
 		if err := e.base.ChainCommit(*halfO); err != nil {
 			t.Fatal(err)
@@ -121,6 +145,7 @@ func TestSeveralBEEFsLandTogetherOrNotAtAll(t *testing.T) {
 		if e.holds(a) || e.holds(b) {
 			t.Fatal("a refused frame's half recorded something")
 		}
+		e.wantSpend(f, 0, other)
 		if _, code, _ := e.checkWith(beefOf(t, a), nil); code != "ERR_SPENT" {
 			t.Fatalf("A again: %q, want ERR_SPENT", code)
 		}

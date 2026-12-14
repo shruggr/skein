@@ -1,31 +1,41 @@
-// Package status is the host's CHAIN STATUS SERVICE (kernel-app section 6; plan-ka-chain.md 2.5): a
-// durable service of the host's tool (gohost/tell), named `chain-status`, that delivers a followed
-// transaction's status to every instance following it.
+// Package status is the host's CHAIN-STATUS SERVICE: a durable service of the host's tool
+// (gohost/tell), named `chain-status`, that brings the chain's messages to every instance following a
+// transaction, as requests to the chain app's rows there.
 //
-// FOLLOWING: an instance follows a transaction by its follow fact `kernel/chain/tx/<txid hex>`
-// (store.ChainTxPrefix), stated by the kernel alone — by the step that carries the chain's half for
-// the transaction (a route's `kernel.beef` check), and by each status it takes. The store keeps a name
-// key for every such fact of a set (store.Named, store.Engine.Holders): who follows a transaction.
+// FOLLOWING: an instance follows a transaction by the chain app's fact `chain/tx/<txid hex>`
+// (store.ChainTxPrefix: a BEEF of the transaction, or zeros), and holds a proven spend by
+// `chain/spend/<txid hex>.<vout>` (store.ChainSpendPrefix). The store keeps a name key for every such
+// fact of a set (store.Named, store.Engine.Holders): who follows a transaction, who holds a spend.
 // (A package of its own, beside gohost/chain: it drives instances through the pool, which the chain
 // package's own users' tests import.)
 //
 // TOLD A SAVE, the service works each of its facts:
-//   - the chain's `chain/tx/<txid>`: each follower of the transaction gets a DELIVERY of the
-//     transaction's status;
-//   - the chain's `chain/output/<txid>.<vout>`: each follower gets a delivery of that output's status;
-//   - an instance's follow fact with no `last` (the first, stated by the step that carried the half):
-//     one delivery of the transaction's status to that instance, so a transaction already further
-//     along than the half said is caught up (plan M-7). A status the instance took names the chain's
-//     record of it (`last`, the record kept as a block with what it links; the answer itself is not
-//     kept, plan-ka-beef-boundary S3): no delivery, no loop.
+//   - the chain's `chain/proof/tx/<txid>` naming a BUMP record (the transaction proven on our best
+//     chain): each follower of the transaction gets the PROOF message, POST
+//     /chain/proof/<txid hex>/<v>, its body the BUMP the chain holds (chain.Service.Bump);
+//   - the chain's `chain/spend/<txid>.<vout>` naming a spender: each follower of txid gets the SPEND
+//     message, POST /chain/spend/<txid hex>.<vout>/<v>, its body the spender's BEEF with its BUMP
+//     (chain.Service.SpendBeef);
+//   - the chain's `chain/header/height/<n>` replacing a header (a reorg): each transaction proven
+//     under the replaced header's merkle root (`chain/proof/root/<old root>/`, the version before
+//     read: every version is kept) gets the STALE message, POST /chain/stale/<txid hex>/<v>, its
+//     body the 80-byte header now best at that height (chain.Service.HeaderAt), to each follower of
+//     the transaction and each holder of a spend of one of its inputs;
+//   - the `chain` instance's `chain/rejected/<txid>` (the signed rejection statement the chain app
+//     made there): the stated record AS IS, to each follower of the transaction;
+//   - an instance's FIRST version of `chain/tx/<txid>` (it began following): to that instance, the
+//     proof message when the chain holds the transaction proven, the rejection statement when the
+//     `chain` instance holds one, and the spend message of each output the chain holds a spender of.
 //
-// A DELIVERY is the chain module's body for the transaction (or output) as the chain holds it NOW
-// (chain.Service.StatusBody: its latest version, record and proof), handed to the follower as the
-// arrival {answer: {from: "chain", name: "kernel/chain/tx/<txid hex>", body}}: one call and its write
-// in a job (pool.Writer.Enter). The kernel checks every proof itself and takes a status only when it is newer than the
-// one its fact holds (409 ERR_NOT_NEWER otherwise), so nothing the service says is trusted and a
-// delivery too many costs one refused check. Taking the latest is enough: each version of the
-// follow fact restates the transaction's whole status.
+// `<v>` is the version of the chain fact that caused the message (its 8-byte counter, decimal): the
+// same for a redelivery of the same save, another for a new save. The chain app does not read it.
+//
+// A DELIVERY enters the request at the follower — {request: {record, base: 0}}, the record unsigned
+// {kind: request, payload: {method: POST, path, query: "", headers, body}} for a proof, stale or spend
+// message, the stated record for a rejection — one call and its write in a job (pool.Writer.Enter).
+// The follower's chain app checks every proof and header with the chain itself, so nothing the
+// service says is trusted; a delivery too many is the same request (the same thread) or one refused
+// check. The bodies are read from the chain as it is NOW: a proof gone since is not sent.
 //
 // EACH INSTANCE HAS ITS OWN QUEUE, and a told save is DONE when each delivery it asked for ended in a
 // kernel answer or was kept for an instance that does not run, exactly as the delivery service's
@@ -35,15 +45,20 @@ package status
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/chain"
+	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
@@ -53,8 +68,18 @@ import (
 // Name: the service's name (its progress and records in the tool).
 const Name = "chain-status"
 
-// OutputPrefix: the chain's output facts, `chain/output/<txid>.<vout>`.
-const OutputPrefix = chain.App + "/output/"
+// RejectedPrefix: the `chain` instance's rejection statements, `chain/rejected/<txid hex>`.
+const RejectedPrefix = chain.App + "/rejected/"
+
+// ChainInstance: the handle of the instance whose rejection statements are delivered (host.ChainInstance).
+const ChainInstance = store.ChainSource
+
+// The chain app's message paths.
+const (
+	ProofPath = "/chain/proof/"
+	StalePath = "/chain/stale/"
+	SpendPath = "/chain/spend/"
+)
 
 // Config of a Service. Pool, Store and Chain are required.
 type Config struct {
@@ -65,11 +90,24 @@ type Config struct {
 	Log *slog.Logger
 }
 
-// job: one delivery to an instance: the transaction, and the output (out) or the transaction itself.
+type kind uint8
+
+const (
+	kProof kind = iota + 1
+	kStale
+	kSpend
+	kReject
+)
+
+// job: one message to an instance: its kind, its transaction (and output, for a spend; height, for
+// a stale proof), the version of the chain fact that caused it, the rejection record's CID.
 type job struct {
-	txid chainhash.Hash
-	vout uint32
-	out  bool
+	kind   kind
+	txid   chainhash.Hash
+	vout   uint32
+	height uint32
+	ver    uint64
+	rec    string
 }
 
 type queue struct {
@@ -94,8 +132,9 @@ type Service struct {
 	queues map[string]*queue
 	owed   map[*tell.Work]int
 
-	// Test hook (nil in use): after each delivery, its outcome code ("" taken).
-	onDeliver func(handle string, txid chainhash.Hash, vout *uint32, code string, err error)
+	// Test hook (nil in use): after each delivery, the path delivered ("" nothing to deliver) and
+	// its outcome code ("" taken).
+	onDeliver func(handle, path, code string, err error)
 }
 
 // New: a Service; its Service() is given to the host's tool.
@@ -111,11 +150,12 @@ func New(c Config) (*Service, error) {
 	return &Service{c: c, log: log, ctx: ctx, cancel: cancel, queues: map[string]*queue{}, owed: map[*tell.Work]int{}}, nil
 }
 
-// Service: the status service as the tool takes it: durable; the chain's transaction and output facts,
-// and every instance's follow facts.
+// Service: the status service as the tool takes it: durable; the chain's proof, spend and height
+// facts, the `chain` instance's rejections, and every instance's follow facts.
 func (s *Service) Service() tell.Service {
 	return tell.Service{Name: Name, Durable: true, Handle: s.told, Patterns: []tell.Pattern{
-		{Chain: true, Prefix: chain.TxPrefix}, {Chain: true, Prefix: OutputPrefix}, {Prefix: store.ChainTxPrefix}}}
+		{Chain: true, Prefix: chain.ProofTxPrefix}, {Chain: true, Prefix: chain.SpendPrefix}, {Chain: true, Prefix: chain.HeightPrefix},
+		{Source: ChainInstance, Prefix: RejectedPrefix}, {Prefix: store.ChainTxPrefix}}}
 }
 
 // Close: every queue's goroutine stopped and waited for. Call it before the tool's and the pool's
@@ -147,7 +187,7 @@ func (s *Service) told(w *tell.Work) {
 		if s.ctx.Err() != nil {
 			return
 		}
-		s.log.Warn("chain-status: reading a told save's followers; again later", "save", w.Number, "error", err)
+		s.log.Warn("chain-status: reading a told save's recipients; again later", "save", w.Number, "error", err)
 		if tell.Pause(s.ctx, failures) != nil {
 			return
 		}
@@ -209,78 +249,260 @@ func (s *Service) targets(w *tell.Work) ([]target, error) {
 			out = append(out, t)
 		}
 	}
-	for _, fa := range w.Facts {
-		if !fa.Chain {
-			txid, ok := followed(fa.Name)
-			if !ok || (w.For != "" && w.For != fa.Source) {
-				continue
-			}
-			rec, err := w.Record(fa)
-			if err != nil {
-				return nil, err
-			}
-			if _, took := rec["last"]; !took {
-				add(target{fa.Source, job{txid: txid}})
-			}
-			continue
-		}
-		j, ok := subjectOf(fa.Name)
-		if !ok {
-			continue
-		}
-		hs, err := s.c.Store.Holders(FollowName(j.txid))
+	to := func(name string, j job) error {
+		hs, err := s.c.Store.Holders(name)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		for _, h := range hs {
 			add(target{h, j})
+		}
+		return nil
+	}
+	for _, fa := range w.Facts {
+		switch {
+		case !fa.Chain && fa.Source == ChainInstance && strings.HasPrefix(fa.Name, RejectedPrefix):
+			txid, ok := hashOf(strings.TrimPrefix(fa.Name, RejectedPrefix))
+			if !ok {
+				continue
+			}
+			c, err := s.factCID(w, fa)
+			if err != nil {
+				return nil, err
+			}
+			if err := to(FollowName(txid), job{kind: kReject, txid: txid, rec: c.KeyString()}); err != nil {
+				return nil, err
+			}
+		case !fa.Chain && strings.HasPrefix(fa.Name, store.ChainTxPrefix):
+			txid, ok := hashOf(strings.TrimPrefix(fa.Name, store.ChainTxPrefix))
+			if !ok || (w.For != "" && w.For != fa.Source) {
+				continue
+			}
+			first, err := s.first(fa)
+			if err != nil {
+				return nil, err
+			}
+			if !first {
+				continue
+			}
+			js, err := s.catchUp(txid)
+			if err != nil {
+				return nil, err
+			}
+			for _, j := range js {
+				add(target{fa.Source, j})
+			}
+		case fa.Chain && strings.HasPrefix(fa.Name, chain.ProofTxPrefix):
+			txid, ok := hashOf(strings.TrimPrefix(fa.Name, chain.ProofTxPrefix))
+			if !ok {
+				continue
+			}
+			c, err := s.factCID(w, fa)
+			if err != nil {
+				return nil, err
+			}
+			if chain.IsZero(c) {
+				continue // gone stale: the height fact's save brings the stale message
+			}
+			if err := to(FollowName(txid), job{kind: kProof, txid: txid, ver: verOf(fa)}); err != nil {
+				return nil, err
+			}
+		case fa.Chain && strings.HasPrefix(fa.Name, chain.SpendPrefix):
+			txid, vout, ok := outpointOf(strings.TrimPrefix(fa.Name, chain.SpendPrefix))
+			if !ok {
+				continue
+			}
+			c, err := s.factCID(w, fa)
+			if err != nil {
+				return nil, err
+			}
+			if chain.IsZero(c) {
+				continue // the spender's proof went stale: the height fact's save brings the stale message
+			}
+			if err := to(FollowName(txid), job{kind: kSpend, txid: txid, vout: vout, ver: verOf(fa)}); err != nil {
+				return nil, err
+			}
+		case fa.Chain && strings.HasPrefix(fa.Name, chain.HeightPrefix):
+			ts, err := s.stale(fa)
+			if err != nil {
+				return nil, err
+			}
+			for _, t := range ts {
+				add(t)
+			}
 		}
 	}
 	return out, nil
 }
 
-// FollowName: a transaction's follow fact, `kernel/chain/tx/<txid hex>`.
+// factCID: the CID a told fact's version names (its value).
+func (s *Service) factCID(_ *tell.Work, fa store.Fact) (cid.Cid, error) {
+	return store.FactCID(s.c.Store, fa)
+}
+
+// first: whether an instance fact's told version is its first.
+func (s *Service) first(fa store.Fact) (bool, error) {
+	v, err := s.c.Store.View(fa.Source)
+	if err != nil {
+		return false, err
+	}
+	defer v.Close()
+	f, ok, err := store.First(v, fa.Name)
+	if err != nil || !ok {
+		return false, err
+	}
+	tick, i, err := store.ParseInstanceVersion(fa.Version)
+	if err != nil {
+		return false, err
+	}
+	return f.Tick == tick && f.I == i, nil
+}
+
+// catchUp: the messages an instance that began following txid is owed now: the proof the chain holds,
+// the `chain` instance's rejection, each spender the chain holds.
+func (s *Service) catchUp(txid chainhash.Hash) ([]job, error) {
+	var js []job
+	p, err := s.c.Chain.Latest(chain.ProofTxName(txid))
+	if err != nil {
+		return nil, err
+	}
+	if p != nil && !chain.IsZero(p.CID) {
+		js = append(js, job{kind: kProof, txid: txid, ver: p.Version})
+	}
+	r, err := s.rejection(txid)
+	if err != nil {
+		return nil, err
+	}
+	if r.Defined() {
+		js = append(js, job{kind: kReject, txid: txid, rec: r.KeyString()})
+	}
+	sp, err := s.c.Chain.Under(chain.SpendPrefix + txid.String() + ".")
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range sp {
+		_, vout, ok := outpointOf(strings.TrimPrefix(f.Name, chain.SpendPrefix))
+		if ok && !chain.IsZero(f.CID) {
+			js = append(js, job{kind: kSpend, txid: txid, vout: vout, ver: f.Version})
+		}
+	}
+	return js, nil
+}
+
+// rejection: the `chain` instance's latest rejection statement of txid, its record's CID (cid.Undef:
+// none).
+func (s *Service) rejection(txid chainhash.Hash) (cid.Cid, error) {
+	v, err := s.c.Store.View(ChainInstance)
+	if err != nil {
+		return cid.Undef, err
+	}
+	defer v.Close()
+	f, ok, err := store.Latest(v, RejectedPrefix+txid.String())
+	if err != nil || !ok {
+		return cid.Undef, err
+	}
+	return f.Record, nil
+}
+
+// stale: the stale messages a told height fact asks for: the header it replaced (the version before)
+// had a merkle root; each transaction proven under it, to its followers and the holders of a spend
+// of one of its inputs.
+func (s *Service) stale(fa store.Fact) ([]target, error) {
+	height, err := strconv.ParseUint(strings.TrimPrefix(fa.Name, chain.HeightPrefix), 10, 32)
+	if err != nil {
+		return nil, nil
+	}
+	ver := verOf(fa)
+	vs, err := s.c.Chain.Versions(fa.Name)
+	if err != nil {
+		return nil, err
+	}
+	var before *chain.Record
+	for _, r := range vs {
+		if r.Version < ver {
+			before = r
+		}
+	}
+	if before == nil || chain.IsZero(before.CID) {
+		return nil, nil
+	}
+	old, err := s.c.Chain.Block(before.CID)
+	if err != nil {
+		return nil, err
+	}
+	if len(old) != 80 {
+		return nil, fmt.Errorf("chain-status: %s version %d: no header block held", fa.Name, before.Version)
+	}
+	var root chainhash.Hash
+	copy(root[:], old[36:68])
+	proven, err := s.c.Chain.Under(chain.App + "/proof/root/" + root.String() + "/")
+	if err != nil {
+		return nil, err
+	}
+	var out []target
+	for _, p := range proven {
+		i := strings.LastIndexByte(p.Name, '/')
+		txid, ok := hashOf(p.Name[i+1:])
+		if !ok {
+			continue
+		}
+		j := job{kind: kStale, txid: txid, height: uint32(height), ver: ver}
+		names := []string{FollowName(txid)}
+		if tx, err := s.c.Chain.Tx(s.ctx, txid); err == nil {
+			for _, in := range tx.Inputs {
+				names = append(names, store.ChainSpendPrefix+fmt.Sprintf("%s.%d", in.SourceTXID, in.SourceTxOutIndex))
+			}
+		} else if !errors.Is(err, chain.ErrUnknown) {
+			return nil, err
+		}
+		for _, n := range names {
+			hs, err := s.c.Store.Holders(n)
+			if err != nil {
+				return nil, err
+			}
+			for _, h := range hs {
+				out = append(out, target{h, j})
+			}
+		}
+	}
+	return out, nil
+}
+
+// FollowName: a transaction's follow fact, `chain/tx/<txid hex>`.
 func FollowName(txid chainhash.Hash) string { return store.ChainTxPrefix + txid.String() }
 
-// followed: the transaction a follow fact's name names.
-func followed(name string) (chainhash.Hash, bool) {
-	rest, ok := strings.CutPrefix(name, store.ChainTxPrefix)
-	if !ok {
-		return chainhash.Hash{}, false
+// verOf: a chain fact version's counter (its 8 bytes, big-endian).
+func verOf(fa store.Fact) uint64 {
+	var n uint64
+	for _, b := range fa.Version {
+		n = n<<8 | uint64(b)
 	}
-	h, err := chainhash.NewHashFromHex(rest)
-	if err != nil {
+	return n
+}
+
+func hashOf(hex string) (chainhash.Hash, bool) {
+	h, err := chainhash.NewHashFromHex(hex)
+	if err != nil || len(hex) != 64 {
 		return chainhash.Hash{}, false
 	}
 	return *h, true
 }
 
-// subjectOf: the delivery a chain fact's name asks for: `chain/tx/<txid>` or `chain/output/<txid>.<vout>`.
-func subjectOf(name string) (job, bool) {
-	if rest, ok := strings.CutPrefix(name, chain.TxPrefix); ok {
-		h, err := chainhash.NewHashFromHex(rest)
-		if err != nil {
-			return job{}, false
-		}
-		return job{txid: *h}, true
-	}
-	rest, ok := strings.CutPrefix(name, OutputPrefix)
+// outpointOf: `<txid hex>.<vout>`.
+func outpointOf(s string) (chainhash.Hash, uint32, bool) {
+	t, o, ok := strings.Cut(s, ".")
 	if !ok {
-		return job{}, false
+		return chainhash.Hash{}, 0, false
 	}
-	t, o, ok := strings.Cut(rest, ".")
+	h, ok := hashOf(t)
 	if !ok {
-		return job{}, false
-	}
-	h, err := chainhash.NewHashFromHex(t)
-	if err != nil {
-		return job{}, false
+		return chainhash.Hash{}, 0, false
 	}
 	n, err := strconv.ParseUint(o, 10, 32)
 	if err != nil {
-		return job{}, false
+		return chainhash.Hash{}, 0, false
 	}
-	return job{txid: *h, vout: uint32(n), out: true}, true
+	return h, uint32(n), true
 }
 
 func (s *Service) work(handle string, q *queue) {
@@ -320,13 +542,9 @@ func (s *Service) pass(handle string, order []job, works map[job][]*tell.Work) b
 			return true
 		}
 		ws := works[j]
-		code, err := s.deliver(handle, j)
+		path, code, err := s.deliver(handle, j)
 		if s.onDeliver != nil {
-			var vout *uint32
-			if j.out {
-				vout = &j.vout
-			}
-			s.onDeliver(handle, j.txid, vout, code, err)
+			s.onDeliver(handle, path, code, err)
 		}
 		if errors.Is(err, pool.ErrStopped) {
 			if s.skip(handle, ws) {
@@ -380,20 +598,62 @@ func (s *Service) ended(ws []*tell.Work) {
 	}
 }
 
-// deliver: the status j asks for, as the chain holds it now, as the `chain` answer to handle — one
-// call on its writer, in one job, its step written (pool.Writer.Enter). → the
-// kernel's refusal code ("" taken, or the same answer's thread there already, or nothing held to
-// deliver); an error is the host's (tried again).
-func (s *Service) deliver(handle string, j job) (string, error) {
-	var vout *uint32
-	if j.out {
-		vout = &j.vout
+// record: the request record j delivers, as the chain holds it now (nil: nothing to deliver — a
+// proof or spender gone since, no header at the height now, the rejection not held).
+func (s *Service) record(j job) (any, string, error) {
+	msg := func(path string, body []byte) (any, string, error) {
+		rec := front.Record{Method: http.MethodPost, Path: path, Headers: map[string]string{"content-type": "application/octet-stream"}, Body: body}
+		return map[string]any{"kind": "request", "payload": rec.Payload()}, path, nil
 	}
-	body, err := s.c.Chain.StatusBody(s.ctx, j.txid, vout)
-	if err != nil || body == nil {
-		return "", err
+	v := "/" + strconv.FormatUint(j.ver, 10)
+	switch j.kind {
+	case kProof:
+		b, err := s.c.Chain.Bump(s.ctx, j.txid)
+		if err != nil || b == nil {
+			return nil, "", err
+		}
+		return msg(ProofPath+j.txid.String()+v, b)
+	case kSpend:
+		b, err := s.c.Chain.SpendBeef(s.ctx, j.txid, j.vout)
+		if err != nil || b == nil {
+			return nil, "", err
+		}
+		return msg(fmt.Sprintf("%s%s.%d%s", SpendPath, j.txid, j.vout, v), b)
+	case kStale:
+		b, err := s.c.Chain.HeaderAt(j.height)
+		if err != nil || b == nil {
+			return nil, "", err
+		}
+		return msg(StalePath+j.txid.String()+v, b)
+	case kReject:
+		c, err := cid.Cast([]byte(j.rec))
+		if err != nil {
+			return nil, "", err
+		}
+		v, err := s.c.Store.View(ChainInstance)
+		if err != nil {
+			return nil, "", err
+		}
+		defer v.Close()
+		b, ok, err := v.Get(c.Bytes())
+		if err != nil || !ok {
+			return nil, "", err
+		}
+		return dagcbor.Raw(b), RejectedPrefix + j.txid.String(), nil
 	}
-	arrival := map[string]any{"answer": map[string]any{"from": "chain", "name": FollowName(j.txid), "body": body}}
+	return nil, "", nil
+}
+
+// deliver: the message j asks for, as the chain holds it now, as a request to handle — one call on
+// its writer, in one job, its step written (pool.Writer.Enter). → the path delivered ("" nothing to
+// deliver) and the kernel's refusal code ("" taken, or the same request's thread there already); an
+// error is the host's (tried again).
+func (s *Service) deliver(handle string, j job) (string, string, error) {
+	rec, path, err := s.record(j)
+	if err != nil || rec == nil {
+		return "", "", err
+	}
+	arrival := map[string]any{"request": map[string]any{"record": rec, "base": int64(0)}}
 	var code string
 	err = s.c.Pool.Job(s.ctx, handle, func(w *pool.Writer) error {
 		var err error
@@ -401,14 +661,12 @@ func (s *Service) deliver(handle string, j job) (string, error) {
 		return err
 	})
 	if err != nil {
-		return "", err
+		return path, "", err
 	}
-	switch code {
-	case "", "ERR_NOT_NEWER", "ERR_NOT_SUBSCRIBED":
-	default:
-		s.log.Warn("chain-status: a status refused by the instance", "instance", handle, "txid", j.txid.String(), "code", code)
+	if code != "" {
+		s.log.Warn("chain-status: a message refused by the instance", "instance", handle, "path", path, "code", code)
 	}
-	return code, nil
+	return path, code, nil
 }
 
 func deliverOne(w *pool.Writer, arrival map[string]any) (string, error) {
@@ -416,7 +674,7 @@ func deliverOne(w *pool.Writer, arrival map[string]any) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if e.Response != nil {
+	if e.Response != nil && e.Response.Status >= 400 {
 		return refusalCode(*e.Response), nil
 	}
 	return "", nil

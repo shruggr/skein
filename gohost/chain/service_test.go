@@ -24,10 +24,10 @@ import (
 )
 
 // The facts in the kernel's events layout, as the module makes them: v ‖ name ‖ 0 ‖ 8-byte version →
-// the record CID (DAG-CBOR, tag 42), the record {kind: event, event: <name>, app: chain, …}; every
-// version kept, in order. A header fact {height, hash, header: <bitcoin-block CID>, root: <the root
-// node's CID>}, the header's bytes a block under its link; the tip {height, hash}. A header write's
-// owed note is gone once its follow-on is written.
+// the value's CID (DAG-CBOR, tag 42); every version kept, in order. The tip names its dag-cbor record
+// {kind: event, event: chain/tip, app: chain, height, hash}; a header taken is named by its
+// bitcoin-block CID, its 80 bytes the block, under chain/header/height/<height>,
+// chain/header/hash/<hash> and chain/header/root/<root>.
 func TestFactLayout(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		raws := [][]byte{e.c.Empty(), e.c.Empty()}
@@ -48,49 +48,52 @@ func TestFactLayout(t *testing.T) {
 		if !bytes.Equal(rows[1].Key, want) || !bytes.Equal(store.FactKey(chain.TipName, 2), want) {
 			t.Fatalf("the tip's key %x, want %x", rows[1].Key, want)
 		}
-		record := func(val []byte) (cid.Cid, map[string]any) {
+		link := func(val []byte) cid.Cid {
 			t.Helper()
 			c, err := dagcbor.Decode(val)
 			if err != nil {
 				t.Fatal(err)
 			}
-			b, ok, err := v.Get(c.(cid.Cid).Bytes())
-			if err != nil || !ok {
-				t.Fatalf("the record block: %v %v", ok, err)
+			l, ok := c.(cid.Cid)
+			if !ok {
+				t.Fatalf("a fact's value is not a link: %v", c)
 			}
-			m, err := dagcbor.Map(b)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return c.(cid.Cid), m
+			return l
 		}
-		_, m := record(rows[1].Value)
+		tc := link(rows[1].Value)
+		b, ok, err := v.Get(tc.Bytes())
+		if err != nil || !ok || tc.Type() != cid.DagCBOR {
+			t.Fatalf("the tip's record block %s: %v %v", tc, ok, err)
+		}
+		m, err := dagcbor.Map(b)
+		if err != nil {
+			t.Fatal(err)
+		}
 		last, _ := block.NewHeaderFromBytes(raws[1])
-		if m["kind"] != "event" || m["event"] != chain.TipName || m["app"] != chain.App || m["height"] != int64(2) || m["hash"] != last.Hash().String() {
+		if m["kind"] != "event" || m["event"] != chain.TipName || m["app"] != chain.App || m["height"] != int64(2) || m["hash"] != last.Hash().String() || len(m) != 5 {
 			t.Fatalf("the tip's record %v", m)
 		}
-		// The header fact at 2: its record, its links, its header block.
-		if chain.HeaderName(2) != "chain/header/0000000002" {
-			t.Fatal(chain.HeaderName(2))
+		// The header at 2: its three facts, each naming its bitcoin-block CID; its block its bytes.
+		if chain.HeightName(2) != "chain/header/height/0000000002" {
+			t.Fatal(chain.HeightName(2))
 		}
-		val, ok, err := v.Key(store.FactKey(chain.HeaderName(2), 1))
-		if err != nil || !ok {
-			t.Fatalf("the header fact at 2: %v %v", ok, err)
+		if chain.HashName(last.Hash()) != "chain/header/hash/"+last.Hash().String() || chain.RootName(last.MerkleRoot) != "chain/header/root/"+last.MerkleRoot.String() {
+			t.Fatal(chain.HashName(last.Hash()), chain.RootName(last.MerkleRoot))
 		}
-		_, m = record(val)
-		if m["kind"] != "event" || m["event"] != chain.HeaderName(2) || m["app"] != chain.App || m["height"] != int64(2) || m["hash"] != last.Hash().String() {
-			t.Fatalf("the header's record %v", m)
+		for _, name := range []string{chain.HeightName(2), chain.HashName(last.Hash()), chain.RootName(last.MerkleRoot)} {
+			val, ok, err := v.Key(store.FactKey(name, 1))
+			if err != nil || !ok {
+				t.Fatalf("%s: %v %v", name, ok, err)
+			}
+			if hl := link(val); !hl.Equals(chain.HeaderCID(last.Hash())) || hl.Prefix().Codec != chain.CodecBitcoinBlock {
+				t.Fatalf("%s names %s, want the header's bitcoin-block CID", name, hl)
+			}
+			if r, err := e.s.Latest(name); err != nil || r == nil || r.Version != 1 || r.Fields != nil {
+				t.Fatalf("%s: %v %v", name, r, err)
+			}
 		}
-		hl, _ := m["header"].(cid.Cid)
-		rl, _ := m["root"].(cid.Cid)
-		if !hl.Equals(chain.HeaderCID(last.Hash())) || !rl.Equals(chain.NodeCID(last.MerkleRoot)) {
-			t.Fatalf("the header's links %v %v", hl, rl)
-		}
-		if raw, ok, err := v.Get(hl.Bytes()); err != nil || !ok || !bytes.Equal(raw, raws[1]) {
+		if raw, ok, err := v.Get(chain.HeaderCID(last.Hash()).Bytes()); err != nil || !ok || !bytes.Equal(raw, raws[1]) {
 			t.Fatalf("the header block: %v %v", ok, err)
-		}
-		if n, err := e.s.Owed(); err != nil || n != 0 {
-			t.Fatalf("owed notes left: %d %v", n, err)
 		}
 		e.headers(0, e.c.Empty())
 		vs, err := e.s.Versions(chain.TipName)
@@ -107,7 +110,7 @@ func TestFactLayout(t *testing.T) {
 }
 
 // The chain holds its own block 0 (David, 2026-12-07): a new chain is made for a named network, its
-// block 0 stated as every header (HeaderName(0)) and the tip at it, by the module at Start; from then
+// block 0 stated as every header (its height, hash and root facts) and the tip at it, by the module at Start; from then
 // on the stored block 0 says the network; another network named is refused and writes nothing; a
 // store with no chain and no network named is refused and writes nothing.
 func TestBlock0(t *testing.T) {
@@ -147,20 +150,18 @@ func TestBlock0(t *testing.T) {
 				if err != nil || s.Network() != n {
 					t.Fatalf("New and Start: %v %v", s, err)
 				}
-				if fired := e.firedNames(); fmt.Sprint(fired) != fmt.Sprint([]string{chain.HeaderName(0), chain.TipName}) {
-					t.Fatalf("reported %v", fired)
+				gh, err := chainhash.NewHashFromHex(want[n])
+				if err != nil {
+					t.Fatal(err)
 				}
-				if chain.HeaderName(0) != "chain/header/0000000000" {
-					t.Fatal(chain.HeaderName(0))
+				if chain.HeightName(0) != "chain/header/height/0000000000" {
+					t.Fatal(chain.HeightName(0))
 				}
-				r, err := s.Latest(chain.HeaderName(0))
-				if err != nil || r == nil || r.Text("hash") != want[n] || r.Version != 1 {
+				r, err := s.Latest(chain.HeightName(0))
+				if err != nil || r == nil || !r.CID.Equals(chain.HeaderCID(*gh)) || r.Version != 1 {
 					t.Fatalf("block 0's fact: %v %v", r, err)
 				}
-				if h, ok := r.Uint("height"); !ok || h != 0 {
-					t.Fatalf("block 0's height %v", r.Fields)
-				}
-				hl, _ := r.Link("header")
+				hl := r.CID
 				raw, ok, err := func() (b []byte, ok bool, err error) {
 					v, err := st.ChainView()
 					if err != nil {
@@ -172,8 +173,17 @@ func TestBlock0(t *testing.T) {
 				if err != nil || !ok {
 					t.Fatalf("block 0's block: %v %v", ok, err)
 				}
-				if g, err := block.NewHeaderFromBytes(raw); err != nil || g.Hash().String() != want[n] {
+				g, err := block.NewHeaderFromBytes(raw)
+				if err != nil || g.Hash().String() != want[n] {
 					t.Fatalf("block 0's block is not the genesis: %v", err)
+				}
+				if fired := e.firedNames(); fmt.Sprint(fired) != fmt.Sprint([]string{chain.HashName(*gh), chain.RootName(g.MerkleRoot), chain.HeightName(0), chain.TipName}) {
+					t.Fatalf("reported %v", fired)
+				}
+				for _, name := range []string{chain.HashName(*gh), chain.RootName(g.MerkleRoot)} {
+					if r, err := s.Latest(name); err != nil || r == nil || !r.CID.Equals(hl) {
+						t.Fatalf("%s: %v %v", name, r, err)
+					}
 				}
 				if tp := s.Tip(); tp.Height != 0 || tp.Hash.String() != want[n] {
 					t.Fatalf("a fresh chain's tip %+v", tp)
@@ -207,22 +217,22 @@ func TestBlock0(t *testing.T) {
 	})
 	// Headers 1.. attach to the stored block 0 (regtest: the test chain's).
 	eachEnv(t, func(t *testing.T, e *env) {
-		r, err := e.s.Latest(chain.HeaderName(0))
+		r, err := e.s.Latest(chain.HeightName(0))
 		if err != nil || r == nil {
 			t.Fatal(r, err)
 		}
-		hl, _ := r.Link("header")
-		v, _ := e.base.ChainView()
-		g, _, _ := v.Get(hl.Bytes())
-		v.Close()
+		g, err := e.s.Block(r.CID)
+		if err != nil || g == nil {
+			t.Fatal(g, err)
+		}
 		h1, h2 := e.c.Empty(), e.c.Empty()
 		if r := e.headers(0, g, h1, h2); r.Known != 1 || r.Added != 2 || r.Tip != 2 {
 			t.Fatalf("block 0 and a run after it %+v", r)
 		}
-		if f, err := e.s.Latest(chain.HeaderName(1)); err != nil || f == nil {
+		hd, _ := block.NewHeaderFromBytes(h1)
+		if f, err := e.s.Latest(chain.HeightName(1)); err != nil || f == nil || !f.CID.Equals(chain.HeaderCID(hd.Hash())) {
 			t.Fatalf("header 1: %v", err)
 		}
-		hd, _ := block.NewHeaderFromBytes(h1)
 		if hd.PrevHash.String() != chaintest.RegtestGenesis {
 			t.Fatal("header 1 does not name block 0")
 		}
@@ -265,12 +275,15 @@ func TestHeaders(t *testing.T) {
 	})
 }
 
-// A submit's one write: the instance's entry and the chain part land together; the parent's proof is
-// recorded, the spend is the output's fact, the new transaction is pending and handed to the
-// broadcaster only after the save.
+// A submit's one write: the instance's entry and the chain part land together; the parent's proof
+// (carried in the BEEF) is recorded, the new transaction held, unproven, and followed by the instance
+// (chain/tx/<txid>, a typed BEEF), told to the broadcaster only after the save. A second spend of the
+// same output while its first spender is unproven lands too (both are recorded; the proof decides);
+// once a spender is proven, another spend of that output is the chain's refusal, nothing written.
 func TestCommit(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(2)
+		fh := e.c.Height()
 		s := e.c.Spend(f, 0, 900, nil)
 		x := e.check("a", beefOf(t, s))
 		if ref := refusedOf(x); ref != nil {
@@ -288,47 +301,67 @@ func TestCommit(t *testing.T) {
 		if e.logLen("a") != n+1 {
 			t.Fatal("the instance's entry was not written")
 		}
-		e.wantStatus(f, "mined")
-		e.wantStatus(s, "pending")
-		e.wantOutput(f, 0, "spent", s)
+		e.wantProven(f, fh)
+		e.wantUnproven(s)
+		if !e.holds(s) {
+			t.Fatal("s is not held")
+		}
+		e.wantSpend(f, 0, nil) // its spender unproven: no spend fact
+		e.wantFollows("a", s)
 		sameIDs(t, "broadcast", e.broadcasts(), s)
-		if !slices.Contains(e.firedNames(), chain.TxName(*s.TxID())) {
+		if !slices.Contains(e.firedNames(), chain.ProofTxName(*f.TxID())) {
 			t.Fatalf("fired %v", e.firedNames())
 		}
 		raw, err := e.s.Tx(e.ctx, *s.TxID())
 		if err != nil || !bytes.Equal(raw.Bytes(), s.Bytes()) || raw.Inputs[0].SourceTransaction == nil {
 			t.Fatalf("the held transaction: %v", err)
 		}
-		// The same BEEF again (another instance): already claimed by this same transaction.
+		// The same BEEF again (another instance): it follows it too; nothing restated in the chain.
 		e.mustCommit("b", beefOf(t, s), s)
-		e.wantStatus(s, "pending")
-		if v, _ := e.s.Versions(chain.TxName(*s.TxID())); len(v) != 1 {
-			t.Fatalf("%d versions of the status after the same BEEF twice", len(v))
+		e.wantFollows("b", s)
+		if v, _ := e.s.Versions(chain.ProofTxName(*f.TxID())); len(v) != 1 {
+			t.Fatalf("%d versions of the parent's proof after the same BEEF twice", len(v))
 		}
-		// Another spend of the same output: the chain's refusal, nothing written.
+		// Another spend of the same output, its first spender unproven: it lands too.
 		s2 := e.c.Spend(f, 0, 800, nil)
-		e.boot("c")
-		nc := e.logLen("c")
-		r, err = e.commit("c", beefOf(t, s2))
+		e.mustCommit("c", beefOf(t, s2), s2)
+		if !e.holds(s2) {
+			t.Fatal("the second spender is not held")
+		}
+		e.wantFollows("c", s2)
+		e.wantSpend(f, 0, nil)
+		sameIDs(t, "broadcast", e.broadcasts(), s, s2)
+		// s proven (its header, then its proof): a third spend of that output is the chain's refusal.
+		e.headers(e.c.Height()+1, e.c.Mine(s))
+		if err := e.s.OfferProof(e.ctx, *s.TxID(), s.MerklePath.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		e.wantProven(s, e.c.Height())
+		e.wantSpend(f, 0, s)
+		s3 := e.c.Spend(f, 0, 700, nil)
+		e.boot("d")
+		nd := e.logLen("d")
+		r, err = e.commit("d", beefOf(t, s3))
 		wantRefusal(t, r, err, "ERR_SPENT")
-		if e.logLen("c") != nc || e.status(s2) != "" || e.holds(s2) {
+		if e.logLen("d") != nd || e.holds(s3) || len(e.follows("d", s3)) != 0 {
 			t.Fatal("a refused spend was written")
 		}
 		// A BEEF that does not verify.
+		nc := e.logLen("c")
 		bad := e.c.Spend(f, 1, 900, nil)
 		bad.Inputs[0].UnlockingScript = s2.Inputs[0].UnlockingScript
 		r, err = e.commit("c", beefOf(t, bad))
 		wantRefusal(t, r, err, "ERR_BEEF")
 		r, err = e.commit("c", []byte("not a beef"))
 		wantRefusal(t, r, err, "ERR_BEEF")
-		if e.logLen("c") != nc {
+		if e.logLen("c") != nc || e.holds(bad) {
 			t.Fatal("a refused BEEF was written")
 		}
 	})
 }
 
 // G3: a commit naming a transaction is ONE write — the instance's entry with the chain's part — or
-// nothing: a save that fails writes neither (no chain key, no block, no status, no hand-off); the save
+// nothing: a save that fails writes neither (no chain key, no block, no follow fact, no hand-off); the save
 // that lands writes both at once (before it neither is there; the chain's part is no write of its own:
 // no Engine.ChainCommit).
 func TestCommitIsOneWrite(t *testing.T) {
@@ -350,9 +383,10 @@ func TestCommitIsOneWrite(t *testing.T) {
 		if !errors.Is(err, pool.ErrNotAppended) {
 			t.Fatalf("a save that failed: %v", err)
 		}
-		if e.logLen("a") != n || e.chainKeys() != keys || e.status(s) != "" || e.holds(s) || len(e.broadcasts()) != 0 {
+		if e.logLen("a") != n || e.chainKeys() != keys || e.followsIn("a", s) || e.holds(s) {
 			t.Fatal("a commit whose save failed wrote something")
 		}
+		sameIDs(t, "told", e.broadcasts(), f) // f's, from its own commit: nothing of s
 		logOf := func() []byte {
 			v, err := e.base.View("a")
 			if err != nil {
@@ -367,17 +401,17 @@ func TestCommitIsOneWrite(t *testing.T) {
 		}
 		was := logOf()
 		var during struct {
-			log    []byte
-			holds  bool
-			status string
+			log     []byte
+			holds   bool
+			follows bool
 		}
-		e.st.saveOnce("a", func() { during.log, during.holds, during.status = logOf(), e.holds(s), e.status(s) })
+		e.st.saveOnce("a", func() { during.log, during.holds, during.follows = logOf(), e.holds(s), e.followsIn("a", s) })
 		e.mustCommit("a", beefOf(t, s), s)
 		e.st.setSave(nil)
-		if !bytes.Equal(during.log, was) || during.holds || during.status != "" {
-			t.Fatalf("before the save: log moved %v, the chain holds it %v, status %q", !bytes.Equal(during.log, was), during.holds, during.status)
+		if !bytes.Equal(during.log, was) || during.holds || during.follows {
+			t.Fatalf("before the save: log moved %v, the chain holds it %v, followed %v", !bytes.Equal(during.log, was), during.holds, during.follows)
 		}
-		if bytes.Equal(logOf(), was) || !e.holds(s) || e.status(s) != "pending" || e.logLen("a") != n+1 {
+		if bytes.Equal(logOf(), was) || !e.holds(s) || !e.followsIn("a", s) || e.logLen("a") != n+1 {
 			t.Fatal("after the save: not both written")
 		}
 		if e.st.commits() != commits {
@@ -422,15 +456,22 @@ func TestModuleReadsAreNotChainRanges(t *testing.T) {
 		if r.c.Reruns != 0 {
 			t.Fatalf("refused by unrelated chain writes: %d reruns", r.c.Reruns)
 		}
-		e.wantStatus(a, "pending")
-		e.wantStatus(b, "pending")
+		for _, x := range []struct {
+			h  string
+			tx *transaction.Transaction
+		}{{"a", a}, {"b", b}} {
+			if !e.holds(x.tx) || e.proven(x.tx) {
+				t.Fatalf("%s: held %v, proven %v", x.tx.TxID(), e.holds(x.tx), e.proven(x.tx))
+			}
+			e.wantFollows(x.h, x.tx)
+		}
 	})
 }
 
-// Two spends of one output, each checked before either is saved: exactly one save holds; the other
-// loses the chain's condition at the store (its part was made before the first landed: one rerun),
-// its view pass again refuses ERR_SPENT, and nothing of it is written
-// anywhere or broadcast.
+// Two spends of one output, each checked before either is saved (the second's part made before the
+// first landed): neither spender is proven, so both saves hold (no rerun: an unproven spend is no
+// condition of another), both are held and followed, both told to the broadcaster, and the chain names
+// no spender of the output (the proof decides).
 func TestCommitRace(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(1)
@@ -444,16 +485,21 @@ func TestCommitRace(t *testing.T) {
 		})
 		r, err := e.commitOf("b", x2)
 		e.st.setSave(nil)
-		wantRefusal(t, r, err, "ERR_SPENT")
-		if r.c.Reruns != 1 {
-			t.Fatalf("the second save: %d reruns, want 1 (the store's refusal)", r.c.Reruns)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if e.logLen("b") != n || e.status(s2) != "" || e.holds(s2) {
-			t.Fatal("the refused save wrote something")
+		wantCommitted(t, r, s2)
+		if r.c.Reruns != 0 {
+			t.Fatalf("the second save: %d reruns, want 0 (an unproven rival is no condition)", r.c.Reruns)
 		}
-		e.wantOutput(f, 0, "spent", s1)
-		sameIDs(t, "broadcast", e.broadcasts(), s1)
-		// Many at once, each on an instance of its own: exactly one wins.
+		if e.logLen("b") != n+1 || !e.holds(s1) || !e.holds(s2) {
+			t.Fatal("not both written")
+		}
+		e.wantFollows("a", s1)
+		e.wantFollows("b", s2)
+		e.wantSpend(f, 0, nil)
+		sameIDs(t, "broadcast", e.broadcasts(), s1, s2)
+		// Many at once, each on an instance of its own: every one lands.
 		g := e.funded(1)
 		var xs []checked
 		var txs []*transaction.Transaction
@@ -463,39 +509,30 @@ func TestCommitRace(t *testing.T) {
 			xs = append(xs, e.check(fmt.Sprint("r", i), beefOf(t, s)))
 		}
 		var wg sync.WaitGroup
-		var won sync.Map
 		for i := range 8 {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				r, err := e.commitOf(fmt.Sprint("r", i), xs[i])
-				switch {
-				case err == nil && r.refused == nil:
-					won.Store(i, true)
-				case err == nil && r.code() == "ERR_SPENT":
-				default:
+				if err != nil || r.refused != nil {
 					t.Errorf("claimant %d: %v %v", i, r.refused, err)
 				}
 			}()
 		}
 		wg.Wait()
-		var winners []int
-		won.Range(func(k, _ any) bool { winners = append(winners, k.(int)); return true })
-		if len(winners) != 1 {
-			t.Fatalf("%d claimants won one output", len(winners))
-		}
 		for i, s := range txs {
-			if i != winners[0] && (e.status(s) != "" || e.holds(s)) {
-				t.Fatalf("loser %d was written", i)
+			if !e.holds(s) {
+				t.Fatalf("claimant %d was not written", i)
 			}
+			e.wantFollows(fmt.Sprint("r", i), s)
 		}
-		e.wantOutput(g, 0, "spent", txs[winners[0]])
+		e.wantSpend(g, 0, nil)
 	})
 }
 
 // The same new transaction saved by two instances at once (the second's part made before the first
-// landed): both saves hold (an output already claimed by this same transaction; no rerun), one status
-// fact, one hand-off to the broadcaster.
+// landed): both saves hold (the same writes made twice land as one: no rerun), the parent's proof
+// stated once, both instances follow it, one hand-off to the broadcaster.
 func TestCommitSameTransactionRace(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(1)
@@ -515,17 +552,23 @@ func TestCommitSameTransactionRace(t *testing.T) {
 		if r.c.Reruns != 0 {
 			t.Fatalf("the same transaction's second save: %d reruns", r.c.Reruns)
 		}
-		if v, _ := e.s.Versions(chain.TxName(*s.TxID())); len(v) != 1 {
-			t.Fatalf("%d status versions", len(v))
+		if v, _ := e.s.Versions(chain.ProofTxName(*f.TxID())); len(v) != 1 {
+			t.Fatalf("%d versions of the parent's proof", len(v))
 		}
+		if !e.holds(s) || e.proven(s) {
+			t.Fatal("s is not held, unproven")
+		}
+		e.wantFollows("a", s)
+		e.wantFollows("b", s)
 		sameIDs(t, "hand-offs", e.broadcasts(), s)
 	})
 }
 
 // A proof (the proof half of the old TestRejectAndProof; a rejection is the chain instance's, tested
 // in the host): a child named with its held parent by txid alone is taken; a merkle path of the
-// parent, once its header is ours, makes it mined; the child stays pending; a proof of one not held is
-// ErrUnknown, a bad path ErrProof.
+// parent, once its header is ours, proves it (chain/proof/tx/<txid> and its spends); the child stays
+// unproven (no spend fact of the parent's output); a proof of one not held is ErrUnknown, a bad path
+// ErrProof.
 func TestOfferProof(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(2)
@@ -533,16 +576,21 @@ func TestOfferProof(t *testing.T) {
 		e.mustCommit("a", beefOf(t, s), s)
 		c := e.c.Spend(s, 0, 800, nil)
 		e.mustCommit("a", txidOnly(t, c, s), c)
-		e.wantStatus(c, "pending")
+		e.wantUnproven(c)
+		e.wantFollows("a", c)
 		e.headers(e.c.Height()+1, e.c.Mine(s))
-		e.wantStatus(s, "pending") // the header alone: its proof not held
+		e.wantUnproven(s) // the header alone: its proof not held
+		e.wantSpend(f, 0, nil)
 		if err := e.s.OfferProof(e.ctx, *s.TxID(), s.MerklePath.Bytes()); err != nil {
 			t.Fatal(err)
 		}
-		e.wantStatus(s, "mined")
-		e.wantStatus(c, "pending")
-		e.wantOutput(f, 0, "spent", s)
-		e.wantOutput(s, 0, "spent", c)
+		e.wantProven(s, e.c.Height())
+		e.wantUnproven(c)
+		e.wantSpend(f, 0, s)
+		e.wantSpend(s, 0, nil)
+		if b, err := e.s.Bump(e.ctx, *s.TxID()); err != nil || !bytes.Equal(b, s.MerklePath.Bytes()) {
+			t.Fatalf("the BUMP proving s: %x %v", b, err)
+		}
 		if err := e.s.OfferProof(e.ctx, chainhash.Hash{1}, s.MerklePath.Bytes()); !errors.Is(err, chain.ErrUnknown) {
 			t.Fatalf("proof of one not held: %v", err)
 		}
@@ -556,8 +604,8 @@ func TestOfferProof(t *testing.T) {
 }
 
 // A double spend is proven: a transaction mined elsewhere arrives proven by its BEEF, spending what
-// a held pending one spends: never refused; it is mined, the other lost to it (the old "rejected,
-// double-spent").
+// a held unproven one spends: never refused; it is proven and names the output's spender; the
+// unproven one stays held, unproven; a new spend of that output now is the chain's refusal.
 func TestProvenDoubleSpend(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(1)
@@ -566,18 +614,24 @@ func TestProvenDoubleSpend(t *testing.T) {
 		w := e.c.Spend(f, 0, 800, nil)
 		e.headers(e.c.Height()+1, e.c.Mine(w))
 		e.mustCommit("b", beefOf(t, w), w)
-		e.wantStatus(w, "mined")
-		rs := e.wantStatus(s, "lost")
-		if by, _ := rs.Link("by"); !by.Equals(chain.TxCID(*w.TxID())) {
-			t.Fatalf("s %v", rs.Fields)
+		e.wantProven(w, e.c.Height())
+		e.wantSpend(f, 0, w)
+		if !e.holds(s) || e.proven(s) {
+			t.Fatal("s is not held, unproven")
 		}
-		e.wantOutput(f, 0, "spent", w)
+		s3 := e.c.Spend(f, 0, 700, nil)
+		r, err := e.commit("c", beefOf(t, s3))
+		wantRefusal(t, r, err, "ERR_SPENT")
+		if e.holds(s3) || len(e.follows("c", s3)) != 0 {
+			t.Fatal("a refused spend was written")
+		}
 	})
 }
 
-// A reorg: what was mined under a replaced header goes back (pending, reorged) and is broadcast
-// again; a commit whose part relied on a header replaced before it landed loses that condition at the
-// store (one rerun) and its view pass again refuses its BEEF (its BUMP's root is no longer ours).
+// A reorg: what was proven under a replaced header goes stale (its chain/proof/tx/<txid> and the spend
+// it proved the zero hash, in the header write itself); a commit whose part relied on a header replaced
+// before it landed loses that condition at the store (one rerun) and its view pass again refuses its
+// BEEF (its BUMP's root is no longer ours).
 func TestReorg(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(2)
@@ -588,11 +642,11 @@ func TestReorg(t *testing.T) {
 		if err := e.s.OfferProof(e.ctx, *s.TxID(), s.MerklePath.Bytes()); err != nil {
 			t.Fatal(err)
 		}
-		e.wantStatus(s, "mined")
+		e.wantProven(s, base+1)
+		e.wantSpend(f, 0, s)
 		g := e.c.Spend(f, 1, 900, nil)
 		e.headers(base+2, e.c.Mine(g))
 		x := e.check("b", beefOf(t, g))
-		before := len(e.broadcasts())
 		e.st.saveOnce("b", func() {
 			e.c.Fork(base)
 			if _, err := e.s.TakeHeaders(e.ctx, base+1, [][]byte{e.c.Empty(), e.c.Empty(), e.c.Empty()}); err != nil {
@@ -605,32 +659,39 @@ func TestReorg(t *testing.T) {
 		if r.c.Reruns != 1 {
 			t.Fatalf("a save relying on a replaced header: %d reruns, want 1", r.c.Reruns)
 		}
-		e.wantStatus(g, "")
-		e.wantReorged(s)
-		sameIDs(t, "broadcast after the reorg", e.broadcasts()[before:], s)
+		if e.holds(g) || e.proven(g) || len(e.follows("b", g)) != 0 {
+			t.Fatal("g was written")
+		}
+		e.wantStale(s)
+		e.wantSpendZero(f, 0)
+		if !e.holds(s) {
+			t.Fatal("s is no longer held")
+		}
 	})
 }
 
-// A save that marks a transaction mined relies on its header still being on our best chain even when
-// the chain held its proof already (another transaction's path named it): its part (naming it mined)
-// made before that header is replaced, saved after, is refused.
+// A save that proves a transaction relies on its header still being on our best chain: s and g mined
+// together; s's BEEF proves s (g, not held, gets no proof fact from s's path); g's own BEEF's part
+// (proving g) made before that header is replaced, saved after, is refused: one rerun, and its view
+// pass again refuses its BUMP.
 func TestCommitMinedOnHeldProofReliesOnItsHeader(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(2)
 		base := e.c.Height()
 		s, g := e.c.Spend(f, 0, 900, nil), e.c.Spend(f, 1, 900, nil)
 		e.headers(base+1, e.c.MineTogether(s, g))
-		e.mustCommit("a", beefOf(t, s), s) // s's path names g too: g's proof is held, g is not
+		e.mustCommit("a", beefOf(t, s), s)
+		e.wantProven(s, base+1)
 		root, _ := g.MerklePath.ComputeRoot(g.TxID())
-		if p, err := e.s.Latest(fmt.Sprintf("chain/proven/%s/%s", g.TxID(), root)); err != nil || p == nil {
-			t.Fatalf("g's proof is not held: %v", err)
+		if p, err := e.s.Latest(proofRootName(*root, *g.TxID())); err != nil || p != nil {
+			t.Fatalf("g, not held, has a proof under its root: %v %v", p, err)
 		}
-		e.wantStatus(g, "")
+		e.wantUnproven(g)
 		e.sw.noted()
 		x := e.check("b", beefOf(t, g)) // its half handed back with the check, riding the save
 		e.st.saveOnce("b", func() {
 			_, _, parts := e.sw.noted()
-			if len(parts) != 1 || !slices.Contains(parts[0], chain.TxName(*g.TxID())) {
+			if len(parts) != 1 || !slices.Contains(parts[0], chain.ProofTxName(*g.TxID())) || !slices.Contains(parts[0], chain.SpendName(*f.TxID(), 1)) {
 				t.Errorf("g's part names %v", parts)
 			}
 			e.c.Fork(base)
@@ -642,72 +703,84 @@ func TestCommitMinedOnHeldProofReliesOnItsHeader(t *testing.T) {
 		e.st.setSave(nil)
 		wantRefusal(t, r, err, "ERR_BEEF")
 		if r.c.Reruns != 1 {
-			t.Fatalf("a save marking g mined under a replaced header: %d reruns, want 1", r.c.Reruns)
+			t.Fatalf("a save proving g under a replaced header: %d reruns, want 1", r.c.Reruns)
 		}
-		e.wantStatus(g, "")
+		if e.holds(g) || e.proven(g) {
+			t.Fatal("g was written")
+		}
+		e.wantStale(s)
 	})
 }
 
-// A part made while a transaction's held proof is under a root that is not ours yet says pending, and
-// relies on the header at that height being still absent: whichever lands first, the transaction ends
-// mined once that header is ours — the part first: the header's follow-on mines it; the header first
-// (taken between the part and its save): the save loses that condition, and the view pass and the job's write
-// again say mined.
+// A held transaction's proof from another's path, and its header: whichever lands first, it ends
+// proven once both are ours. s and g are held unproven (BEEFs naming their parent by txid alone); s's
+// path covers g. The proof first: each held transaction it covers recorded under its root, not ours
+// yet (neither proven); the header's write then proves both. The header first: the proof's write
+// proves both at once. A part made meanwhile (k, spending g's output, its check before the header and
+// its save after) relies on no header: it lands first time, unproven, and g ends proven.
 func TestPartBeforeHeaderNeverLeavesProvenPending(t *testing.T) {
-	for _, partFirst := range []bool{true, false} {
-		t.Run(fmt.Sprintf("part first %v", partFirst), func(t *testing.T) {
+	for _, proofFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("proof first %v", proofFirst), func(t *testing.T) {
 			eachEnv(t, func(t *testing.T, e *env) {
 				f := e.funded(2)
 				e.mustCommit("a", beefOf(t, f), f)
 				base := e.c.Height()
 				s, g := e.c.Spend(f, 0, 900, nil), e.c.Spend(f, 1, 900, nil)
-				beefS, beefG := txidOnly(t, s, f), txidOnly(t, g, f) // no proofs in them
-				raw := e.c.MineTogether(s, g)                        // not taken yet
-				e.mustCommit("a", beefS, s)
-				if err := e.s.OfferProof(e.ctx, *s.TxID(), s.MerklePath.Bytes()); err != nil {
-					t.Fatal(err) // s's path names g: g's proof is held under a root not ours yet
-				}
-				x := e.check("b", beefG)
-				if partFirst {
-					r, err := e.commitOf("b", x)
-					if err != nil {
+				e.mustCommit("a", txidOnly(t, s, f), s) // not mined yet: no proofs in them
+				e.mustCommit("a", txidOnly(t, g, f), g)
+				raw := e.c.MineTogether(s, g) // not taken yet
+				root, _ := s.MerklePath.ComputeRoot(s.TxID())
+				offer := func() {
+					t.Helper()
+					if err := e.s.OfferProof(e.ctx, *s.TxID(), s.MerklePath.Bytes()); err != nil {
 						t.Fatal(err)
 					}
-					wantCommitted(t, r, g)
-					e.wantStatus(g, "pending")
-					e.headers(base+1, raw)
-				} else {
-					e.st.saveOnce("b", func() {
-						if _, err := e.s.TakeHeaders(e.ctx, base+1, [][]byte{raw}); err != nil {
-							t.Error(err)
+				}
+				k := e.c.Spend(g, 0, 800, nil)
+				x := e.check("b", txidOnly(t, k, g))
+				if proofFirst {
+					offer()
+					for _, tx := range []*transaction.Transaction{s, g} {
+						if p, err := e.s.Latest(proofRootName(*root, *tx.TxID())); err != nil || p == nil {
+							t.Fatalf("%s: no proof under the root not ours yet: %v", tx.TxID(), err)
 						}
-					})
-					r, err := e.commitOf("b", x)
-					e.st.setSave(nil)
-					if err != nil {
-						t.Fatal(err)
-					}
-					wantCommitted(t, r, g)
-					if r.c.Reruns != 1 {
-						t.Fatalf("a part relying on an absent header, saved after it was taken: %d reruns, want 1", r.c.Reruns)
-					}
-					vs, _ := e.s.Versions(chain.TxName(*g.TxID()))
-					if len(vs) != 1 {
-						t.Fatalf("g: %d status versions (the refused part's pending landed?)", len(vs))
+						e.wantUnproven(tx)
 					}
 				}
-				e.wantStatus(g, "mined")
-				e.wantStatus(s, "mined")
+				e.st.saveOnce("b", func() {
+					if _, err := e.s.TakeHeaders(e.ctx, base+1, [][]byte{raw}); err != nil {
+						t.Error(err)
+					}
+				})
+				r, err := e.commitOf("b", x)
+				e.st.setSave(nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantCommitted(t, r, k)
+				if r.c.Reruns != 0 {
+					t.Fatalf("a part relying on no header, saved after one was taken: %d reruns", r.c.Reruns)
+				}
+				if !proofFirst {
+					e.wantUnproven(s) // the header alone
+					e.wantUnproven(g)
+					offer()
+				}
+				e.wantProven(s, base+1)
+				e.wantProven(g, base+1)
+				e.wantSpend(f, 0, s)
+				e.wantSpend(f, 1, g)
+				e.wantUnproven(k)
+				e.wantSpend(g, 0, nil)
 			})
 		})
 	}
 }
 
-// The reorg's guarantee: a header write states only headers; a save that marks a transaction mined
-// relies on its header, so it lands before the header write — and the follow-on sends it back — or
-// not at all (its half made at the view pass, before the header write, saved after: the store refuses it,
-// one rerun, and the view pass again reads the chain as it stands and never says mined under the replaced
-// header).
+// The reorg's guarantee: a save that proves a transaction relies on its header, so it lands before the
+// header write — and that write states its proof stale — or not at all (its half made at the view pass,
+// before the header write, saved after: the store refuses it, one rerun, and the view pass again reads
+// the chain as it stands and never proves it under the replaced header).
 func TestReorgRevertsCommitLandedDuringIt(t *testing.T) {
 	for _, when := range []string{"before the header write", "part before, save after", "between the write and its follow-on"} {
 		t.Run(when, func(t *testing.T) {
@@ -757,7 +830,9 @@ func TestReorgRevertsCommitLandedDuringIt(t *testing.T) {
 					if r.c.Reruns != 0 {
 						t.Fatalf("a save before the header write: %d reruns", r.c.Reruns)
 					}
-					e.wantReorged(g)
+					e.wantFollows("a", g)
+					e.wantStale(g)
+					e.wantSpendZero(f, 1)
 				default:
 					// The half was made at the view pass, before the header write; its save, after it,
 					// relies on the replaced header: refused, one rerun, and the view pass again, from the
@@ -766,22 +841,24 @@ func TestReorgRevertsCommitLandedDuringIt(t *testing.T) {
 					if r.c.Reruns != 1 {
 						t.Fatalf("a save after the header write: %d reruns, want 1", r.c.Reruns)
 					}
-					e.wantStatus(g, "")
-				}
-				vs, _ := e.s.Versions(chain.TxName(*g.TxID()))
-				for _, v := range vs {
-					if h, _ := v.Uint("height"); v.Text("status") == "mined" && when != "before the header write" {
-						t.Fatalf("g mined at %d under a replaced header: %v", h, v.Fields)
+					if e.holds(g) || len(e.follows("a", g)) != 0 {
+						t.Fatal("g was written")
+					}
+					if vs, _ := e.s.Versions(chain.ProofTxName(*g.TxID())); len(vs) != 0 {
+						t.Fatalf("g proven under a replaced header: %v", vs)
 					}
 				}
+				e.wantUnproven(g)
 			})
 		})
 	}
 }
 
 // A follow-on that fails (the header write landed) stays owed: in this process it is written before the
-// next header write; a stop there leaves it to the next start — mined under a replaced header: back;
-// proven under a taken one: mined.
+// next header write; a stop there leaves it to the next start. k's proof under the fork's root is
+// recorded between the header method's reads and its write (so the write does not prove it); g's
+// proof under the replaced root, recorded before, the write itself states stale. The owed follow-on
+// proves k.
 func TestOwedFollowOnIsWritten(t *testing.T) {
 	for _, restart := range []bool{false, true} {
 		t.Run(fmt.Sprintf("restart %v", restart), func(t *testing.T) {
@@ -792,24 +869,28 @@ func TestOwedFollowOnIsWritten(t *testing.T) {
 				g := e.c.Spend(f, 0, 900, nil)
 				k := e.c.Spend(f, 1, 900, nil)
 				e.headers(base+1, e.c.Mine(g))
-				e.mustCommit("a", beefOf(t, g), g) // g mined at base+1
+				e.mustCommit("a", beefOf(t, g), g) // g proven at base+1
 				e.mustCommit("a", txidOnly(t, k, f), k)
 				e.c.Fork(base)
 				forkRaw := e.c.Mine(k)
-				if err := e.s.OfferProof(e.ctx, *k.TxID(), k.MerklePath.Bytes()); err != nil {
-					t.Fatal(err) // k's proof held under the fork's root at base+1, not ours yet
-				}
-				e.wantStatus(g, "mined")
-				e.wantStatus(k, "pending")
-				e.st.at(2, nil, errHooked) // the follow-on's write fails
+				e.wantProven(g, base+1)
+				e.wantUnproven(k)
+				e.st.at(1, func() {
+					// between the header method's reads and its write: k's proof, under the fork's root
+					// at base+1 (not ours yet: recorded under it only); then the follow-on's write fails
+					if err := e.s.OfferProof(e.ctx, *k.TxID(), k.MerklePath.Bytes()); err != nil {
+						t.Error(err)
+					}
+					e.st.at(1, nil, errHooked)
+				}, nil)
 				if _, err := e.s.TakeHeaders(e.ctx, base+1, [][]byte{forkRaw, e.c.Empty()}); !errors.Is(err, errHooked) {
 					t.Fatalf("the reorg: %v", err)
 				}
 				if tp := e.s.Tip(); tp.Height != base+2 {
 					t.Fatalf("the headers were not taken: %+v", tp)
 				}
-				e.wantStatus(g, "mined") // owed
-				e.wantStatus(k, "pending")
+				e.wantStale(g)
+				e.wantUnproven(k) // owed
 				if n, _ := e.s.Owed(); n != 1 {
 					t.Fatalf("%d owed notes", n)
 				}
@@ -818,8 +899,9 @@ func TestOwedFollowOnIsWritten(t *testing.T) {
 				} else {
 					e.headers(base+3, e.c.Empty())
 				}
-				e.wantReorged(g)
-				e.wantStatus(k, "mined")
+				e.wantStale(g)
+				e.wantProven(k, base+1)
+				e.wantSpend(f, 1, k)
 				if n, _ := e.s.Owed(); n != 0 {
 					t.Fatalf("%d owed notes", n)
 				}
@@ -838,7 +920,7 @@ func TestOwedNoteSurvivesStop(t *testing.T) {
 		g := e.c.Spend(f, 0, 900, nil)
 		e.headers(base+1, e.c.Mine(g))
 		e.mustCommit("a", beefOf(t, g), g)
-		e.wantStatus(g, "mined")
+		e.wantProven(g, base+1)
 		gRoot, _ := g.MerklePath.ComputeRoot(g.TxID())
 		e.c.Fork(base)
 		r1, r2 := e.c.Empty(), e.c.Empty()
@@ -896,7 +978,7 @@ func TestOwedNoteSurvivesStop(t *testing.T) {
 		if h, r := at(tak[1]); h != int64(base+2) || !bytes.Equal(r, hd2.MerkleRoot[:]) {
 			t.Fatalf("taken %v", tak)
 		}
-		e.wantStatus(g, "mined") // owed
+		e.wantStale(g) // the header write's own
 		// The stop: a new service over the same store; its Start writes the follow-on.
 		e.s = e.service()
 		if n, err := e.s.Owed(); err != nil || n != 0 {
@@ -905,7 +987,7 @@ func TestOwedNoteSurvivesStop(t *testing.T) {
 		if _, ok := note(); ok {
 			t.Fatal("the note was not deleted")
 		}
-		e.wantReorged(g)
+		e.wantStale(g)
 	})
 }
 
@@ -936,10 +1018,13 @@ func TestNewBlockDoesNotRefuseInFlightCommit(t *testing.T) {
 			wantCommitted(t, r, g)
 			refused += r.c.Reruns
 			if i%2 == 0 {
-				e.wantStatus(g, "mined")
+				e.wantProven(g, g.MerklePath.BlockHeight)
+				e.wantSpend(f, uint32(i), g)
 			} else {
-				e.wantStatus(g, "pending")
+				e.wantUnproven(g)
+				e.wantSpend(f, uint32(i), nil)
 			}
+			e.wantFollows(h, g)
 		}
 		if refused != 0 {
 			t.Fatalf("%d of 4 in-flight commits refused by new blocks on the tip", refused)
@@ -947,10 +1032,10 @@ func TestNewBlockDoesNotRefuseInFlightCommit(t *testing.T) {
 	})
 }
 
-// A heavier but shorter branch leaves our chain with no header above its tip: a commit that relied on
-// a header there is refused (one rerun; its BUMP then proves nothing on our chain), a transaction
-// mined there is put back by the follow-on, memory equals the store (and after a restart), and the
-// chain grows back over those heights.
+// A heavier but shorter branch leaves our chain with no header above its tip (the bitcoin-block zero
+// hash at those heights): a commit that relied on a header there is refused (one rerun; its BUMP then
+// proves nothing on our chain), a transaction proven there goes stale in the same write, memory equals
+// the store (and after a restart), and the chain grows back over those heights.
 func TestShorterBranchDropsHeadersAboveItsTip(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(2)
@@ -959,7 +1044,7 @@ func TestShorterBranchDropsHeadersAboveItsTip(t *testing.T) {
 		g, k := e.c.Spend(f, 0, 900, nil), e.c.Spend(f, 1, 900, nil)
 		e.headers(base+1, e.c.Empty(), e.c.Empty(), e.c.MineTogether(g, k)) // g and k at base+3
 		e.mustCommit("a", beefOf(t, g), g)
-		e.wantStatus(g, "mined")
+		e.wantProven(g, base+3)
 		x := e.check("b", beefOf(t, k)) // in flight: k mined at base+3
 		e.st.saveOnce("b", func() {
 			e.c.Fork(base + 1)
@@ -973,8 +1058,14 @@ func TestShorterBranchDropsHeadersAboveItsTip(t *testing.T) {
 		if r.c.Reruns != 1 {
 			t.Fatalf("a commit relying on the header above the new tip: %d reruns, want 1", r.c.Reruns)
 		}
-		e.wantStatus(k, "")
-		e.wantReorged(g)
+		if e.holds(k) || len(e.follows("b", k)) != 0 {
+			t.Fatal("k was written")
+		}
+		e.wantStale(g)
+		e.wantSpendZero(f, 0)
+		if r, err := e.s.Latest(chain.HeightName(base + 3)); err != nil || r == nil || !r.CID.Equals(chain.ZeroBlock) {
+			t.Fatalf("the fact above the new tip: %v %v, want the bitcoin-block zero hash", r, err)
+		}
 		memEqualsStore(t, e)
 		e.s = e.service()
 		memEqualsStore(t, e)
@@ -986,18 +1077,19 @@ func TestShorterBranchDropsHeadersAboveItsTip(t *testing.T) {
 		}
 		memEqualsStore(t, e)
 		// Its BUMP is not our chain's: refused (as go-sdk and ts-sdk refuse a root not the chain's);
-		// without it, the chain holds its proof under a root not ours: pending.
+		// without it, held and unproven (g's path covered k when k was not held: no proof of k kept).
 		r, err = e.commit("b", beefOf(t, k))
 		wantRefusal(t, r, err, "ERR_BEEF")
 		k.MerklePath = nil
 		e.mustCommit("b", txidOnly(t, k, f), k)
-		e.wantStatus(k, "pending")
+		e.wantUnproven(k)
+		e.wantFollows("b", k)
 	})
 }
 
 // Only a successful save is reported (the store's report: what the broadcaster and the followers are
-// told): a failed save of a transaction reports nothing of it; the same transaction saved reports its
-// pending status.
+// told): a failed save of a transaction reports nothing of it (no follow fact, no proof of its
+// parent); the same transaction saved reports its follow fact.
 func TestReportedOnlyAfterSave(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(2)
@@ -1014,11 +1106,14 @@ func TestReportedOnlyAfterSave(t *testing.T) {
 		if !errors.Is(err, pool.ErrNotAppended) {
 			t.Fatalf("a save that failed: %v", err)
 		}
-		if len(e.broadcasts()) != 0 || e.status(s) != "" || slices.Contains(e.firedNames(), chain.TxName(*s.TxID())) {
+		if len(e.broadcasts()) != 0 || e.holds(s) || e.followsIn("a", s) || slices.Contains(e.firedNames(), chain.ProofTxName(*f.TxID())) {
 			t.Fatal("an unsaved transaction was reported or written")
 		}
 		e.mustCommit("a", beefOf(t, s), s)
-		sameIDs(t, "reported pending", e.broadcasts(), s)
+		sameIDs(t, "reported followed", e.broadcasts(), s)
+		if !slices.Contains(e.firedNames(), chain.ProofTxName(*f.TxID())) {
+			t.Fatalf("fired %v", e.firedNames())
+		}
 	})
 }
 
@@ -1049,21 +1144,26 @@ func TestCommitSharedFreshParentRace(t *testing.T) {
 			t.Fatalf("the second BEEF with the same fresh parent: %d reruns", r.c.Reruns)
 		}
 		for _, x := range []*transaction.Transaction{p, c1, c2} {
-			if v, _ := e.s.Versions(chain.TxName(*x.TxID())); len(v) != 1 {
-				t.Fatalf("%s: %d status versions", x.TxID(), len(v))
+			if !e.holds(x) || e.proven(x) {
+				t.Fatalf("%s: held %v, proven %v", x.TxID(), e.holds(x), e.proven(x))
 			}
 		}
-		e.wantOutput(f, 0, "spent", p)
-		e.wantOutput(p, 0, "spent", c1)
-		e.wantOutput(p, 1, "spent", c2)
+		if v, _ := e.s.Versions(chain.ProofTxName(*f.TxID())); len(v) != 1 {
+			t.Fatalf("%d versions of f's proof", len(v))
+		}
+		e.wantFollows("a", c1)
+		e.wantFollows("b", c2)
+		e.wantSpend(f, 0, nil)
+		e.wantSpend(p, 0, nil)
+		e.wantSpend(p, 1, nil)
 	})
 }
 
 // The cache of validated txids (design-agreed-2026-12-05 section 2b, Q-F): a transaction's script work
 // is done once — the module reports it verified, and a second check of it asks the set and reports
-// nothing verified again — and every state check still runs on a hit: a spend of an output the chain
-// now holds spent is refused even though its script work passed. A transaction that does not verify
-// is never remembered.
+// nothing verified again — and every state check still runs on a hit: a spend of an output whose
+// spender the chain now holds proven is refused even though its script work passed. A transaction
+// that does not verify is never remembered.
 func TestValidatedCache(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(2)
@@ -1083,7 +1183,9 @@ func TestValidatedCache(t *testing.T) {
 		if slices.Contains(verified, *b.TxID()) || !slices.Contains(asked, *b.TxID()) {
 			t.Fatalf("a hit verified again: verified %v, asked %v", verified, asked)
 		}
-		e.mustCommit("y", beefOf(t, a), a)
+		e.headers(e.c.Height()+1, e.c.Mine(a))
+		e.mustCommit("y", beefOf(t, a), a) // a proven: f.0's spender
+		e.wantSpend(f, 0, a)
 		e.sw.noted()
 		r, err := e.commit("x", beefOf(t, b))
 		wantRefusal(t, r, err, "ERR_SPENT")

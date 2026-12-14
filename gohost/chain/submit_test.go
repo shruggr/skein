@@ -46,9 +46,11 @@ func refusedCode(m map[string]any) string {
 
 // 8.6 test 1: a handler's submit and a route's kernel.beef hand the chain the same BEEF and get the
 // same half. Two hosts over fresh stores of the same chain: one admits A through the kernel.beef
-// row, the other through /txstatus/make, whose handler submits it. The chain areas after are the
-// same, and so is the follow fact's {txid, version, status}. At the chain package: the service's
-// Check with nothing pending and the view pass frame's Reply.Chain for the same BEEF are the same part.
+// row (chain.beef), the other through /txstatus/make, whose handler calls chain.follow. The chain areas
+// after are the same, and so is the follow fact: one statement of chain/tx/<txid>, the same typed BEEF
+// (the admitting step states the request's body; the call states the object's bytes). At the chain
+// package: the service's Check with nothing pending and the view pass frame's half for the same BEEF
+// are the same part.
 func TestSubmitSameHalfAsRoute(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		var base store.Engine = memStore(t)
@@ -90,24 +92,20 @@ func TestSubmitSameHalfAsRoute(t *testing.T) {
 		if !e.holds(a) || !e2.holds(a) {
 			t.Fatal("A's bytes not held")
 		}
-		fa, fb := e.follows("x", a), e2.follows("x", a)
-		if len(fa) != 1 || len(fb) != 1 {
-			t.Fatalf("follow facts: %v, %v", fa, fb)
-		}
-		for _, k := range []string{"txid", "version", "status"} {
-			if !reflect.DeepEqual(fa[0][k], fb[0][k]) {
-				t.Fatalf("the follow fact's %s: %v, %v", k, fa[0][k], fb[0][k])
-			}
+		fa, fb := e.wantFollows("x", a), e2.wantFollows("x", a)
+		if !reflect.DeepEqual(fa, fb) {
+			t.Fatalf("the follow facts differ:\nroute: %v\nhandler: %v", fa, fb)
 		}
 	})
 }
 
 // 8.6 test 2, end to end: one step submits A, then B spending A's output (B names A by txid alone:
 // it is checked over A's half). Both land in the step's one write, with two follow facts. Then the
-// same for C and D, but another instance spends C's input before the step's write lands — the test
-// puts that write there itself (chainedOnce: before the first write of x that carries a chain half);
-// nothing else orders it. The write is refused (the chain's condition lost) and the handler runs
-// again: C is ERR_SPENT and D ERR_HELD; neither lands and no follow fact is stated.
+// same for C and D, but another instance's transaction, proven by its BEEF, spends C's input before the
+// step's write lands — the test puts that write there itself (chainedOnce: before the first write of x
+// that carries a chain half); nothing else orders it. The write is refused (the chain's condition
+// lost) and the handler runs again: C is ERR_SPENT and D ERR_HELD; neither lands and no follow fact is
+// stated.
 func TestTwoSubmitsInOneStep(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(2)
@@ -120,16 +118,18 @@ func TestTwoSubmitsInOneStep(t *testing.T) {
 			t.Fatalf("make2: %d %v", st, body)
 		}
 		for _, tx := range []*transaction.Transaction{a, b} {
-			if !e.holds(tx) || len(e.follows("x", tx)) != 1 {
-				t.Fatalf("%s: held %v, follows %v", tx.TxID(), e.holds(tx), e.follows("x", tx))
+			if !e.holds(tx) {
+				t.Fatalf("%s: not held", tx.TxID())
 			}
-			e.wantStatus(tx, "pending")
+			e.wantFollows("x", tx)
+			e.wantUnproven(tx)
 		}
-		e.wantOutput(a, 0, "spent", b)
+		e.wantSpend(a, 0, nil)
 
 		c := e.c.Spend(f, 1, 900, nil)
 		d := e.c.Spend(c, 0, 800, nil)
 		other := e.c.Spend(f, 1, 700, nil)
+		e.headers(e.c.Height()+1, e.c.Mine(other)) // its header ours; the chain holds nothing of it yet
 		e.boot("y")
 		e.st.chainedOnce("x", func() error { e.mustCommit("y", beefOf(t, other), other); return nil })
 		r, err = e.post("x", "/txstatus/make2", make2Body(beefOf(t, c), txidOnly(t, d, c)))
@@ -139,11 +139,11 @@ func TestTwoSubmitsInOneStep(t *testing.T) {
 			t.Fatalf("make2 after the other spend: %d %v", st, body)
 		}
 		for _, tx := range []*transaction.Transaction{c, d} {
-			if e.holds(tx) || len(e.follows("x", tx)) != 0 || e.status(tx) != "" {
+			if e.holds(tx) || len(e.follows("x", tx)) != 0 {
 				t.Fatalf("%s landed", tx.TxID())
 			}
 		}
-		e.wantOutput(f, 1, "spent", other)
+		e.wantSpend(f, 1, other)
 	})
 }
 
@@ -151,8 +151,8 @@ func TestTwoSubmitsInOneStep(t *testing.T) {
 // The step's write is refused once as a store refuses a write whose conditions' reads changed
 // (store.ErrRefused: the test answers x's first write that carries a chain half so, chainedOnce);
 // the due call runs the step again (-3). The scripts were run once (`verified` names A once); the
-// first run's check and the rerun's each asked `validated` (no, then yes); the rerun's half is the one that lands, once: x
-// follows A once, at the chain's first version.
+// first run's check and the rerun's each asked `validated` (no, then yes); the rerun's half is the one
+// that lands, once: x follows A once (one statement, a typed BEEF).
 func TestSubmitRerunNoScriptWorkTwice(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(1)
@@ -170,11 +170,8 @@ func TestSubmitRerunNoScriptWorkTwice(t *testing.T) {
 		if n := len(slices.DeleteFunc(slices.Clone(asked), func(h chainhash.Hash) bool { return h != *a.TxID() })); len(parts) != 2 || n != 2 || !e.s.Validated(*a.TxID()) {
 			t.Fatalf("%d halves handed back (want the first run's and the rerun's), validated asked %v", len(parts), asked)
 		}
-		fs := e.follows("x", a)
-		if len(fs) != 1 || fs[0]["status"] != "pending" || fs[0]["version"] != int64(1) {
-			t.Fatalf("x follows A: %v", fs)
-		}
-		e.wantStatus(a, "pending")
+		e.wantFollows("x", a)
+		e.wantUnproven(a)
 		if !e.holds(a) {
 			t.Fatal("A not held")
 		}
@@ -196,12 +193,13 @@ func TestFailedStepLandsNothingInTheChain(t *testing.T) {
 		if after := e.chainKeys(); after != before {
 			t.Fatalf("the failed step wrote the chain area:\n%s\nwas\n%s", after, before)
 		}
-		if e.holds(a) || e.status(a) != "" || len(e.follows("x", a)) != 0 {
+		if e.holds(a) || len(e.follows("x", a)) != 0 {
 			t.Fatal("the failed step's chain call landed")
 		}
 		r, err = e.post("x", "/txstatus/make", beefOf(t, a))
-		if st, _ := handled(t, r, err); st != 200 || !e.holds(a) || len(e.follows("x", a)) != 1 {
+		if st, _ := handled(t, r, err); st != 200 || !e.holds(a) {
 			t.Fatalf("make after: %d", st)
 		}
+		e.wantFollows("x", a)
 	})
 }

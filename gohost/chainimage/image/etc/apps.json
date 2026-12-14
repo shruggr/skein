@@ -1,0 +1,6 @@
+{
+  "install": ["apps/chain", "apps/signer"],
+  "routes": [
+    { "kind": "request", "path": "/chain/reject", "role": "chain.status", "handler": "chain.reject" }
+  ]
+}

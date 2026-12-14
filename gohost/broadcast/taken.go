@@ -7,14 +7,13 @@ package broadcast
 //
 //   - taken: the broadcaster answered a post of it with success, or reported any status of it that is
 //     not a rejection (the stream, a reconcile's or a stream event's GetStatus, a Take), or the chain
-//     states it `mined`;
-//   - refused: a rejection word (REJECTED, INVALID, MALFORMED: isRejection) taken for it, or the chain
-//     states it `rejected` or `lost`; Reason is the word (the chain's fact's `reason`; `lost` when a
-//     lost one names none).
+//     holds it proven (`chain/proof/tx/<txid>` names a BUMP record);
+//   - refused: a rejection word (REJECTED, INVALID, MALFORMED: isRejection) taken for it, or the
+//     `chain` instance's rejection statement of it (`chain/rejected/<txid>`); Reason is the word.
 //
 // A failed post (busy, not final, the network) is neither: the row is posted again and the wait goes
-// on. What is known already answers at once: the row's outcome in this process, else the chain's latest
-// `chain/tx/<txid>` fact when it is `mined` or `rejected`. The hold is registered before that read, so
+// on. What is known already answers at once: the row's outcome in this process, else the chain's proof
+// of it, else the `chain` instance's rejection statement of it. The hold is registered before that read, so
 // nothing between is missed. Holds are in memory only, keyed by txid; nothing times them out: the
 // caller's context ends a wait (its hold dropped, nothing kept), and Close ends every wait.
 
@@ -25,6 +24,10 @@ import (
 	"strings"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+
+	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/host"
+	"github.com/shruggr/skein/gohost/store"
 )
 
 // Taken: the outcome of this host's broadcast of a transaction.
@@ -131,33 +134,44 @@ func outcomeOf(word string) Taken {
 	return Taken{Taken: true}
 }
 
-// settled: the chain's latest status fact of txid, when it states the outcome (outcomeOfRecord).
+// settled: taken when the chain holds txid proven on our best chain; refused when the `chain`
+// instance holds its rejection statement (`chain/rejected/<txid>`: the signed request whose body is
+// {txid, reason}), Reason its reason.
 func (s *Service) settled(txid string) (Taken, bool, error) {
 	id, err := chainhash.NewHashFromHex(txid)
 	if err != nil {
 		return Taken{}, false, err
 	}
-	r, err := s.h.Chain().Status(s.ctx, *id)
-	if err != nil || r == nil {
+	proven, err := s.h.Chain().Proven(*id)
+	if err != nil || proven {
+		return Taken{Taken: true}, err == nil, err
+	}
+	v, err := s.h.Store().View(host.ChainInstance)
+	if err != nil {
 		return Taken{}, false, err
 	}
-	switch st, _ := r.Fields["status"].(string); st {
-	case "mined", "rejected", "lost":
-		return outcomeOfRecord(r.Fields), true, nil
+	defer v.Close()
+	f, ok, err := store.Latest(v, "chain/rejected/"+id.String())
+	if err != nil || !ok {
+		return Taken{}, false, err
 	}
-	return Taken{}, false, nil
-}
-
-// outcomeOfRecord: a settled status record's outcome: mined → taken; rejected or lost → refused, its
-// reason (lost with none: "lost").
-func outcomeOfRecord(rec map[string]any) Taken {
-	st, _ := rec["status"].(string)
-	if st == "mined" {
-		return Taken{Taken: true}
+	b, ok, err := v.Get(f.Record.Bytes())
+	if err != nil {
+		return Taken{}, false, err
 	}
-	why, _ := rec["reason"].(string)
-	if why == "" && st == "lost" {
-		why = "lost"
+	if !ok {
+		return Taken{}, false, fmt.Errorf("broadcast: the rejection statement of %s is not held", txid)
 	}
-	return Taken{Reason: why}
+	rec, err := dagcbor.Map(b)
+	if err != nil {
+		return Taken{}, false, fmt.Errorf("broadcast: the rejection statement of %s: %w", txid, err)
+	}
+	pl, _ := rec["payload"].(map[string]any)
+	raw, _ := pl["body"].([]byte)
+	body, err := dagcbor.Map(raw)
+	if err != nil {
+		return Taken{}, false, fmt.Errorf("broadcast: the rejection statement of %s: its body: %w", txid, err)
+	}
+	reason, _ := body["reason"].(string)
+	return Taken{Reason: reason}, true, nil
 }

@@ -23,26 +23,30 @@ import (
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
-// txstatusImage: an image of the default image's rows installing the chain slice's fixture app txstatus.
+// txstatusImage: an image of the default image's rows installing the chain app and the chain slice's
+// fixture app txstatus.
 func txstatusImage(t testing.TB) string {
 	t.Helper()
 	dir := t.TempDir()
+	chainApp := filepath.Join(dir, "chain")
 	app := filepath.Join(dir, "txstatus")
-	for _, sub := range []string{"etc", "bin"} {
-		ents, err := os.ReadDir(filepath.Join(fixture.Txstatus(), sub))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(app, sub), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		for _, e := range ents {
-			b, err := os.ReadFile(filepath.Join(fixture.Txstatus(), sub, e.Name()))
+	for _, c := range [][2]string{{fixture.Chain(), chainApp}, {fixture.Txstatus(), app}} {
+		for _, sub := range []string{"etc", "bin"} {
+			ents, err := os.ReadDir(filepath.Join(c[0], sub))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(app, sub, e.Name()), b, 0o644); err != nil {
+			if err := os.MkdirAll(filepath.Join(c[1], sub), 0o755); err != nil {
 				t.Fatal(err)
+			}
+			for _, e := range ents {
+				b, err := os.ReadFile(filepath.Join(c[0], sub, e.Name()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(c[1], sub, e.Name()), b, 0o644); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 	}
@@ -59,7 +63,7 @@ func txstatusImage(t testing.TB) string {
 			t.Fatal(err)
 		}
 	}
-	apps, _ := json.Marshal(map[string]any{"install": []string{app}})
+	apps, _ := json.Marshal(map[string]any{"install": []string{chainApp, app}})
 	if err := os.WriteFile(filepath.Join(img, "etc", "apps.json"), apps, 0o644); err != nil {
 		t.Fatal(err)
 	}

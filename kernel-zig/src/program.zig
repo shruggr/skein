@@ -17,8 +17,9 @@
 //                                  name) whose content is the one `id` names: listed {name, value:
 //                                  id}, nothing put. The ID must have been handed into this step —
 //                                  its thread's opening arrival (`id` of a request or a firing), a
-//                                  `facts` row's `id`, what the step stated — else -1. A step and its
-//                                  in-VM callees only
+//                                  `facts` row's `id`, what the step stated, the ids a typed arrival's
+//                                  type resolved — or be a ZERO HASH (its digest all zero: nothing is
+//                                  there; isZeroId), else -1. A step and its in-VM callees only
 //   stateTyped(name, len, type, len, bytes, len, out, cap) → n   (request types by hash) a TYPED
 //                                  fact: `bytes` mapped by the type module `type` (its binary CID;
 //                                  types.zig) — map, each block's hash, hydrate, else -1 (the
@@ -81,17 +82,20 @@
 //   off(name, len, fn, fn_len) → 0 (0.5.3) the calling app's one subscription of `fn` to
 //                                  `name` ends (the same two arguments as `on`; its others to
 //                                  `name` stay), when the step ends without error
-//   submit(object, len, out, cap) → n (plan-ka-chain 8) a BEEF OBJECT (its dag-cbor: the BEEF
-//                                  type's object) handed to the chain through its one host
-//                                  function, as a route's `kernel.beef` hands its row's: dag-cbor
-//                                  {pass: {txid: bytes(32) display order, version, status}} or
-//                                  {refused: {status, code, reason}} (the chain's word). What the chain
-//                                  would record rides the write of the step (a check's: the admitting
-//                                  step's), all or nothing; a pass states the follow fact
-//                                  `kernel/chain/tx/<txid hex>` there. Any number per step. The
-//                                  calling app holds the kernel service `chain`. A step, a check and
-//                                  their in-VM callees; a read row or a kernel call: -1 (it writes
-//                                  nothing)
+//   submit(input, len, out, cap) → n (plan-ka-chain 8; X5) a SUBMISSION handed to the chain through
+//                                  its one host function, dag-cbor {beef: <the BEEF object>} |
+//                                  {proof: {txid, bump: <the BUMP type's object>}} | {header:
+//                                  bytes(80)}: dag-cbor {pass: <a BEEF's {txid}, a proof's {txid,
+//                                  height}, a header's {height}; txid internal order>} or {refused:
+//                                  {status, code, reason}} (the chain's word). What the chain would
+//                                  record rides the write of the step (a check's: the admitting
+//                                  step's), all or nothing. A BEEF a check passes is followed by the
+//                                  admitting step: `<app>/tx/<txid hex>` under the calling app, the
+//                                  request's body typed with the row's type (a row naming no type:
+//                                  500 ERR_CHECK); a step's submit states nothing. Any number per
+//                                  step. The calling app holds the kernel service `chain`. A step, a
+//                                  check and their in-VM callees; a read row or a kernel call: -1 (it
+//                                  writes nothing)
 //   context(out, cap) → n          (plan-ka-step-context) the running program's context, dag-cbor:
 //                                  in a step {thread: <the thread's ID, a link>, class, method,
 //                                  arrival, fields?, self: {handle, identity}} — the routing, the
@@ -370,7 +374,8 @@ pub fn eventsValue(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery)
 }
 
 /// The chain slice (the one read): the chain area's rows as dag-cbor [{name, version: bytes, cid,
-/// record}], in key order (name, then version). error.UnknownSource: the host serves no chain.
+/// record}], in key order (name, then version); `record` null for a zero hash (X7) or a value that is
+/// not a dag-cbor record. error.UnknownSource: the host serves no chain.
 pub fn sourceValue(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery) !Value {
     return sourceRowsValue(a, (try s.sourceEvents(a, q)) orelse return error.UnknownSource);
 }
@@ -382,6 +387,14 @@ pub fn isRecordId(id: []const u8) bool {
     return cidm.codecOf(id) == cidm.DAG_CBOR;
 }
 
+/// A ZERO HASH (plan-ka-chain-rework X7): an ID whose multihash digest is all zero — "nothing is
+/// there". No block is behind it: a fact naming it reads with `record` null, and `stateId` takes it
+/// without its having been handed.
+pub fn isZeroId(id: []const u8) bool {
+    const p = cidm.parts(id) catch return false;
+    return p.digest.len > 0 and std.mem.allEqual(u8, p.digest, 0);
+}
+
 /// The chain area's rows as that answer's value.
 pub fn sourceRowsValue(a: std.mem.Allocator, rows: []const storem.SourceRow) !Value {
     const out = try a.alloc(Value, rows.len);
@@ -390,7 +403,7 @@ pub fn sourceRowsValue(a: std.mem.Allocator, rows: []const storem.SourceRow) !Va
         try m.put("name", cbor.string(r.name));
         try m.put("version", .{ .bytes = r.version });
         try m.put("cid", .{ .cid = r.cid });
-        try m.put("record", if (isRecordId(r.cid)) (cbor.decode(a, r.record) catch return error.BadSource) else .null);
+        try m.put("record", if (isRecordId(r.cid) and !isZeroId(r.cid)) (cbor.decode(a, r.record) catch return error.BadSource) else .null);
         o.* = m.value();
     }
     return .{ .array = out };
@@ -404,8 +417,12 @@ pub fn eventsValueWith(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQu
         var m = cbor.MapBuilder.init(a);
         try m.put("name", cbor.string(r.name));
         try m.put("version", try storem.versionValue(a, r.version));
-        const b = (try s.bytes(a, r.record)) orelse return error.NotFound;
-        try m.put("record", if (isRecordId(r.record)) try cbor.decode(a, b) else .null);
+        if (isZeroId(r.record)) {
+            try m.put("record", .null);
+        } else {
+            const b = (try s.bytes(a, r.record)) orelse return error.NotFound;
+            try m.put("record", if (isRecordId(r.record)) try cbor.decode(a, b) else .null);
+        }
         try m.put("id", .{ .cid = r.record });
         o.* = m.value();
     }

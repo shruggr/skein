@@ -3,6 +3,8 @@ package host
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -55,8 +57,9 @@ func eachBackend(t *testing.T, f func(t *testing.T, b enginetest.Backend)) {
 	}
 }
 
-// image: a folder images/default's etc/ + etc/apps.json installing the app folder (absolute).
-func image(t testing.TB, app string) string {
+// image: a folder images/default's etc/ + etc/apps.json installing the app folders (absolute), in
+// order.
+func image(t testing.TB, apps ...string) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "image")
 	if err := os.MkdirAll(filepath.Join(dir, "etc"), 0o755); err != nil {
@@ -71,45 +74,118 @@ func image(t testing.TB, app string) string {
 			t.Fatal(err)
 		}
 	}
-	abs, err := filepath.Abs(app)
+	install := make([]string, len(apps))
+	for i, app := range apps {
+		abs, err := filepath.Abs(app)
+		if err != nil {
+			t.Fatal(err)
+		}
+		install[i] = abs
+	}
+	b, err := json.Marshal(map[string]any{"install": install})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "etc", "apps.json"), []byte(fmt.Sprintf(`{"install": [%q]}`, abs)), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "etc", "apps.json"), b, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	return dir
 }
 
-// recorder: a durable service on the chain's transaction facts (as the broadcaster): it keeps each
-// transaction whose status is saved pending, once per version (never blocks).
+// recorder: a durable service on the instances' follow facts chain/tx/<txid> (as the broadcaster): a
+// follow fact saved whose value is not the zero hash, of a transaction the chain holds no proof of,
+// is kept with each unproven ancestor the chain holds (walked through the chain's transactions), each
+// transaction once — the broadcaster's one row per transaction (never blocks). The chain is the
+// running host's: a service is told from the host's start, the env's host is set when Start returns.
 type recorder struct {
 	mu   sync.Mutex
+	cond *sync.Cond
+	h    *Host
 	got  []chainhash.Hash
-	seen map[string]bool
+	seen map[chainhash.Hash]bool
+	err  error
+}
+
+func newRecorder() *recorder {
+	r := &recorder{seen: map[chainhash.Hash]bool{}}
+	r.cond = sync.NewCond(&r.mu)
+	return r
+}
+
+// host: the running host (set by env.start, cleared by env.stop), waited for.
+func (r *recorder) host() *Host {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for r.h == nil {
+		r.cond.Wait()
+	}
+	return r.h
+}
+
+func (r *recorder) set(h *Host) {
+	r.mu.Lock()
+	r.h = h
+	r.mu.Unlock()
+	r.cond.Broadcast()
 }
 
 func (r *recorder) service() tell.Service {
-	return tell.Service{Name: "recorder", Durable: true, Patterns: []tell.Pattern{{Chain: true, Prefix: chain.App + "/tx/"}},
+	return tell.Service{Name: "recorder", Durable: true, Patterns: []tell.Pattern{{Prefix: store.ChainTxPrefix}},
 		Handle: func(w *tell.Work) {
+			h := r.host()
 			for _, f := range w.Facts {
-				rec, err := w.Record(f)
-				if err != nil || rec["status"] != "pending" {
-					continue
+				if err := r.take(h, f); err != nil {
+					r.mu.Lock()
+					r.err = errors.Join(r.err, err)
+					r.mu.Unlock()
 				}
-				h, err := chainhash.NewHashFromHex(strings.TrimPrefix(f.Name, chain.App+"/tx/"))
-				if err != nil {
-					continue
-				}
-				r.mu.Lock()
-				if k := f.Name + "\x00" + string(f.Version); !r.seen[k] {
-					r.seen[k] = true
-					r.got = append(r.got, *h)
-				}
-				r.mu.Unlock()
 			}
 			w.Done()
 		}}
+}
+
+func (r *recorder) take(h *Host, f store.Fact) error {
+	t, ok := strings.CutPrefix(f.Name, store.ChainTxPrefix)
+	if !ok {
+		return nil
+	}
+	id, err := chainhash.NewHashFromHex(t)
+	if err != nil {
+		return nil
+	}
+	c, err := store.FactCID(h.Store(), f)
+	if err != nil || chain.IsZero(c) {
+		return err
+	}
+	var walk func(id chainhash.Hash) error
+	walk = func(id chainhash.Hash) error {
+		proven, err := h.Chain().Proven(id)
+		if err != nil || proven {
+			return err
+		}
+		tx, err := h.Chain().Tx(context.Background(), id)
+		if errors.Is(err, chain.ErrUnknown) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		for _, in := range tx.Inputs {
+			if in.SourceTransaction != nil {
+				if err := walk(*in.SourceTXID); err != nil {
+					return err
+				}
+			}
+		}
+		r.mu.Lock()
+		if !r.seen[id] {
+			r.seen[id] = true
+			r.got = append(r.got, id)
+		}
+		r.mu.Unlock()
+		return nil
+	}
+	return walk(*id)
 }
 
 func (r *recorder) count() int {
@@ -129,6 +205,12 @@ func (v *env) recorded() int {
 			v.t.Fatalf("the recorder's progress %d below %d", v.h.Tool().Progress("recorder"), low)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+	v.rec.mu.Lock()
+	err := v.rec.err
+	v.rec.mu.Unlock()
+	if err != nil {
+		v.t.Fatalf("the recorder: %v", err)
 	}
 	return v.rec.count()
 }
@@ -170,7 +252,7 @@ func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
 	if listen == "" {
 		listen = "127.0.0.1:0"
 	}
-	v := &env{t: t, rec: &recorder{seen: map[string]bool{}}, chain: chaintest.New(t)}
+	v := &env{t: t, rec: newRecorder(), chain: chaintest.New(t)}
 	log := o.log
 	if log == nil {
 		log = quiet
@@ -190,6 +272,7 @@ func (v *env) start() {
 		v.t.Fatal(err)
 	}
 	v.h = h
+	v.rec.set(h)
 	v.base = "http://" + h.Addr().String()
 	for _, hd := range v.started {
 		if err := h.StartInstance(context.Background(), hd); err != nil {
@@ -207,6 +290,7 @@ func (v *env) stop() {
 	if err := v.h.Stop(ctx); err != nil {
 		v.t.Errorf("stop: %v", err)
 	}
+	v.rec.set(nil)
 	v.h = nil
 }
 
@@ -443,13 +527,19 @@ func (l *logBuf) logger() *slog.Logger { return slog.New(slog.NewTextHandler(l, 
 
 // ------------------------------------------------------------------ the fixture app txstatus
 
-// txstatusImage: images/default installing a clean copy (etc/, bin/) of the fixture app txstatus
-// (kernel-zig/test/call/txstatus).
+// txstatusImage: images/default installing the chain app (fixture.Chain), then a clean copy (etc/,
+// bin/) of the fixture app txstatus (kernel-zig/test/call/txstatus).
 func txstatusImage(t testing.TB) string {
 	t.Helper()
-	app := filepath.Join(t.TempDir(), "txstatus")
+	return image(t, appCopy(t, fixture.Chain(), "chain"), appCopy(t, fixture.Txstatus(), "txstatus"))
+}
+
+// appCopy: a clean copy (etc/, bin/) of the app folder dir, named name.
+func appCopy(t testing.TB, dir, name string) string {
+	t.Helper()
+	app := filepath.Join(t.TempDir(), name)
 	for _, sub := range []string{"etc", "bin"} {
-		from := filepath.Join(fixture.Txstatus(), sub)
+		from := filepath.Join(dir, sub)
 		ents, err := os.ReadDir(from)
 		if err != nil {
 			t.Fatal(err)
@@ -467,7 +557,7 @@ func txstatusImage(t testing.TB) string {
 			}
 		}
 	}
-	return image(t, app)
+	return app
 }
 
 // txstatus: an instance h of the fixture app, made through the Maker.
@@ -479,7 +569,9 @@ func (v *env) txstatus(h string) {
 	v.started = append(v.started, h)
 }
 
-// statusOf: what h recorded of txid (GET /txstatus/tx/<hex>): {txid, submitted, status, height}.
+// statusOf: what h recorded of txid (GET /txstatus/tx/<hex>): {txid, submitted, followed, heard} —
+// followed: the follow fact chain/tx/<txid>'s latest ("beef": a typed BEEF; "zero": the zero hash);
+// heard: the word the class status recorded of its last restatement ("beef", "zero"; nil: none).
 func (v *env) statusOf(h string, txid chainhash.Hash) map[string]any {
 	v.t.Helper()
 	r := v.get("/@" + h + "/txstatus/tx/" + txid.String())
@@ -487,16 +579,36 @@ func (v *env) statusOf(h string, txid chainhash.Hash) map[string]any {
 	return m
 }
 
-// wantStatus: within 10 s, h records txid with status want.
+// The states a test waits for, in what txstatus records of a transaction.
+const (
+	followed = "followed" // h follows it: its follow fact is the BEEF its admitting step stated, nothing heard
+	proven   = "proven"   // the chain app restated the follow fact, a BEEF (the proof's), and status heard it
+	zeroed   = "zeroed"   // the chain app restated the follow fact with the zero hash (a rejection), heard
+)
+
+// stateOf: which of the states h's record of txid is ("" none).
+func stateOf(m map[string]any) string {
+	switch {
+	case m["followed"] == "beef" && m["heard"] == nil:
+		return followed
+	case m["followed"] == "beef" && m["heard"] == "beef":
+		return proven
+	case m["followed"] == "zero" && m["heard"] == "zero":
+		return zeroed
+	}
+	return ""
+}
+
+// wantStatus: within 10 s, h records txid in the state want.
 func (v *env) wantStatus(h string, txid chainhash.Hash, want string) {
 	v.t.Helper()
 	for end := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		got := v.statusOf(h, txid)
-		if got["status"] == want {
+		if stateOf(got) == want {
 			return
 		}
 		if time.Now().After(end) {
-			v.t.Fatalf("%s: %v, want status %q", h, got, want)
+			v.t.Fatalf("%s: %v, want %s", h, got, want)
 		}
 	}
 }

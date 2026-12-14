@@ -2,13 +2,14 @@ package host
 
 import (
 	"context"
-	"strings"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
@@ -19,9 +20,11 @@ import (
 
 // THE CHAIN SLICE through the whole host (plan-chain-slice-go.md; design-agreed-2026-12-05): the
 // fixture app txstatus, every request over HTTP. A submit is checked by the chain in its view pass and
-// its half joined in its job's write; the instance follows the transaction (kernel/chain/tx/<txid>); the
-// chain's change (mined) is delivered by the chain status service; the pending transaction reaches a
-// service on the chain's facts (as the broadcaster).
+// its half joined in its job's write; the instance follows the transaction (the chain app's
+// chain/tx/<txid>, a typed BEEF); the follow fact reaches a service on the instances' follow facts (as
+// the broadcaster); the chain's proof is delivered by the chain-status service to the chain app's
+// proof row, which restates the follow fact with it. A spend of the same output after the first
+// spend is proven: the chain's refusal, the first kept.
 func TestChainSlice(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{})
@@ -33,7 +36,7 @@ func TestChainSlice(t *testing.T) {
 		if m, err := dagcbor.Map(r.body); r.status != 200 || err != nil || m["txid"] != tx.TxID().String() {
 			t.Fatalf("%s", r)
 		}
-		v.wantStatus("ts", *tx.TxID(), "pending")
+		v.wantStatus("ts", *tx.TxID(), followed)
 		if got, err := v.h.Store().Holders(store.ChainTxPrefix + tx.TxID().String()); err != nil || len(got) != 1 || got[0] != "ts" {
 			t.Fatalf("following: %v %v", got, err)
 		}
@@ -44,9 +47,10 @@ func TestChainSlice(t *testing.T) {
 		if err := v.h.Chain().OfferProof(context.Background(), *tx.TxID(), tx.MerklePath.Bytes()); err != nil {
 			t.Fatal(err)
 		}
-		v.wantStatus("ts", *tx.TxID(), "mined")
-		// A spend of the same output now: the chain's refusal, as the kernel gave it.
+		v.wantStatus("ts", *tx.TxID(), proven)
+		// A spend of the same output now: the chain's refusal, as the kernel gave it; the first kept.
 		wantErr(t, v.post("/@ts/txstatus/submit", chaintest.BEEF(t, v.chain.Spend(f, 0, 800, nil))), 409, "ERR_SPENT")
+		v.wantStatus("ts", *tx.TxID(), proven)
 	})
 }
 
@@ -79,14 +83,17 @@ func (v *env) race(subs ...[2]any) []reply {
 	return got
 }
 
-// versions: how many versions of txid's status fact the chain holds.
-func (v *env) versions(txid chainhash.Hash) int {
+// held: whether the chain holds txid.
+func (v *env) held(txid chainhash.Hash) bool {
 	v.t.Helper()
-	vs, err := v.h.Chain().Versions(chain.TxName(txid))
+	_, err := v.h.Chain().Tx(context.Background(), txid)
+	if errors.Is(err, chain.ErrUnknown) {
+		return false
+	}
 	if err != nil {
 		v.t.Fatal(err)
 	}
-	return len(vs)
+	return true
 }
 
 func (v *env) broadcasts(txid chainhash.Hash) int {
@@ -103,10 +110,10 @@ func (v *env) broadcasts(txid chainhash.Hash) int {
 }
 
 // Races through the host, each view pass made before any job's write (design-agreed-2026-12-05 2b): two
-// different BEEFs spending one output → one written; the other's job's write is refused, its view pass again
-// refuses with the chain's reject naming the spender, and nothing of it is anywhere. One BEEF at two
-// instances → both written, the chain holds it once, one broadcast. Two BEEFs sharing a parent the
-// chain did not hold → both written, the parent held once.
+// different BEEFs spending one output, neither proven → both written (the chain refuses only a spend of
+// an output whose spender is proven): the chain holds both, each broadcast once, each instance follows
+// its own. One BEEF at two instances → both written, the chain holds it, one broadcast. Two BEEFs
+// sharing a parent the chain did not hold → both written, the parent held, broadcast once.
 func TestChainRaces(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{})
@@ -118,30 +125,21 @@ func TestChainRaces(t *testing.T) {
 		// Two spends of one output.
 		a, x := v.chain.Spend(f, 0, 900, nil), v.chain.Spend(f, 0, 800, nil)
 		got := v.race([2]any{"ts", chaintest.BEEF(t, a)}, [2]any{"tu", chaintest.BEEF(t, x)})
-		win, lose := 0, 1
-		if got[0].status != 200 {
-			win, lose = 1, 0
-		}
 		txs, hs := []*transaction.Transaction{a, x}, []string{"ts", "tu"}
-		if got[win].status != 200 {
-			t.Fatalf("no winner: %v", got)
+		for i, r := range got {
+			if r.status != 200 {
+				t.Fatalf("spend %d: %s", i, r)
+			}
 		}
-		wantErr(t, got[lose], 409, "ERR_SPENT")
-		if _, _, d := hostErr(t, got[lose]); !strings.Contains(d, txs[win].TxID().String()) {
-			t.Fatalf("the refusal does not name the spender: %s", got[lose])
+		for i, tx := range txs {
+			if !v.held(*tx.TxID()) || v.broadcasts(*tx.TxID()) != 1 {
+				t.Fatalf("spend %d: held %v, broadcast %d times", i, v.held(*tx.TxID()), v.broadcasts(*tx.TxID()))
+			}
+			if m := v.statusOf(hs[i], *tx.TxID()); m["submitted"] != true {
+				t.Fatalf("spend %d: its instance did not record it: %v", i, m)
+			}
+			v.wantStatus(hs[i], *tx.TxID(), followed)
 		}
-		if v.versions(*txs[lose].TxID()) != 0 || v.broadcasts(*txs[lose].TxID()) != 0 {
-			t.Fatal("the chain holds the loser")
-		}
-		if m := v.statusOf(hs[lose], *txs[lose].TxID()); m["submitted"] == true {
-			t.Fatalf("the loser's instance recorded it: %v", m)
-		}
-		lv, _ := v.h.Store().View(hs[lose])
-		if ok, _ := lv.Has(rawCID(chaintest.BEEF(t, txs[lose])).Bytes()); ok {
-			t.Fatal("the loser's BEEF block was written")
-		}
-		lv.Close()
-		v.wantStatus(hs[win], *txs[win].TxID(), "pending")
 
 		// One BEEF at two instances.
 		one := v.chain.Spend(f, 1, 900, nil)
@@ -151,11 +149,11 @@ func TestChainRaces(t *testing.T) {
 				t.Fatalf("instance %d: %s", i, r)
 			}
 		}
-		if v.versions(*one.TxID()) != 1 || v.broadcasts(*one.TxID()) != 1 {
-			t.Fatalf("the chain holds it in %d versions, broadcast %d times", v.versions(*one.TxID()), v.broadcasts(*one.TxID()))
+		if !v.held(*one.TxID()) || v.broadcasts(*one.TxID()) != 1 {
+			t.Fatalf("the chain holds it: %v, broadcast %d times", v.held(*one.TxID()), v.broadcasts(*one.TxID()))
 		}
-		v.wantStatus("ts", *one.TxID(), "pending")
-		v.wantStatus("tu", *one.TxID(), "pending")
+		v.wantStatus("ts", *one.TxID(), followed)
+		v.wantStatus("tu", *one.TxID(), followed)
 
 		// Two BEEFs sharing a parent the chain did not hold.
 		p := v.chain.Spend(f, 2, 400, nil)
@@ -169,24 +167,24 @@ func TestChainRaces(t *testing.T) {
 				t.Fatalf("child %d: %s", i, r)
 			}
 		}
-		if v.versions(*p.TxID()) != 1 || v.broadcasts(*p.TxID()) != 1 {
-			t.Fatalf("the parent: %d versions, %d broadcasts", v.versions(*p.TxID()), v.broadcasts(*p.TxID()))
+		if !v.held(*p.TxID()) || v.broadcasts(*p.TxID()) != 1 {
+			t.Fatalf("the parent: held %v, %d broadcasts", v.held(*p.TxID()), v.broadcasts(*p.TxID()))
 		}
-		v.wantStatus("ts", *c1.TxID(), "pending")
-		v.wantStatus("tu", *c2.TxID(), "pending")
+		v.wantStatus("ts", *c1.TxID(), followed)
+		v.wantStatus("tu", *c2.TxID(), followed)
 	})
 }
 
 // The chain's own block 0 (David, 2026-12-07) is read by an instance's view pass as any header is: the
-// fixture app's peek reads `chain/header/0000000000` from the source chain, the fact a new home's chain
-// stated; then header 1, taken after it, the same way.
+// fixture app's peek reads `chain/header/height/0000000000` from the source chain, the fact a new home's
+// chain stated (its value the header block's CID); then height 1, taken after it, the same way.
 func TestBlock0BySource(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{})
 		v.txstatus("ta")
-		peek := func(height uint32) map[string]any {
+		peek := func(height uint32) cid.Cid {
 			t.Helper()
-			name := chain.HeaderName(height)
+			name := chain.HeightName(height)
 			if r := v.post("/@ta/txstatus/peek", dagcbor.MustEncode(map[string]any{"source": store.ChainSource, "name": name})); r.status != 200 {
 				t.Fatalf("peek %s: %s", name, r)
 			}
@@ -195,20 +193,23 @@ func TestBlock0BySource(t *testing.T) {
 			if r.status != 200 || err != nil {
 				t.Fatalf("peeked %s: %s", name, r)
 			}
-			rec, _ := m["record"].(map[string]any)
-			if rec["event"] != name || rec["height"] != int64(height) {
+			c, ok := m["cid"].(cid.Cid)
+			if m["name"] != name || m["source"] != store.ChainSource || !ok {
 				t.Fatalf("peeked %s: %v", name, m)
 			}
-			return rec
+			return c
 		}
-		b0 := peek(0)
-		if b0["hash"] != "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206" {
-			t.Fatalf("block 0: %v", b0)
+		g, err := chainhash.NewHashFromHex("0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206")
+		if err != nil {
+			t.Fatal(err)
 		}
-		v.headers(v.chain.Empty())
-		b1 := peek(1)
-		if b1["hash"] == b0["hash"] {
-			t.Fatalf("header 1: %v", b1)
+		if b0 := peek(0); b0 != chain.HeaderCID(*g) {
+			t.Fatalf("block 0: %s", b0)
+		}
+		raw := v.chain.Empty()
+		v.headers(raw)
+		if b1 := peek(1); b1 != chain.HeaderCID(chainhash.DoubleHashH(raw)) {
+			t.Fatalf("header 1: %s", b1)
 		}
 	})
 }

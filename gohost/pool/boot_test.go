@@ -77,8 +77,9 @@ func bootInput(t testing.TB, given map[string][]byte, image []any, apps map[stri
 	return c
 }
 
-// Boot through the pool, on the handle's queue (Pool.Image): the default image with the fixture app
-// txstatus (kernel-zig/test/call/txstatus), first the entry it needs (a 200 {need}), then made; a
+// Boot through the pool, on the handle's queue (Pool.Image): the default image with the chain app
+// (kernel-zig/test/boot/chain) and the fixture app txstatus (kernel-zig/test/call/txstatus), first
+// the entries it needs (a 200 {need}), then made; a
 // view and a job work on it with its first step written by the image; a second image of the handle
 // is refused (409), nothing written.
 func TestBoot(t *testing.T) {
@@ -89,7 +90,7 @@ func TestBoot(t *testing.T) {
 			at := time.Unix(1764547200, 0)
 			given := map[string][]byte{}
 			img := walk(t, given, filepath.Join(root, "images", "default"))
-			img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": gitBlob(given, []byte(`{"install": ["../txstatus"]}`))})
+			img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": gitBlob(given, []byte(`{"install": ["../chain", "../txstatus"]}`))})
 			img, kern := imagetest.WithKernel(given, img) // the shipped kernel, as the stock host adds it
 			ans, err := p.Image(ctx, "node", kern, given, bootInput(t, given, img, map[string]any{}, "node"), at)
 			if err != nil {
@@ -101,8 +102,9 @@ func TestBoot(t *testing.T) {
 			if need, _ := dagcbor.Map(ans.Response.Body); need["need"] == nil {
 				t.Fatalf("%v", need)
 			}
+			chainApp := walk(t, given, filepath.Join(root, "kernel-zig", "test", "boot", "chain"))
 			app := walk(t, given, filepath.Join(root, "kernel-zig", "test", "call", "txstatus"))
-			in := bootInput(t, given, img, map[string]any{"../txstatus": app}, "node")
+			in := bootInput(t, given, img, map[string]any{"../chain": chainApp, "../txstatus": app}, "node")
 			ans, err = p.Image(ctx, "node", kern, given, in, at)
 			if err != nil || !ans.Wrote {
 				t.Fatalf("%+v %s %v", ans, bodyOf(ans.Response), err)

@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,17 +19,19 @@ import (
 	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
-// bootTxstatus: instance h made from the default image with the chain slice's fixture app txstatus
+// bootTxstatus: instance h made from the default image with the chain app
+// (kernel-zig/test/boot/chain) and the chain slice's fixture app txstatus
 // (kernel-zig/test/call/txstatus) installed, through Pool.Image (the {image} arrival, its given
 // side the walked blobs and the boot input object).
 func bootTxstatus(t testing.TB, p *Pool, s store.Engine, h string) {
 	t.Helper()
 	given := map[string][]byte{}
 	img := walk(t, given, filepath.Join(root, "images", "default"))
-	img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": gitBlob(given, []byte(`{"install": ["../txstatus"]}`))})
+	img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": gitBlob(given, []byte(`{"install": ["../chain", "../txstatus"]}`))})
 	img, kern := imagetest.WithKernel(given, img) // the shipped kernel, as the stock host adds it
+	chainApp := walk(t, given, filepath.Join(root, "kernel-zig", "test", "boot", "chain"))
 	app := walk(t, given, filepath.Join(root, "kernel-zig", "test", "call", "txstatus"))
-	out, err := p.Image(context.Background(), h, kern, given, bootInput(t, given, img, map[string]any{"../txstatus": app}, h), time.Unix(1764547200, 0))
+	out, err := p.Image(context.Background(), h, kern, given, bootInput(t, given, img, map[string]any{"../chain": chainApp, "../txstatus": app}, h), time.Unix(1764547200, 0))
 	if err != nil || !out.Wrote {
 		t.Fatalf("not made: %+v %s %v", out, bodyOf(out.Response), err)
 	}
@@ -61,34 +64,45 @@ func chainEnv(t testing.TB, e *kernel.Engine, s store.Engine, n int, wrap func(*
 	return svc, p, rec, ch, f
 }
 
-func statusOf(t testing.TB, svc *chain.Service, tx *transaction.Transaction) any {
+// heldBy: whether the chain area holds tx (its block, written by an admitting step's half).
+func heldBy(t testing.TB, svc *chain.Service, tx *transaction.Transaction) bool {
 	t.Helper()
-	r, err := svc.Status(context.Background(), *tx.TxID())
+	_, err := svc.Tx(context.Background(), *tx.TxID())
+	if errors.Is(err, chain.ErrUnknown) {
+		return false
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r == nil {
-		return nil
+	return true
+}
+
+// provenOn: whether tx is proven on the chain's best chain (chain/proof/tx/<txid> names a BUMP).
+func provenOn(t testing.TB, svc *chain.Service, tx *transaction.Transaction) bool {
+	t.Helper()
+	ok, err := svc.Proven(*tx.TxID())
+	if err != nil {
+		t.Fatal(err)
 	}
-	return r.Fields["status"]
+	return ok
 }
 
 // The chain at the pool (kernel-app section 6; design-agreed-2026-12-05 section 2b; plan-ka-stage5
-// section 0): the fixture app's submit is checked in its call (kernel.beef: the chain's one host
-// function, its whole half kept with the call) and its write is ONE write of the admitting step and
-// that half (the join). A second spend of the same output, passed before the first was written,
-// loses the chain's condition at its write (the output its half read unspent is spent): refused,
-// its call runs again and the chain, reading as it stands, refuses it with ERR_SPENT naming the
-// spender; nothing of its call is written, its transaction's blocks included; the chain holds
-// nothing of it. A transaction the chain already holds spent is refused at the view pass. The
-// chain's fact of the first is there to read by name.
+// section 0): the fixture app's submit is checked in its call (the chain app's check chain.beef: the
+// chain's one host function, its whole half kept with the call) and its write is ONE write of the
+// admitting step and that half (the join). A second spend of the same output, passed before the
+// first was written: written too, no rerun — the chain refuses no unproven rival; both transactions
+// are in the instance and in the chain area, neither proven, no spend fact stated for the output.
+// Once the first is mined and its proof taken, the output's spend fact names it (read by name on
+// the chain's committed state) and a third spend of the output is refused at the view pass with
+// ERR_SPENT naming it.
 func TestJoin(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			ctx := context.Background()
 			svc, p, _, c, f := chainEnv(t, e, s, 1, nil, Config{})
 			bootTxstatus(t, p, s, "ts")
-			a, b := c.Spend(f, 0, 900, nil), c.Spend(f, 0, 800, nil)
+			a, b, x := c.Spend(f, 0, 900, nil), c.Spend(f, 0, 800, nil), c.Spend(f, 0, 700, nil)
 			ba, bb := chaintest.BEEF(t, a), chaintest.BEEF(t, b)
 			n0 := logLen(t, p, "ts")
 			var ca, cb Entered
@@ -105,63 +119,78 @@ func TestJoin(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			ans := answered(t, p, "ts", ca)
-			if ans["status"] != int64(200) {
-				t.Fatalf("%v", ans)
+			for _, x := range []struct {
+				c  Entered
+				tx *transaction.Transaction
+			}{{ca, a}, {cb, b}} {
+				if !committed(x.c) || x.c.Reruns != 0 {
+					t.Fatalf("%s: %+v %s", x.tx.TxID(), x.c, bodyOf(x.c.Response))
+				}
+				ans := answered(t, p, "ts", x.c)
+				if ans["status"] != int64(200) {
+					t.Fatalf("%v", ans)
+				}
+				if body := asMap(t, mustDecode(t, ans["body"].([]byte))); body["txid"] != x.tx.TxID().String() {
+					t.Fatalf("%v", body)
+				}
 			}
-			if body := asMap(t, mustDecode(t, ans["body"].([]byte))); body["txid"] != a.TxID().String() {
-				t.Fatalf("%v", body)
+			if n := logLen(t, p, "ts"); n != n0+2 {
+				t.Fatalf("log %d, want %d", n, n0+2)
 			}
-			// b's half read the output unspent; a spent it: b's write lost that condition (refused),
-			// its call ran again and the chain refused it, ERR_SPENT naming a.
-			ref := refusedOf(cb)
-			if cb.Reruns != 1 || ref["status"] != int64(409) || ref["code"] != "ERR_SPENT" || !strings.Contains(ref["reason"].(string), a.TxID().String()) {
-				t.Fatalf("%d reruns: %v", cb.Reruns, ref)
-			}
-			if n := logLen(t, p, "ts"); n != n0+1 {
-				t.Fatalf("log %d, want %d", n, n0+1)
-			}
-			// The whole call dropped, blocks included; the chain holds nothing of b.
 			v, err := s.View("ts")
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer v.Close()
-			if ok, _ := v.Has(chain.TxCID(*a.TxID()).Bytes()); !ok {
-				t.Fatal("the committed submit's transaction is not in the instance")
-			}
-			if ok, _ := v.Has(chain.TxCID(*b.TxID()).Bytes()); ok {
-				t.Fatal("the refused submit's transaction was written")
-			}
 			cv, err := s.ChainView()
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer cv.Close()
-			if ok, _ := cv.Has(chain.TxCID(*a.TxID()).Bytes()); !ok {
-				t.Fatal("the chain does not hold the committed transaction")
+			for _, tx := range []*transaction.Transaction{a, b} {
+				if ok, _ := v.Has(chain.TxCID(*tx.TxID()).Bytes()); !ok {
+					t.Fatalf("%s is not in the instance", tx.TxID())
+				}
+				if ok, _ := cv.Has(chain.TxCID(*tx.TxID()).Bytes()); !ok || !heldBy(t, svc, tx) {
+					t.Fatalf("the chain does not hold %s", tx.TxID())
+				}
+				if provenOn(t, svc, tx) {
+					t.Fatalf("%s proven", tx.TxID())
+				}
+				if fs, err := store.Under(v, store.ChainTxPrefix+tx.TxID().String()); err != nil || len(fs) != 1 {
+					t.Fatalf("%s's follow fact: %d %v", tx.TxID(), len(fs), err)
+				}
 			}
-			if ok, _ := cv.Has(chain.TxCID(*b.TxID()).Bytes()); ok {
-				t.Fatal("the chain holds the refused transaction")
+			spend := chain.SpendName(*f.TxID(), 0)
+			if r, err := svc.Latest(spend); err != nil || r != nil {
+				t.Fatalf("a spend fact of unproven spenders: %+v %v", r, err)
 			}
-			if st := statusOf(t, svc, a); st != "pending" {
-				t.Fatalf("a: %v", st)
+			// a mined, its proof taken: the spend fact names a; a further spend is refused at the
+			// view pass, ERR_SPENT naming a.
+			if _, err := svc.TakeHeaders(ctx, c.Height()+1, [][]byte{c.Mine(a)}); err != nil {
+				t.Fatal(err)
 			}
-			if st := statusOf(t, svc, b); st != nil {
-				t.Fatalf("b: %v", st)
+			if err := svc.OfferProof(ctx, *a.TxID(), a.MerklePath.Bytes()); err != nil {
+				t.Fatal(err)
 			}
-			// Now the chain holds a: a spend of the same output is refused at the view pass.
-			if r := passOn(t, p, "ts", request("/txstatus/submit", bb)); refusalOf(r.Response)["code"] != "ERR_SPENT" {
-				t.Errorf("%+v %s", r.Out, bodyOf(r.Response))
+			if !provenOn(t, svc, a) || provenOn(t, svc, b) {
+				t.Fatal("a not proven, or b proven")
 			}
-			// The chain's fact of a, read by name on the chain's committed state.
-			name := chain.TxName(*a.TxID())
-			kvs, err := cv.Keys(store.FactPrefix(name, true), append(store.FactPrefix(name, false), 1), 1, true)
+			cv2, err := s.ChainView()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cv2.Close()
+			kvs, err := cv2.Keys(store.FactPrefix(spend, true), append(store.FactPrefix(spend, false), 1), 1, true)
 			if err != nil || len(kvs) != 1 {
-				t.Fatalf("%s: %d versions %v", name, len(kvs), err)
+				t.Fatalf("%s: %d versions %v", spend, len(kvs), err)
 			}
-			if rec := readMap(t, cv, mustDecode(t, kvs[0].Value).(cid.Cid)); rec["status"] != "pending" {
-				t.Errorf("%v", rec)
+			if got := mustDecode(t, kvs[0].Value).(cid.Cid); !got.Equals(chain.TxCID(*a.TxID())) {
+				t.Fatalf("%s names %s, want a", spend, got)
+			}
+			r := passOn(t, p, "ts", request("/txstatus/submit", chaintest.BEEF(t, x)))
+			if ref := refusalOf(r.Response); ref["code"] != "ERR_SPENT" || !strings.Contains(ref["reason"].(string), a.TxID().String()) {
+				t.Errorf("%+v %s", r.Out, bodyOf(r.Response))
 			}
 		})
 	})

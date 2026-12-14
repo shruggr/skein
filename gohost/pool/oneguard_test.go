@@ -683,7 +683,8 @@ func TestInterleavedHandlersOnce(t *testing.T) {
 	})
 }
 
-// countingChain: the chain service, its one host function's calls counted (kernel.beef's chain.check).
+// countingChain: the chain service, its one host function's calls counted (the chain app's check
+// chain.beef: chain.check).
 type countingChain struct {
 	Chain
 	asked atomic.Int32
@@ -696,7 +697,7 @@ func (c *countingChain) Check(ctx context.Context, v []byte, pending *store.Chai
 
 // 2b-2 and P6 (kernel-app stage 4): another writer's write alone does NOT run the call again. Two
 // submits of two transactions on one instance, each passed on its own writer at the same state (two
-// passes ran kernel.beef); the second written after the first, at once — no rerun, no third check;
+// passes ran chain.beef); the second written after the first, at once — no rerun, no third check;
 // both on the chain.
 func TestGuardNoCheckAgain(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
@@ -722,7 +723,7 @@ func TestGuardNoCheckAgain(t *testing.T) {
 					t.Fatalf("reruns %d; the chain asked %d times", c.Reruns, cc.asked.Load())
 				}
 			})
-			if statusOf(t, svc, a) == nil || statusOf(t, svc, b) == nil {
+			if !heldBy(t, svc, a) || !heldBy(t, svc, b) {
 				t.Fatal("not both on the chain")
 			}
 		})

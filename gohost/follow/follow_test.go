@@ -195,16 +195,17 @@ func (w *world) request(method, path string, body []byte) (map[string]any, time.
 }
 
 // submit: tx held by the chain (its BEEF checked by the chain service, the half written alone, as the
-// chain's own writes are; once), and h following its status fact: next's /follow states the
-// subscription kernel/srv/sub/chain/chain/tx/<txid> {route: next/heard}.
+// chain's own writes are; once), and h following its proof fact: next's /follow states the
+// subscription kernel/srv/sub/chain/chain/proof/tx/<txid> {route: next/heard}. The chain holds no
+// proof of tx yet: nothing is taken until it is mined.
 func (w *world) submit(h string, tx *transaction.Transaction) {
 	w.t.Helper()
-	name := chain.TxName(*tx.TxID())
-	held, err := w.svc.Latest(name)
-	if err != nil {
+	name := chain.ProofTxName(*tx.TxID())
+	_, err := w.svc.Tx(w.ctx, *tx.TxID())
+	if err != nil && !errors.Is(err, chain.ErrUnknown) {
 		w.t.Fatal(err)
 	}
-	if held == nil {
+	if err != nil {
 		ans, half, err := w.svc.Check(w.ctx, dagcbor.MustEncode(map[string]any{"beef": chaintest.Object(w.t, chaintest.BEEF(w.t, tx))}), nil)
 		if err != nil || half == nil {
 			w.t.Fatalf("chain.check: %v %x", err, ans)
@@ -213,6 +214,13 @@ func (w *world) submit(h string, tx *transaction.Transaction) {
 			w.t.Fatal(err)
 		}
 	}
+	w.follow(h, name)
+}
+
+// follow: h's route next/heard following the chain fact name: next's /follow states the subscription
+// kernel/srv/sub/chain/<name> {route: next/heard}.
+func (w *world) follow(h, name string) {
+	w.t.Helper()
 	w.commit(h, "/follow", dagcbor.MustEncode(map[string]any{"source": store.ChainSource, "fact": name, "route": "next/heard"}))
 }
 
@@ -245,11 +253,11 @@ func record(v store.View, c cid.Cid) (map[string]any, error) {
 	return dagcbor.Map(b)
 }
 
-// status: what h took of tx's chain fact: {status: the status of the version its route next/heard
-// took last (nil: none taken)}.
+// status: what h took of tx's proof fact: {status: "proven" — the version its route next/heard took
+// last names a BUMP record — or "zero" (nil: none taken)}.
 func (w *world) status(h string, tx *transaction.Transaction) map[string]any {
 	w.t.Helper()
-	name := chain.TxName(*tx.TxID())
+	name := chain.ProofTxName(*tx.TxID())
 	taken := w.takenBy(h, "next/heard", store.ChainSource, name)
 	if len(taken) == 0 {
 		return map[string]any{"status": nil}
@@ -261,13 +269,17 @@ func (w *world) status(h string, tx *transaction.Transaction) map[string]any {
 	}
 	for _, v := range vs {
 		if v.Version == last {
-			return map[string]any{"status": v.Text("status"), "version": last}
+			st := "proven"
+			if chain.IsZero(v.CID) {
+				st = "zero"
+			}
+			return map[string]any{"status": st, "version": last}
 		}
 	}
 	return map[string]any{"status": nil, "version": last}
 }
 
-func (w *world) wantStatus(h string, tx *transaction.Transaction, want string) {
+func (w *world) wantStatus(h string, tx *transaction.Transaction, want any) {
 	w.t.Helper()
 	end := time.Now().Add(10 * time.Second)
 	for {
@@ -276,7 +288,7 @@ func (w *world) wantStatus(h string, tx *transaction.Transaction, want string) {
 			return
 		}
 		if time.Now().After(end) {
-			w.t.Fatalf("%s: %v, want status %q", h, got, want)
+			w.t.Fatalf("%s: %v, want status %v", h, got, want)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -365,11 +377,11 @@ func (w *world) mine(tx *transaction.Transaction) {
 	}
 }
 
-// The one follower end to end: a route's subscription to a transaction's chain fact, which exists
-// already (the chain holds the transaction): the statement is delivered once to its route, the
-// version `pending` taken. The chain's change (mined) is delivered. A restart
-// reads nothing: every save was handled, the progress is Low(). A stopped instance is not pinged; its
-// start delivers what it was owed.
+// The one follower end to end: a route's subscription to a transaction's proof fact, which does not
+// exist yet (the chain holds the transaction unproven): nothing is taken; the chain's change (proven)
+// is delivered. A subscription to a fact that exists already (the chain's tip): the statement is delivered once to its route, its version taken. A restart reads nothing: every save
+// was handled, the progress is Low(). A stopped instance is not pinged; its start delivers what it
+// was owed.
 func TestFollow(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
@@ -380,13 +392,16 @@ func TestFollow(t *testing.T) {
 		w.boot("ts")
 		a := w.c.Spend(f, 0, 900, nil)
 		w.submit("ts", a)
-		w.wantStatus("ts", a, "pending")
-		if hs, err := s.Holders(SubFacts + store.ChainSource + "/" + chain.TxName(*a.TxID())); err != nil || len(hs) != 1 || hs[0] != "ts" {
+		w.quiet()
+		w.wantStatus("ts", a, nil)
+		if hs, err := s.Holders(SubFacts + store.ChainSource + "/" + chain.ProofTxName(*a.TxID())); err != nil || len(hs) != 1 || hs[0] != "ts" {
 			t.Fatalf("holders %v %v", hs, err)
 		}
 		w.mine(a)
-		w.wantStatus("ts", a, "mined")
+		w.wantStatus("ts", a, "proven")
+		w.follow("ts", chain.TipName)
 		w.quiet()
+		w.wantVersions("ts", "next/heard", store.ChainSource, chain.TipName, 1)
 
 		// A restart: nothing told, nothing read, nothing logged.
 		n := w.logLen("ts")
@@ -400,17 +415,16 @@ func TestFollow(t *testing.T) {
 		// Stopped: not pinged; started: delivered.
 		b := w.c.Spend(f, 1, 900, nil)
 		w.submit("ts", b)
-		w.wantStatus("ts", b, "pending")
 		w.quiet()
 		w.stop("ts")
 		w.mine(b)
 		w.quiet()
 		w.stopped.Delete("ts")
-		if got := w.status("ts", b); got["status"] != "pending" {
+		if got := w.status("ts", b); got["status"] != nil {
 			t.Fatalf("a stopped instance was pinged: %v", got)
 		}
 		w.start("ts")
-		w.wantStatus("ts", b, "mined")
+		w.wantStatus("ts", b, "proven")
 	})
 }
 
@@ -498,17 +512,17 @@ func TestChainInstanceIsNoSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state(t, s, "x", SubFacts+"chain/chain/tx/1", map[string]any{"from": "app", "request": map[string]any{"route": "app/on"}})
-	ts, err := f.targets(&tell.Work{Facts: []store.Fact{{Source: store.ChainSource, Name: "chain/tx/1"}}})
+	state(t, s, "x", SubFacts+"chain/chain/proof/tx/1", map[string]any{"from": "app", "request": map[string]any{"route": "app/on"}})
+	ts, err := f.targets(&tell.Work{Facts: []store.Fact{{Source: store.ChainSource, Name: "chain/proof/tx/1"}}})
 	if err != nil || len(ts) != 0 {
 		t.Fatalf("the chain instance's fact: %v %v", ts, err)
 	}
-	ts, err = f.targets(&tell.Work{Facts: []store.Fact{{Chain: true, Source: store.ChainSource, Name: "chain/tx/1"}}})
-	if err != nil || len(ts) != 1 || ts[0] != (target{"x", job{route: "app/on", at: fact{store.ChainSource, "chain/tx/1"}}}) {
+	ts, err = f.targets(&tell.Work{Facts: []store.Fact{{Chain: true, Source: store.ChainSource, Name: "chain/proof/tx/1"}}})
+	if err != nil || len(ts) != 1 || ts[0] != (target{"x", job{route: "app/on", at: fact{store.ChainSource, "chain/proof/tx/1"}}}) {
 		t.Fatalf("the chain area's fact: %v %v", ts, err)
 	}
 	// For another instance: none of x's.
-	ts, err = f.targets(&tell.Work{For: "y", Facts: []store.Fact{{Chain: true, Source: store.ChainSource, Name: "chain/tx/1"}}})
+	ts, err = f.targets(&tell.Work{For: "y", Facts: []store.Fact{{Chain: true, Source: store.ChainSource, Name: "chain/proof/tx/1"}}})
 	if err != nil || len(ts) != 0 {
 		t.Fatalf("for y: %v %v", ts, err)
 	}
@@ -573,10 +587,8 @@ func TestQueuePerInstance(t *testing.T) {
 		ty := w.c.Spend(f, 4, 900, nil)
 		for _, tx := range txs {
 			w.submit("x", tx)
-			w.wantStatus("x", tx, "pending")
 		}
 		w.submit("y", ty)
-		w.wantStatus("y", ty, "pending")
 		w.quiet()
 		before := len(w.pingsOf("x"))
 
@@ -584,7 +596,7 @@ func TestQueuePerInstance(t *testing.T) {
 		// x's first change, then y's: y's is delivered while x's is blocked.
 		w.mine(txs[0])
 		w.mine(ty)
-		w.wantStatus("y", ty, "mined")
+		w.wantStatus("y", ty, "proven")
 		// x's others, one block each, while x is still blocked: marked in this order.
 		for _, tx := range txs[1:] {
 			w.mine(tx)
@@ -594,13 +606,13 @@ func TestQueuePerInstance(t *testing.T) {
 		}
 		release()
 		for _, tx := range txs {
-			w.wantStatus("x", tx, "mined")
+			w.wantStatus("x", tx, "proven")
 		}
 		w.quiet()
 		got := w.pingsOf("x")[before:]
 		var want []string
 		for _, tx := range txs {
-			want = append(want, chain.TxName(*tx.TxID())+" ")
+			want = append(want, chain.ProofTxName(*tx.TxID())+" ")
 		}
 		if strings.Join(got, ",") != strings.Join(want, ",") {
 			t.Fatalf("x's pings in order %v, want %v", got, want)
@@ -624,7 +636,6 @@ func TestQueueEndsAtStop(t *testing.T) {
 			tx := w.c.Spend(f, uint32(i), 900, nil)
 			txs = append(txs, tx)
 			w.submit("x", tx)
-			w.wantStatus("x", tx, "pending")
 		}
 		w.quiet()
 		before := len(w.pingsOf("x"))
@@ -647,22 +658,22 @@ func TestQueueEndsAtStop(t *testing.T) {
 		}
 		w.stopped.Delete("x")
 		for _, tx := range txs {
-			if got := w.status("x", tx); got["status"] != "pending" {
+			if got := w.status("x", tx); got["status"] != nil {
 				t.Fatalf("a stopped instance was pinged: %v", got)
 			}
 		}
 		w.start("x")
 		for _, tx := range txs {
-			w.wantStatus("x", tx, "mined")
+			w.wantStatus("x", tx, "proven")
 		}
 	})
 }
 
 // G8 (plan-chain-module Q-E): every version of a followed fact is delivered, in order. The first
-// delivery takes the latest version (pending); while the instance is stopped the fact moves twice
-// (mined, then reorged out); started, it takes the version after the one it took, then the next, each
-// its own entry, and nothing is skipped or taken twice: a stopped subscriber gets every owed version,
-// in order.
+// delivery takes a's proof; while the instance is stopped the proof goes stale (a reorg: the zero
+// hash, delivered with its record null) and a is proven again on the new branch; started, it takes the
+// version after the one it took, then the next, each its own entry, and nothing is skipped or taken
+// twice: a stopped subscriber gets every owed version, in order.
 func TestDeliveryTakesEveryVersionInOrder(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
@@ -673,29 +684,30 @@ func TestDeliveryTakesEveryVersionInOrder(t *testing.T) {
 		w.boot("ts")
 		a := w.c.Spend(f, 0, 900, nil)
 		w.submit("ts", a)
-		w.wantStatus("ts", a, "pending")
+		fork := w.c.Height()
+		w.mine(a) // version 1: proven
+		w.wantStatus("ts", a, "proven")
 		w.quiet()
 
 		w.stop("ts")
-		fork := w.c.Height()
-		w.mine(a) // version 2: mined
 		w.c.Fork(fork)
 		if _, err := w.svc.TakeHeaders(w.ctx, fork+1, [][]byte{w.c.Empty(), w.c.Empty()}); err != nil {
 			t.Fatal(err)
 		}
+		w.mine(a) // version 2: the zero hash (its proof stale); version 3: proven again, on this branch
 		w.quiet()
-		name := chain.TxName(*a.TxID())
+		name := chain.ProofTxName(*a.TxID())
 		vs, err := w.svc.Versions(name)
 		if err != nil || len(vs) != 3 {
-			t.Fatalf("the chain's versions of a: %d %v", len(vs), err)
+			t.Fatalf("the chain's versions of a's proof: %d %v", len(vs), err)
 		}
-		if vs[1].Text("status") != "mined" || vs[2].Text("status") == "mined" {
-			t.Fatalf("versions: %q %q", vs[1].Text("status"), vs[2].Text("status"))
+		if chain.IsZero(vs[0].CID) || !chain.IsZero(vs[1].CID) || chain.IsZero(vs[2].CID) {
+			t.Fatalf("versions: %s %s %s", vs[0].CID, vs[1].CID, vs[2].CID)
 		}
 		w.stopped.Delete("ts")
 		n := w.logLen("ts")
 		w.start("ts")
-		w.wantStatus("ts", a, vs[2].Text("status"))
+		w.wantStatus("ts", a, "proven")
 		w.quiet()
 
 		// The versions the route took: the chain's versions 1, 2, 3 in order; two new entries.
@@ -859,15 +871,12 @@ func TestCrashResumesWithoutPerSubscriptionWork(t *testing.T) {
 			txs = append(txs, tx)
 			w.submit("ts", tx)
 		}
-		for _, tx := range txs {
-			w.wantStatus("ts", tx, "pending")
-		}
 		w.quiet()
 		release := w.hold("ts")
 		if _, err := w.svc.TakeHeaders(w.ctx, w.c.Height()+1, [][]byte{w.c.Mine(txs[0])}); err != nil {
 			t.Fatal(err)
 		}
-		mined := w.s.Low() // the proof's save: the transaction's fact mined
+		mined := w.s.Low() // the proof's save: the transaction's proof fact
 		if err := w.svc.OfferProof(w.ctx, *txs[0].TxID(), txs[0].MerklePath.Bytes()); err != nil {
 			t.Fatal(err)
 		}
@@ -884,7 +893,7 @@ func TestCrashResumesWithoutPerSubscriptionWork(t *testing.T) {
 			t.Fatalf("the progress %d passed the save %d whose delivery did not end", progress, mined)
 		}
 		w.follower()
-		w.wantStatus("ts", txs[0], "mined")
+		w.wantStatus("ts", txs[0], "proven")
 		w.quiet()
 		// Every fact saved since the progress: the mined save's, and the delivery's own entry's.
 		facts := 0
@@ -905,7 +914,7 @@ func TestCrashResumesWithoutPerSubscriptionWork(t *testing.T) {
 			t.Fatalf("the start read the statements %d times for %d facts", got, facts)
 		}
 		for _, tx := range txs[1:] {
-			if got := w.status("ts", tx); got["status"] != "pending" {
+			if got := w.status("ts", tx); got["status"] != nil {
 				t.Fatalf("%v", got)
 			}
 		}
@@ -1005,28 +1014,27 @@ func TestNotProcessedThenNewer(t *testing.T) {
 		w.boot("ts")
 		a := w.c.Spend(f, 0, 900, nil)
 		w.submit("ts", a)
-		w.wantStatus("ts", a, "pending")
 		w.quiet()
-		name := chain.TxName(*a.TxID())
+		name := chain.ProofTxName(*a.TxID())
 		w.s.arm("ts", 1, 1) // the next job's write lands, the next write (its handler's due call) fails
 		fork := w.c.Height()
-		w.mine(a) // version 2
+		w.mine(a) // version 1: proven
 		eventually(t, "the due call's write refused", func() bool {
 			w.s.mu.Lock()
 			defer w.s.mu.Unlock()
 			return w.s.fail == 0
 		})
-		w.c.Fork(fork) // version 3: reorged out
+		w.c.Fork(fork) // version 2: its proof stale (the zero hash)
 		if _, err := w.svc.TakeHeaders(w.ctx, fork+1, [][]byte{w.c.Empty(), w.c.Empty()}); err != nil {
 			t.Fatal(err)
 		}
 		w.quiet()
 		vs, err := w.svc.Versions(name)
-		if err != nil || len(vs) != 3 {
+		if err != nil || len(vs) != 2 || !chain.IsZero(vs[1].CID) {
 			t.Fatalf("%d %v", len(vs), err)
 		}
-		w.wantStatus("ts", a, vs[2].Text("status"))
-		w.wantVersions("ts", "next/heard", store.ChainSource, name, 3)
+		w.wantStatus("ts", a, "zero")
+		w.wantVersions("ts", "next/heard", store.ChainSource, name, 2)
 	})
 }
 
@@ -1043,7 +1051,6 @@ func TestRemovedHandleDropped(t *testing.T) {
 		w.boot("ts")
 		a := w.c.Spend(f, 0, 900, nil)
 		w.submit("ts", a)
-		w.wantStatus("ts", a, "pending")
 		w.quiet()
 		w.stop("ts")
 		if err := s.DeleteSet("ts"); err != nil {

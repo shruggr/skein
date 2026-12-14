@@ -38,6 +38,7 @@
 const std = @import("std");
 const cbor = @import("cbor");
 const storem = @import("store.zig");
+const cidm = @import("cid");
 const Value = cbor.Value;
 
 /// What the index needs of a store: blocks by CID and ordered keys.
@@ -91,8 +92,8 @@ pub const Map = enum(u8) {
 /// step settled by the store — {parent?, tick, thread, at, fuel, arrival, facts, ended, client?,
 /// kernel} — stated under
 /// `kernel/step` and `kernel/thread/<T>` at its version (tick, 0), its facts at (tick, 1, 2, …) — the
-/// commit step's `kernel/request`, `kernel/unique`, `kernel/taken`, `kernel/chain/tx/<txid>` (format 30:
-/// the follow fact; door.tx with the status), a wait's `kernel/await/<S>`, a head's `kernel/head/<name>` (an app's files git trees at heads `<app>/<head>`); no pointer (an
+/// commit step's `kernel/request`, `kernel/unique`, `kernel/taken`, a follow fact (format 30;
+/// format 37: `<app>/tx/<txid>`), a wait's `kernel/await/<S>`, a head's `kernel/head/<name>` (an app's files git trees at heads `<app>/<head>`); no pointer (an
 /// instance is its settled steps); a signing thread one step that asked the wallet (format 31: no
 /// `kernel/sign/<S>`, no end waiting `from` outside, no door `sign`); a status taken kept as links
 /// (format 32, plan-ka-beef-boundary: no answer block — the status thread's opening names the answer
@@ -107,10 +108,13 @@ pub const Map = enum(u8) {
 /// step); request types by hash (format 36: a request row may name a type, and its request is
 /// stored with the type's stored form as its body, the door naming the type, `door.type`; a step that
 /// states a typed fact names each one's type in its own part, `types: [{i, type}]`; and the BEEF one
-/// such type: a kernel.beef row names the BEEF type, whose map stores the envelope and blocks, the
-/// pointer record's BUMPs without `block` and `proves`). A store in any
-/// other format is refused (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
-pub const FORMAT: i64 = 36;
+/// such type, whose map stores the envelope and blocks, the pointer record's BUMPs without `block`
+/// and `proves`); the chain app (format 37, plan-ka-chain-rework: no kernel.beef, no door `tx`, no
+/// status arrival, no kernel.reject; a BEEF a check's `submit` passes is followed under the
+/// submitting app, `<app>/tx/<txid hex>`, its content the request's stored body typed with the row's
+/// type, in the admitting step's `types`). A store in any other format is refused
+/// (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
+pub const FORMAT: i64 = 37;
 
 /// Why a store in another format than FORMAT is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written in an older format: refused — this kernel reads only the format it writes and does not migrate an older one";
@@ -344,11 +348,14 @@ pub const Index = struct {
         const out = try a.alloc(storem.SourceRow, n);
         for (rows.items[0..n], out) |r, *o| {
             const c = Value.cidOf(cbor.decode(a, r.value) catch return error.BadSource) orelse return error.BadSource;
+            // A ZERO HASH (X7: "nothing is there") has no block behind it: no record bytes.
+            const p = cidm.parts(c) catch return error.BadSource;
+            const zero = p.digest.len > 0 and std.mem.allEqual(u8, p.digest, 0);
             o.* = .{
                 .name = try a.dupe(u8, r.name),
                 .version = try a.dupe(u8, r.version),
                 .cid = try a.dupe(u8, c),
-                .record = (try b.vt.get(b.ctx, a, c)) orelse return error.SourceRecordMissing,
+                .record = if (zero) try a.alloc(u8, 0) else (try b.vt.get(b.ctx, a, c)) orelse return error.SourceRecordMissing,
             };
         }
         return out;

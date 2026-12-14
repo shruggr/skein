@@ -3,10 +3,11 @@
 //! `submit` from a step, a check, an in-VM callee, a read and a kernel call. One program (role
 //! `sub`), written against the raw `skein` imports and the SDK's dag-cbor codec.
 //!
-//! What it submits: a dag-cbor {beefs: [<a BEEF object>]}, each object handed to `submit` (its
-//! dag-cbor) in order; what each
-//! came to is listed in `answers`: the import's answer decoded ({pass} | {refused}), or {error: <its
-//! text>} when the import failed (-1) — the program goes on either way.
+//! What it submits: a dag-cbor {beefs?: [<a BEEF object>], inputs?: [<a submission>]}: each BEEF
+//! object handed to `submit` as {beef: <it>}, then each input as it is ({proof: {txid, bump}},
+//! {header: bytes}, or anything else), in order; what each came to is listed in `answers`: the
+//! import's answer decoded ({pass} | {refused}), or {error: <its text>} when the import failed (-1)
+//! — the program goes on either way.
 //!
 //! As a step (input kind "step"), by `class` (each with one method, `start`), the request's body the
 //! dag-cbor above:
@@ -19,7 +20,10 @@
 //!           body: <{answers}>}
 //!   check   a check: the request's body the dag-cbor above; submits; passes {answers} whatever
 //!           the submits came to
-//!   viacheck a check: call("sub.via", <the body>); passes the callee's answer
+//!   viacheck a check: call("sub.via", <the body>: the dag-cbor above, or on a BEEF row {beefs:
+//!           [<the BEEF object>]}); passes the callee's answer
+//!   beef    a check on a row of the BEEF type (its body the BEEF object): submits {beef: <it>};
+//!           passes the chain's pass, or refuses with the chain's refusal as it is
 const std = @import("std");
 const cbor = @import("cbor");
 const Value = cbor.Value;
@@ -70,19 +74,26 @@ fn wrap(a: std.mem.Allocator, key: []const u8, v: Value) Value {
     return m.value();
 }
 
-/// Each BEEF object of `what` ({beefs: [<object>]}) to `submit` (its dag-cbor), in order: {answers: [...]}.
+/// One submission to `submit` (its dag-cbor): the import's answer decoded, or {error}.
+fn submitOne(a: std.mem.Allocator, input: Value) Value {
+    const b = cbor.encode(a, input) catch fail("encode");
+    const n = sk.submit(b.ptr, @intCast(b.len), &scratch, 0);
+    return if (n < 0)
+        wrap(a, "error", cbor.string(a.dupe(u8, lastError()) catch fail("oom")))
+    else
+        cbor.decode(a, result(a, n, "submit")) catch fail("submit: not dag-cbor");
+}
+
+/// Each BEEF object of `what` ({beefs?: [<object>], inputs?: [<submission>]}) to `submit` as {beef:
+/// <it>}, then each input as it is, in order: {answers: [...]}.
 fn submitAll(a: std.mem.Allocator, what: Value) Value {
-    const bs = what.get("beefs") orelse fail("no beefs");
-    if (bs != .array) fail("beefs: not a list");
-    const out = a.alloc(Value, bs.array.len) catch fail("oom");
-    for (bs.array, out) |b, *o| {
-        const object = cbor.encode(a, b) catch fail("encode");
-        const n = sk.submit(object.ptr, @intCast(object.len), &scratch, 0);
-        o.* = if (n < 0)
-            wrap(a, "error", cbor.string(a.dupe(u8, lastError()) catch fail("oom")))
-        else
-            cbor.decode(a, result(a, n, "submit")) catch fail("submit: not dag-cbor");
-    }
+    const empty: Value = .{ .array = &.{} };
+    const bs = what.get("beefs") orelse empty;
+    const is = what.get("inputs") orelse empty;
+    if (bs != .array or is != .array) fail("beefs, inputs: lists");
+    const out = a.alloc(Value, bs.array.len + is.array.len) catch fail("oom");
+    for (bs.array, out[0..bs.array.len]) |b, *o| o.* = submitOne(a, wrap(a, "beef", b));
+    for (is.array, out[bs.array.len..]) |x, *o| o.* = submitOne(a, x);
     return wrap(a, "answers", .{ .array = out });
 }
 
@@ -120,7 +131,7 @@ pub fn main() u8 {
         const func = Value.str(in.get("fn")) orelse fail("no fn");
         const arg = cbor.decode(a, Value.bytesOf(in.get("arg")) orelse "") catch Value.null;
         if (std.mem.eql(u8, func, "via")) {
-            if (arg.get("beefs") != null) {
+            if (arg.get("beefs") != null or arg.get("inputs") != null) {
                 write(a, submitAll(a, arg));
                 return 0;
             }
@@ -135,8 +146,21 @@ pub fn main() u8 {
             write(a, wrap(a, "pass", submitAll(a, bodyOf(a, arg))));
             return 0;
         }
+        if (std.mem.eql(u8, func, "beef")) {
+            const object = arg.get("body") orelse fail("no body");
+            const r = submitOne(a, wrap(a, "beef", object));
+            if (r.get("refused")) |x| {
+                write(a, wrap(a, "refuse", x));
+                return 0;
+            }
+            write(a, wrap(a, "pass", r.get("pass") orelse fail(Value.str(r.get("error")) orelse "submit")));
+            return 0;
+        }
         if (std.mem.eql(u8, func, "viacheck")) {
-            write(a, wrap(a, "pass", via(a, bodyOf(a, arg))));
+            // An untyped row's body is the dag-cbor above; a BEEF row's, the BEEF object.
+            const b = arg.get("body") orelse fail("no body");
+            const what = if (b == .bytes) bodyOf(a, arg) else wrap(a, "beefs", .{ .array = a.dupe(Value, &.{b}) catch fail("oom") });
+            write(a, wrap(a, "pass", via(a, what)));
             return 0;
         }
         fail("no such fn");

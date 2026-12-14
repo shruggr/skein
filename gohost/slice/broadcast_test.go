@@ -2,6 +2,8 @@ package slice
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,8 +19,11 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction/broadcaster"
 
 	"github.com/shruggr/skein/gohost/broadcast"
+	"github.com/shruggr/skein/gohost/chain"
+	chainstatus "github.com/shruggr/skein/gohost/chain/status"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/host"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/tell"
 	"github.com/shruggr/skein/gohost/testsupport/arctest"
@@ -28,10 +33,11 @@ import (
 // The host's network side, step N1 (plans/skein-next/plan-host-network.md A, D), on the chain service
 // (plan-chain-slice-go.md G5): broadcast and proofs on one host, against a stand-in Arcade
 // (testsupport/arctest) over httptest, on regtest, with the chain slice's fixture app txstatus (its
-// submit validated and joined by the chain; its subscription delivered by the follower). go-sdk's ARC
-// client posts; 1sat-stack's arcadeclient reads the status and the stream; the host's tool tells the
-// broadcast service the chain's status facts saved (pending: sent), and the service gives the chain
-// proofs and rejections.
+// submit validated and joined by the chain, its follow fact chain/tx/<txid> stated by the chain app it
+// installs first; its subscription delivered by the follower). go-sdk's ARC client posts; 1sat-stack's
+// arcadeclient reads the status and the stream; the host's tool tells the broadcast service the
+// instances' follow facts saved (a transaction the chain holds no proof of: sent) and the chain's
+// proof facts (settled), and the service gives the chain proofs and the chain instance rejections.
 
 const arcToken = "test-callback-token"
 
@@ -113,7 +119,7 @@ func tsApp(t testing.TB) string {
 
 // tsEnv: the env with the fixture app as the instances' app, not started.
 func tsEnv(t *testing.T, b enginetest.Backend) *env {
-	return prepare(t, b, opts{app: tsApp})
+	return prepare(t, b, opts{app: tsApp, chain: true})
 }
 
 // send: POST /@ts/txstatus/submit with tx's BEEF; answered {txid}.
@@ -125,49 +131,155 @@ func (e *env) send(tx *transaction.Transaction) {
 	}
 }
 
-// chainFact: the chain's latest status fact of tx (nil: not held).
-func (e *env) chainFact(tx *transaction.Transaction) map[string]any {
+// held: whether the chain holds tx.
+func (e *env) held(tx *transaction.Transaction) bool {
 	e.t.Helper()
-	r, err := e.h.Chain().Status(context.Background(), *tx.TxID())
+	_, err := e.h.Chain().Tx(context.Background(), *tx.TxID())
+	if errors.Is(err, chain.ErrUnknown) {
+		return false
+	}
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if r == nil {
-		return nil
+	return true
+}
+
+// proof: the chain's proof fact of tx (chain/proof/tx/<txid>): whether it proves tx on our best
+// chain now, the BUMP's height, and the versions it has (0: never stated).
+func (e *env) proof(tx *transaction.Transaction) (proven bool, height uint64, versions int) {
+	e.t.Helper()
+	vs, err := e.h.Chain().Versions(chain.ProofTxName(*tx.TxID()))
+	if err != nil {
+		e.t.Fatal(err)
 	}
-	return r.Fields
+	if len(vs) == 0 {
+		return false, 0, 0
+	}
+	last := vs[len(vs)-1]
+	if chain.IsZero(last.CID) {
+		return false, 0, len(vs)
+	}
+	h, _ := last.Uint("height")
+	return true, h, len(vs)
 }
 
-// status: the chain's status of tx ("" none) and its height.
-func (e *env) status(tx *transaction.Transaction) (string, int64) {
+// unproven: the chain holds tx and proves it nowhere on our best chain.
+func (e *env) unproven(tx *transaction.Transaction) bool {
 	e.t.Helper()
-	f := e.chainFact(tx)
-	s, _ := f["status"].(string)
-	h, _ := f["height"].(int64)
-	return s, h
+	p, _, _ := e.proof(tx)
+	return e.held(tx) && !p
 }
 
-func (e *env) waitStatus(tx *transaction.Transaction, want string, height int64) {
+// waitProven: the chain proves tx on our best chain (at height; 0: any).
+func (e *env) waitProven(tx *transaction.Transaction, height uint64) {
 	e.t.Helper()
-	eventually(e.t, time.Minute, "chain/tx/"+hexID(tx)+" "+want, func() bool {
-		s, h := e.status(tx)
-		return s == want && (height == 0 || h == height)
+	eventually(e.t, time.Minute, "chain/proof/tx/"+hexID(tx)+" proven", func() bool {
+		p, h, _ := e.proof(tx)
+		return p && (height == 0 || h == height)
 	})
 }
 
-// recorded: what the instance ts recorded of tx (GET /txstatus/tx/<hex>): {txid, submitted, status,
-// height}.
+// rejection: the body {txid, reason} of the chain instance's latest rejection statement of tx
+// (chain/rejected/<txid>: the signed request record its intake stated); nil: none.
+func (e *env) rejection(tx *transaction.Transaction) map[string]any {
+	e.t.Helper()
+	var body map[string]any
+	if err := e.h.Pool().View(context.Background(), host.ChainInstance, func(v store.View) error {
+		f, ok, err := store.Latest(v, "chain/rejected/"+hexID(tx))
+		if err != nil || !ok {
+			return err
+		}
+		b, ok, err := v.Get(f.Record.Bytes())
+		if err != nil || !ok {
+			return fmt.Errorf("the rejection record %s: %v %v", f.Record, ok, err)
+		}
+		rec, err := dagcbor.Map(b)
+		if err != nil {
+			return err
+		}
+		pl, _ := rec["payload"].(map[string]any)
+		raw, _ := pl["body"].([]byte)
+		if body, err = dagcbor.Map(raw); err != nil {
+			return fmt.Errorf("the rejection's body: %w", err)
+		}
+		return nil
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+	return body
+}
+
+// recorded: what the instance ts recorded of tx (GET /txstatus/tx/<hex>): {txid, submitted, followed,
+// heard} — followed: its follow fact chain/tx/<txid>'s latest ("beef" a typed BEEF, "zero" the zero
+// hash); heard: what its class status recorded of the last restatement.
 func (e *env) recorded(tx *transaction.Transaction) map[string]any {
 	e.t.Helper()
 	m, _ := dagcbor.Map(e.get("/@ts/txstatus/tx/" + hexID(tx)).body)
 	return m
 }
 
-// waitRecorded: the instance's record of tx reaches status want (the status it follows,
-// kernel/chain/tx/<txid>, delivered by the chain status service).
+// follows: the versions of ts's follow fact of tx, oldest first.
+func (e *env) follows(tx *transaction.Transaction) []store.FactAt {
+	e.t.Helper()
+	var out []store.FactAt
+	name := store.ChainTxPrefix + hexID(tx)
+	if err := e.h.Pool().View(context.Background(), "ts", func(v store.View) error {
+		fs, err := store.Under(v, name)
+		for _, f := range fs {
+			if f.Name == name {
+				out = append(out, f)
+			}
+		}
+		return err
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+	return out
+}
+
+// What ts's record of a transaction is, for waitRecorded.
+const (
+	followed = "followed" // its first statement (the BEEF submitted), nothing heard
+	proven   = "proven"   // restated by the chain app as a BEEF other than its first statement (the proof's), heard
+	restated = "restated" // restated by the chain app with its first statement again (a stale proof), heard
+	zeroed   = "zeroed"   // restated by the chain app with the zero hash (a rejection; a stale proof of a first statement that proved it), heard
+)
+
+// recordedAs: which of the states ts's record of tx is ("" none).
+func (e *env) recordedAs(tx *transaction.Transaction) string {
+	e.t.Helper()
+	m := e.recorded(tx)
+	switch {
+	case m["followed"] == "beef" && m["heard"] == nil:
+		return followed
+	case m["followed"] == "zero" && m["heard"] == "zero":
+		return zeroed
+	case m["followed"] == "beef" && m["heard"] == "beef":
+		fs := e.follows(tx)
+		if len(fs) < 2 {
+			return ""
+		}
+		if fs[len(fs)-1].Record == fs[0].Record {
+			return restated
+		}
+		return proven
+	}
+	return ""
+}
+
+// waitRecorded: ts's record of tx reaches the state want (its follow fact restated by its chain app
+// from the messages the chain-status service delivers, heard by its subscription).
 func (e *env) waitRecorded(tx *transaction.Transaction, want string) {
 	e.t.Helper()
-	eventually(e.t, time.Minute, "ts records "+hexID(tx)+" "+want, func() bool { return e.recorded(tx)["status"] == want })
+	eventually(e.t, time.Minute, "ts records "+hexID(tx)+" "+want, func() bool { return e.recordedAs(tx) == want })
+}
+
+// delivered: the chain-status service handled every save made so far (its progress at the store's
+// Low() as it was at the call).
+func (e *env) delivered() {
+	e.t.Helper()
+	low := e.h.Store().Low()
+	eventually(e.t, time.Minute, "the chain-status service's progress", func() bool { return e.h.Tool().Progress(chainstatus.Name) >= low })
 }
 
 func postsOf(a *arctest.Arcade, tx *transaction.Transaction) []arctest.Post {
@@ -175,9 +287,10 @@ func postsOf(a *arctest.Arcade, tx *transaction.Transaction) []arctest.Post {
 }
 
 // plan-facts-index step 4: MINED before its block's header — the proof is offered to the chain once
-// and taken (recorded under its root: `chain/proven/<txid>/<root>`), the status stays pending and the
-// instance's record with it; the header run then states it mined, and the chain status service
-// delivers it: the instance takes it (its proof checked by the kernel) and its handler hears it.
+// and taken (recorded under its own root: `chain/proof/root/<root>/<txid>`), the chain proves nothing
+// on our best chain yet and the instance's record stays as submitted; the header run then states its
+// proof fact, and the chain-status service delivers the proof: the instance's chain app takes it (its
+// proof checked by the chain) and restates the follow fact, and its handler hears it.
 func TestBroadcastMinedBeforeHeader(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := tsEnv(t, b)
@@ -190,29 +303,35 @@ func TestBroadcastMinedBeforeHeader(t *testing.T) {
 		tk := e.plain(f, 0)
 		e.send(tk)
 		eventually(t, time.Minute, "posted", func() bool { return len(postsOf(a, tk)) > 0 })
-		e.waitStatus(tk, "pending", 0)
-		e.waitRecorded(tk, "pending")
+		if !e.unproven(tk) {
+			t.Fatal("tk at the chain: not held unproven")
+		}
+		e.waitRecorded(tk, followed)
 
 		h2 := e.mine(tk) // height 2, its header not taken yet
 		a.Mined(hexID(tk), tk.MerklePath.Bytes(), 2, "")
-		proven := func() int {
-			return len(e.chainLatestUnder("chain/proven/" + hexID(tk) + "/"))
+		root, err := tk.MerklePath.ComputeRoot(tk.TxID())
+		if err != nil {
+			t.Fatal(err)
 		}
-		eventually(t, time.Minute, "the proof taken at the chain", func() bool { return proven() == 1 })
+		recorded := func() int {
+			return len(e.chainLatestUnder("chain/proof/root/" + root.String() + "/" + hexID(tk)))
+		}
+		eventually(t, time.Minute, "the proof taken at the chain", func() bool { return recorded() == 1 })
 		time.Sleep(300 * time.Millisecond)
-		if s, _ := e.status(tk); s != "pending" {
-			t.Fatalf("before its header: %q", s)
+		if !e.unproven(tk) {
+			t.Fatal("before its header: proven")
 		}
-		if r := e.recorded(tk); r["status"] != "pending" {
-			t.Fatalf("the instance before the header: %v", r)
+		e.delivered()
+		if r := e.recordedAs(tk); r != followed {
+			t.Fatalf("the instance before the header: %v", e.recorded(tk))
 		}
 
 		e.headers(h2)
-		e.waitStatus(tk, "mined", 2)
-		e.waitRecorded(tk, "mined")
+		e.waitProven(tk, 2)
 		// The handler that hears the follow fact runs in a due call of its own, after the fact's
 		// version lands: nothing orders it before this read, so it is waited for.
-		eventually(t, time.Minute, "the instance's handler heard mined", func() bool { return e.recorded(tk)["heard"] == "mined" })
+		e.waitRecorded(tk, proven)
 		if n := len(postsOf(a, tk)); n != 1 {
 			t.Fatalf("posted %d times", n)
 		}
@@ -220,9 +339,10 @@ func TestBroadcastMinedBeforeHeader(t *testing.T) {
 	})
 }
 
-// N1: a transaction submitted is sent once, in Extended Format, a parent before its child; MINED
-// brings the proof and the instance hears it (its subscription pinged); a proof before its header is
-// taken at once and mined in the header step; a stream event lost is caught by the periodic reconcile.
+// N1: a transaction submitted is sent once, in Extended Format, a parent before its child (the
+// unproven ancestor the chain holds, walked); MINED brings the proof and the instance hears it (its
+// subscription pinged); a proof before its header is taken at once and proven in the header step; a
+// stream event lost is caught by the periodic reconcile.
 func TestBroadcastMined(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := tsEnv(t, b)
@@ -247,26 +367,26 @@ func TestBroadcastMined(t *testing.T) {
 		if slices.Index(order, hexID(tk)) > slices.Index(order, hexID(t2)) {
 			t.Fatalf("the child was posted before its parent: %v", order)
 		}
-		if s, _ := e.status(tk); s != "pending" {
-			t.Fatalf("tk at the chain: %q", s)
+		if !e.unproven(tk) {
+			t.Fatal("tk at the chain: not held unproven")
 		}
 
 		// MINED with its block's header held: the proof is the chain's.
 		e.headers(e.mine(tk)) // height 2
 		a.Mined(hexID(tk), tk.MerklePath.Bytes(), 2, "")
-		e.waitStatus(tk, "mined", 2)
+		e.waitProven(tk, 2)
 
 		// MINED before its header (plan-facts-index step 4): offered once and taken — recorded by its
-		// root at the chain; mined in the header step that brings the header; the instance hears it.
+		// root at the chain; proven in the header step that brings the header; the instance hears it.
 		h3 := e.mine(t2) // height 3, not taken yet
 		a.Mined(hexID(t2), t2.MerklePath.Bytes(), 3, "")
 		time.Sleep(200 * time.Millisecond)
-		if s, _ := e.status(t2); s != "pending" {
-			t.Fatalf("t2 before its header: %q", s)
+		if !e.unproven(t2) {
+			t.Fatal("t2 before its header: not held unproven")
 		}
 		e.headers(h3)
-		e.waitStatus(t2, "mined", 3)
-		e.waitRecorded(t2, "mined")
+		e.waitProven(t2, 3)
+		e.waitRecorded(t2, proven)
 		eventually(t, time.Minute, "nothing queued", func() bool { return len(svc.Queued()) == 0 })
 
 		// A lost stream event: the reconcile asks and takes it.
@@ -276,7 +396,7 @@ func TestBroadcastMined(t *testing.T) {
 		e.headers(e.mine(t3)) // height 4
 		a.Drop(1)
 		a.Mined(hexID(t3), t3.MerklePath.Bytes(), 4, "")
-		e.waitStatus(t3, "mined", 4)
+		e.waitProven(t3, 4)
 
 		// Sent once each, whatever the reconciles asked.
 		time.Sleep(500 * time.Millisecond)
@@ -288,9 +408,11 @@ func TestBroadcastMined(t *testing.T) {
 	})
 }
 
-// N1: REJECTED by the broadcaster is the chain's Reject (the broadcaster's word, in-process): the
-// chain records the rejection and its word, and the instance hears it; a "retry later" answer is
-// posted again and never rejected; a rejection of a proven transaction changes nothing.
+// N1: REJECTED by the broadcaster is the host's Reject (the broadcaster's word, signed, to the chain
+// instance's intake /chain/reject): the chain instance states the rejection and its word
+// (chain/rejected/<txid>), the chain-status service hands it to the instance, whose chain app zeroes
+// its follow fact, and it hears it; a "retry later" answer is posted again and never rejected; a
+// rejection of a proven transaction changes nothing at the instance (its chain app states nothing).
 func TestBroadcastRejected(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := tsEnv(t, b)
@@ -305,11 +427,11 @@ func TestBroadcastRejected(t *testing.T) {
 		bad := e.plain(f, 0)
 		a.Answer(hexID(bad), arctest.Invalid)
 		e.send(bad)
-		e.waitStatus(bad, "rejected", 0)
-		if r := e.chainFact(bad); r["reason"] != "REJECTED" {
-			t.Fatalf("the rejected fact: %v", r)
+		eventually(t, time.Minute, "the rejection stated", func() bool { return e.rejection(bad) != nil })
+		if r := e.rejection(bad); r["reason"] != "REJECTED" || r["txid"] != hexID(bad) {
+			t.Fatalf("the rejection: %v", r)
 		}
-		e.waitRecorded(bad, "rejected")
+		e.waitRecorded(bad, zeroed)
 
 		// Not final yet (ARC 476, nothing stored at the broadcaster): retried, never attested.
 		nf := e.plain(f, 1)
@@ -320,8 +442,8 @@ func TestBroadcastRejected(t *testing.T) {
 		a.Answer(hexID(nf), arctest.Busy)
 		n := len(postsOf(a, nf))
 		eventually(t, time.Minute, "posted again while busy", func() bool { return len(postsOf(a, nf)) >= n+2 })
-		if s, _ := e.status(nf); s != "pending" {
-			t.Fatalf("a retry-later transaction: %q", s)
+		if !e.unproven(nf) || e.rejection(nf) != nil {
+			t.Fatalf("a retry-later transaction: held unproven %v, rejected %v", e.unproven(nf), e.rejection(nf))
 		}
 		a.Answer(hexID(nf), arctest.Accept)
 		eventually(t, time.Minute, "taken at last", func() bool {
@@ -340,18 +462,22 @@ func TestBroadcastRejected(t *testing.T) {
 		eventually(t, time.Minute, "pv posted", func() bool { return len(postsOf(a, pv)) > 0 }) // MINED below is set over its post's status
 		e.headers(e.mine(pv))
 		a.Mined(hexID(pv), pv.MerklePath.Bytes(), e.c.Height(), "")
-		e.waitStatus(pv, "mined", 0)
+		e.waitProven(pv, 0)
+		e.waitRecorded(pv, proven)
+		before := len(e.follows(pv))
 		if err := svc.Take(context.Background(), broadcast.Status{Txid: hexID(pv), TxStatus: "REJECTED"}); err != nil {
 			t.Fatal(err)
 		}
-		if s, _ := e.status(pv); s != "mined" {
-			t.Fatalf("a proven transaction after a rejection: %q", s)
+		e.delivered()
+		e.quiet()
+		if p, _, _ := e.proof(pv); !p || e.recordedAs(pv) != proven || len(e.follows(pv)) != before {
+			t.Fatalf("a proven transaction after a rejection: proven %v, %s, %d follow versions (was %d)", p, e.recordedAs(pv), len(e.follows(pv)), before)
 		}
 	})
 }
 
-// N1 (plan-host-events.md 5.5): a stop between the chain's record and the send loses nothing (the
-// pending transaction is in the broadcaster's own list, written before its save was marked done; the
+// N1 (plan-host-events.md 5.5): a stop between the follow fact's save and the send loses nothing (the
+// unproven transaction is in the broadcaster's own list, written before its save was marked done; the
 // next start reads that list, not every transaction the chain holds); a restart sends nothing twice
 // (the start's reconcile finds it taken); MINED after the restart is still taken.
 func TestBroadcastRestart(t *testing.T) {
@@ -393,14 +519,16 @@ func TestBroadcastRestart(t *testing.T) {
 		}
 		e.headers(e.mine(tk))
 		a.Mined(hexID(tk), tk.MerklePath.Bytes(), e.c.Height(), "")
-		e.waitStatus(tk, "mined", int64(e.c.Height()))
-		e.waitRecorded(tk, "mined")
+		e.waitProven(tk, uint64(e.c.Height()))
+		e.waitRecorded(tk, proven)
 		eventually(t, time.Minute, "the queue empty", func() bool { return len(third.Queued()) == 0 })
 		eventually(t, time.Minute, "the list empty", func() bool { return len(listed(e)) == 0 })
 
-		// A repeat (plan 6h-1): the service's progress set back to the index's start, every chain save
-		// told again at the next start — pending, then mined: nothing posted again, the list and the
-		// queue empty once its catch-up is done.
+		// A repeat (plan 6h-1): the service's progress set back to the index's start, every save told
+		// again at the next start — the follow fact's versions, the proof: nothing posted again, the list
+		// and the queue empty once its catch-up is done. (A save told before the broadcaster's Start is
+		// taken at its Start — the walk of a follow fact reads the host's chain — so the catch-up is
+		// done after it.)
 		if err := e.h.Store().PutRecords(store.KV{Key: []byte("h" + broadcast.Name + "\x00p"), Value: make([]byte, 8)}); err != nil {
 			t.Fatal(err)
 		}
@@ -409,8 +537,8 @@ func TestBroadcastRestart(t *testing.T) {
 		fourth := e.broadcaster(a, bcOpts{})
 		e.start()
 		low := e.h.Store().Low()
-		eventually(t, time.Minute, "the catch-up done", func() bool { return e.h.Tool().Progress(broadcast.Name) >= low })
 		e.startBroadcast(fourth)
+		eventually(t, time.Minute, "the catch-up done", func() bool { return e.h.Tool().Progress(broadcast.Name) >= low })
 		time.Sleep(500 * time.Millisecond)
 		if n := len(postsOf(a, tk)); n != 1 || len(fourth.Queued()) != 0 || len(listed(e)) != 0 {
 			t.Fatalf("after a repeat: posted %d times, queued %v, listed %v", n, fourth.Queued(), listed(e))
@@ -534,7 +662,7 @@ func noQueueRecords(e *env) {
 }
 
 // Follow-up C and plan-host-events.md 5.5: three transactions sent, one mined and settled; the
-// service's own list (host records, tell.List) holds exactly the two pending ones; after a restart
+// service's own list (host records, tell.List) holds exactly the two unproven ones; after a restart
 // against a broadcaster that lost them, the service holds exactly those (read from its list, not from
 // every transaction the chain holds), asks for them and posts them; no 'q' record is ever written.
 func TestBroadcastQueueFromChain(t *testing.T) {
@@ -556,7 +684,7 @@ func TestBroadcastQueueFromChain(t *testing.T) {
 		noQueueRecords(e)
 		e.headers(e.mine(txs[0]))
 		a.Mined(hexID(txs[0]), txs[0].MerklePath.Bytes(), e.c.Height(), "")
-		e.waitStatus(txs[0], "mined", int64(e.c.Height()))
+		e.waitProven(txs[0], uint64(e.c.Height()))
 		eventually(t, time.Minute, "the mined one settled", func() bool { return len(first.Queued()) == 2 })
 		eventually(t, time.Minute, "the list holds the two pending", func() bool { return len(listed(e)) == 2 })
 		noQueueRecords(e)
@@ -569,8 +697,8 @@ func TestBroadcastQueueFromChain(t *testing.T) {
 		e.startBroadcast(second)
 		var want []string
 		for _, tx := range txs[1:] {
-			if s, _ := e.status(tx); s != "pending" {
-				t.Fatalf("%s: the chain says %q", hexID(tx), s)
+			if !e.unproven(tx) {
+				t.Fatalf("%s: not held unproven at the chain", hexID(tx))
 			}
 			want = append(want, hexID(tx))
 		}
@@ -578,7 +706,7 @@ func TestBroadcastQueueFromChain(t *testing.T) {
 		sort.Strings(got)
 		sort.Strings(want)
 		if strings.Join(got, ",") != strings.Join(want, ",") {
-			t.Fatalf("the queue after a restart: %v, want the chain's pending %v", got, want)
+			t.Fatalf("the queue after a restart: %v, want the unproven %v", got, want)
 		}
 		if l := listed(e); strings.Join(l, ",") != strings.Join(want, ",") {
 			t.Fatalf("the list after a restart: %v, want %v", l, want)
@@ -593,9 +721,11 @@ func TestBroadcastQueueFromChain(t *testing.T) {
 	})
 }
 
-// N1: a reorg turns a proven transaction back (the chain's `pending`, reason reorged: `seen` goes); the
-// broadcaster is told it pending again and posts it; the broadcaster's re-anchored MINED proves it again from the new
-// block.
+// N1: a reorg turns a proven transaction back: the chain's proof fact is zeroed (its root no longer
+// our best chain's at its height); the chain-status service hands the instance the header now at that
+// height, and its chain app restates the follow fact with its first statement (unproven); the
+// broadcaster is told that version, the chain holding no proof, and posts it again; the broadcaster's
+// re-anchored MINED proves it again from the new block and the instance hears it.
 func TestBroadcastReorg(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := tsEnv(t, b)
@@ -610,7 +740,8 @@ func TestBroadcastReorg(t *testing.T) {
 		eventually(t, time.Minute, "posted", func() bool { return len(postsOf(a, tk)) == 1 })
 		e.headers(e.mine(tk)) // height 2
 		a.Mined(hexID(tk), tk.MerklePath.Bytes(), 2, "")
-		e.waitStatus(tk, "mined", 2)
+		e.waitProven(tk, 2)
+		e.waitRecorded(tk, proven)
 		eventually(t, time.Minute, "the queue empty", func() bool { return len(svc.Queued()) == 0 })
 
 		// A heavier branch from height 1: tk is mined at height 3 there.
@@ -618,14 +749,14 @@ func TestBroadcastReorg(t *testing.T) {
 		h2b := e.c.Empty()
 		h3b := e.c.Mine(tk)
 		e.headersFrom(2, h2b, h3b)
-		e.waitStatus(tk, "pending", 0)
-		if r := e.chainFact(tk); r["reason"] != "reorged" {
-			t.Fatalf("the reorged fact: %v", r)
+		if p, _, n := e.proof(tk); p || n != 2 || !e.held(tk) {
+			t.Fatalf("the reorged proof fact: proven %v, %d versions, held %v", p, n, e.held(tk))
 		}
+		e.waitRecorded(tk, restated)
 		eventually(t, time.Minute, "queued and posted again", func() bool { return len(postsOf(a, tk)) == 2 })
 		a.Mined(hexID(tk), tk.MerklePath.Bytes(), 3, "reorg_reanchor")
-		e.waitStatus(tk, "mined", 3)
-		e.waitRecorded(tk, "mined")
+		e.waitProven(tk, 3)
+		e.waitRecorded(tk, proven)
 		eventually(t, time.Minute, "the queue empty", func() bool { return len(svc.Queued()) == 0 })
 	})
 }

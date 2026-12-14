@@ -12,6 +12,9 @@
 //!   unspent     a check: refuses ("already spent") when the file next/spent/v is there, else passes
 //!               (an early refusal that promises nothing: /spend's handler decides)
 //!   read        a read row's handler: {status: 200, body: dag-cbor {read: path}}
+//!   beef        a check on a row of the BEEF type (its body the BEEF object): `submit` {beef: <it>};
+//!               passes the chain's pass, refuses with the chain's refusal as it is, or — the import
+//!               failed — {refuse: {status: 500, code: "ERR_CHECK", reason: <its error>}}
 //!   fakepass    a check passing data that names a principal: {pass: {principal: <a 33-byte key>}}
 //!               (opaque data: it proves no sender)
 //!   srcevents   the `facts` import with the arg's `frame`, else the row's `frame` setting (default
@@ -148,6 +151,7 @@ const sk = struct {
     extern "skein" fn advance(name: [*]const u8, name_len: u32, tree: [*]const u8, tree_len: u32) i32;
     extern "skein" fn emit(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn events(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn submit(input: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
 };
 
 const eql = std.mem.eql;
@@ -484,7 +488,7 @@ pub fn main() u8 {
 fn start(a: std.mem.Allocator, class: []const u8, arr: Value, req: Value, path: []const u8, body: ?[]const u8) u8 {
     if (eql(u8, class, "handle")) {
         // Design 2c: a visible run count — a body "counted", or the path /submitcounted (its body a
-        // BEEF kernel.beef takes), says so on stderr (the step's line).
+        // BEEF a BEEF check takes), says so on stderr (the step's line).
         const counted_body = if (body) |bd| eql(u8, bd, "counted") else false;
         if (counted_body or eql(u8, path, "/submitcounted")) {
             std.Io.File.stderr().writeStreamingAll(io(), "counted-run") catch {};
@@ -875,6 +879,19 @@ fn call(a: std.mem.Allocator, in: Value) u8 {
         r.put("code", cbor.string("ERR_NO")) catch fail("oom");
         r.put("reason", cbor.string("no")) catch fail("oom");
         write(a, wrap(a, "refuse", r.value()));
+    } else if (eql(u8, func, "beef")) {
+        const b = cbor.encode(a, wrap(a, "beef", arg.get("body") orelse fail("beef: no body"))) catch fail("encode");
+        const n = sk.submit(b.ptr, @intCast(b.len), &scratch, 0);
+        if (n < 0) {
+            var r = cbor.MapBuilder.init(a);
+            r.put("status", cbor.int(500)) catch fail("oom");
+            r.put("code", cbor.string("ERR_CHECK")) catch fail("oom");
+            r.put("reason", cbor.string(a.dupe(u8, lastError()) catch fail("oom"))) catch fail("oom");
+            write(a, wrap(a, "refuse", r.value()));
+        } else {
+            const v = cbor.decode(a, result(a, n, "submit")) catch fail("submit: not dag-cbor");
+            if (v.get("refused")) |x| write(a, wrap(a, "refuse", x)) else write(a, wrap(a, "pass", v.get("pass") orelse fail("submit: no pass")));
+        }
     } else if (eql(u8, func, "unspent")) {
         if (readFile(a, "next/spent/v") != null) {
             var r = cbor.MapBuilder.init(a);

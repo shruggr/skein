@@ -5,7 +5,6 @@
   "programs": {
     "txstatus": "bin/txstatus.wasm"
   },
-  "services": ["chain"],
   "types": ["beef"],
   "requires": [],
   "roles": {},
@@ -14,8 +13,8 @@
       "kind": "request",
       "path": "/txstatus/submit",
       "role": "anyone",
-      "type": "bafkreiadfs65iux2vamfid2zp5xorhfw3pshpot3pupl3uejkqqc4wueoa",
-      "checks": ["txstatus.admits", "kernel.beef"],
+      "type": "bafkreif5ijgiv4vkhr37pl6qx3e67vljxzwou5b3bfeatpsslrcrqapg4y",
+      "checks": ["txstatus.admits", "chain.beef"],
       "handler": "txstatus.submitted"
     },
     {
@@ -61,13 +60,6 @@
       "handler": "txstatus.makefail"
     },
     {
-      "kind": "request",
-      "path": "/txstatus/checkmake",
-      "role": "anyone",
-      "checks": ["txstatus.submits"],
-      "handler": "txstatus.checkmade"
-    },
-    {
       "kind": "read",
       "path": "/txstatus/tx/",
       "prefix": true,
@@ -75,5 +67,5 @@
       "handler": "txstatus.read"
     }
   ],
-  "description": "The chain stage's fixture app (kernel-zig/test/call/txstatus): a submit whose body is a BEEF, taken apart by the BEEF type (bin/beef.wasm, the row's type) and its object checked by the host's chain (kernel.beef), the instance following the transaction from then on (kernel/chain/tx/<txid>); its handler records the transaction as the fact txstatus/tx/<txid> and subscribes its class status to the follow fact (on kernel/chain/tx/<txid>), which records each status the instance takes as txstatus/status/<txid>; the read row /txstatus/tx/<txid> answers what it recorded. /txstatus/make, /txstatus/make2 and /txstatus/makefail hand the BEEF object their bytes make to the chain from the handler (submit), /txstatus/checkmake from its own check. /txstatus/say states a fact {value} under a name given; /txstatus/peek's check reads another instance's latest fact (the one read with a source) and hands it on, its handler records it as txstatus/peeked/<source>/<name>, and the read row /txstatus/peeked/<source>/<name> answers it."
+  "description": "The chain stage's fixture app (kernel-zig/test/call/txstatus), over the chain app (installed first): a submit whose body is a BEEF, taken apart by the BEEF type (bin/beef.wasm, the row's type) and its object handed to the host's chain by the chain app's check chain.beef, the instance following the transaction from then on (the chain app's fact chain/tx/<txid>, a typed BEEF); its handler records the transaction as the fact txstatus/tx/<txid> and subscribes its class status to the follow fact (on chain/tx/<txid>), which records each restatement of it as txstatus/status/<txid> (beef or zero); the read row /txstatus/tx/<txid> answers what it recorded. /txstatus/make, /txstatus/make2 and /txstatus/makefail hand the BEEF object their bytes make to the chain app's call function chain.follow from the handler. /txstatus/say states a fact {value} under a name given; /txstatus/peek's check reads a source's latest fact (the one read with a source) and hands it on, its handler records it as txstatus/peeked/<source>/<name>, and the read row /txstatus/peeked/<source>/<name> answers it."
 }

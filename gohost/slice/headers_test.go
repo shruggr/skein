@@ -66,7 +66,7 @@ func (e *env) put(tracks *chaintest.Tracks, raw []byte) { tracks.Put(e.c.Height(
 // for and taken).
 func TestHeaderFollower(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		e := newEnv(t, b, opts{app: tsApp})
+		e := newEnv(t, b, opts{app: tsApp, chain: true})
 		tracks := chaintest.NewTracks(t)
 
 		// 1. From zero: 40 empty blocks, pages of 16 (three runs).
@@ -129,12 +129,14 @@ func TestHeaderFollower(t *testing.T) {
 	})
 }
 
-// TestHeaderFollowerWatcher: the same follower with an instance of the fixture app subscribed: a
-// transaction proven on one branch is reverted when a heavier branch from below its block comes (the
-// chain's `seen`, reason `reorged`; the instance's subscription pinged).
+// TestHeaderFollowerWatcher: the same follower with an instance of the fixture app following a
+// transaction submitted with its proof: when a heavier branch from below its block comes, the chain's
+// proof fact is zeroed, the chain-status service hands the instance the header now at that height, and
+// the instance's chain app restates its follow fact with the zero hash (its first statement proved
+// it); the instance's subscription is pinged.
 func TestHeaderFollowerWatcher(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		e := newEnv(t, b, opts{app: tsApp})
+		e := newEnv(t, b, opts{app: tsApp, chain: true})
 		e.overlays("ts")
 		tracks := chaintest.NewTracks(t)
 
@@ -157,7 +159,7 @@ func TestHeaderFollowerWatcher(t *testing.T) {
 		}
 
 		// 2. Started: a funding and a transaction mined, each announced by a tip event; the transaction
-		// submitted (its BEEF proven), recorded mined.
+		// submitted (its BEEF proven): the chain proves it, the instance follows it.
 		f = e.follow(tracks, 16, time.Hour)
 		fund := e.c.Fund(2)
 		e.put(tracks, e.mine(fund))
@@ -169,7 +171,8 @@ func TestHeaderFollowerWatcher(t *testing.T) {
 		e.level(tracks, 30*time.Second)
 		tokHeight := e.c.Height()
 		e.send(tok)
-		e.waitRecorded(tok, "mined")
+		e.waitProven(tok, uint64(tokHeight))
+		eventually(t, time.Minute, "ts follows tok", func() bool { return e.recorded(tok)["followed"] == "beef" })
 
 		// 3. A tip whose event is lost (no Notify): the interval's fill takes it.
 		f.Close()
@@ -178,20 +181,19 @@ func TestHeaderFollowerWatcher(t *testing.T) {
 		e.level(tracks, 30*time.Second)
 
 		// 4. A reorg: a heavier branch from below the token's block (three empty blocks against our
-		// two), announced as a reorg; the chain takes it; the transaction is no longer mined there
-		// (`pending`, reason `reorged`: plan-chain-module 5.3.1, `seen` goes) and the instance's
-		// subscription is pinged: its record says pending.
+		// two), announced as a reorg; the chain takes it; the transaction is no longer proven there (its
+		// proof fact zeroed) and the instance, handed the stale header, zeroes its follow fact; its
+		// subscription is pinged.
 		e.c.Fork(tokHeight - 1)
 		for i := 0; i < 3; i++ {
 			e.put(tracks, e.c.Empty())
 		}
 		tracks.NotifyReorg(tokHeight-1, 2)
 		e.level(tracks, 30*time.Second)
-		e.waitStatus(tok, "pending", 0)
-		if r := e.chainFact(tok); r["reason"] != "reorged" {
-			t.Fatalf("the reorg: %v", r)
+		if p, _, n := e.proof(tok); p || n != 2 || !e.held(tok) {
+			t.Fatalf("the reorg: proven %v, %d versions of the proof fact, held %v", p, n, e.held(tok))
 		}
-		e.waitRecorded(tok, "pending")
+		e.waitRecorded(tok, zeroed)
 
 		// 5. A stop and a start: the holder's tip stands; a fill asks only for what is new.
 		f.Close()
@@ -215,7 +217,7 @@ func TestHeaderFollowerWatcher(t *testing.T) {
 // network's): no run connects, ErrNoConnection, nothing taken, CaughtUp stays open.
 func TestHeaderFollowerOtherChain(t *testing.T) {
 	b := enginetest.Backends()[0]
-	e := newEnv(t, b, opts{app: tsApp})
+	e := newEnv(t, b, opts{app: tsApp, chain: true})
 	tracks := chaintest.NewTracks(t)
 	// A header at height 1 that meets the regtest target but whose parent is not the genesis.
 	h := block.Header{Version: 1, Timestamp: 1296688602, Bits: 0x207fffff}
@@ -252,7 +254,7 @@ func TestHeadersMeasure(t *testing.T) {
 		t.Skip("SKEIN_HEADERS_MEASURE=N (headers) runs this measurement")
 	}
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		e := newEnv(t, b, opts{disk: true, app: tsApp})
+		e := newEnv(t, b, opts{disk: true, app: tsApp, chain: true})
 		tracks := chaintest.NewTracks(t)
 		made := time.Now()
 		for i := 0; i < n; i++ {

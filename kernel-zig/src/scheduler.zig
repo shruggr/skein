@@ -28,17 +28,17 @@
 // each other and write them in any order (skein's stock host writes one step per instance at a time,
 // which is that host's own choice); a request never waits for its own handler.
 //
-// The chain (kernel-app section 6): part of the host interface, never an app in an instance. The
-// kernel hands a BEEF to the chain through ONE host function, `chain.check` (chainSubmit): the chain
-// (the SDK's chain module, run by the host) validates it, works out its whole half — the records it
-// would write and the versions it read — keeps the half with the call and answers pass or refuse at
-// once, writing and reserving nothing. The half rides the write of the step that carries the call (a
-// route's `kernel.beef` check: the admitting step), its reads that write's conditions. That step
-// states the instance's follow fact, `kernel/chain/tx/<txid hex>`: submitting is following. A
-// rejection is the kernel operation `reject`, honoured only in the chain instance (handle `chain`),
-// through the same host function. Every event row is a subscription's route. A fact of another
-// instance arrives WHOLE (the host delivers its name, version and content; no instance reads another);
-// the chain area's facts are read by the kernel itself (the host's word only wakes the route).
+// The chain (kernel-app section 6): part of the host interface. The kernel hands it a SUBMISSION — a
+// BEEF, a proof or a header — through ONE host function, `chain.check` (chainSubmit), from the
+// `submit` import of the one app holding the kernel service `chain` (the chain app): the chain (the
+// SDK's chain module, run by the host) validates it, works out its whole half — the records it would
+// write and the versions it read — keeps the half with the call and answers pass or refuse at once,
+// writing and reserving nothing. The half rides the write of the step that carries the call (a
+// check's: the admitting step), its reads that write's conditions. A BEEF a check passes is followed:
+// the admitting step states `<the app>/tx/<txid hex>`, the request's body typed with the row's type.
+// Every event row is a subscription's route. A fact of another instance arrives WHOLE (the host
+// delivers its name, version and content; no instance reads another); the chain area's facts are
+// read by the kernel itself (the host's word only wakes the route).
 //
 // Design 2e and stage S2: every step is a fact — one per write, handed to the store, which settles
 // it at the commit (Part B: {parent?, tick, thread, facts, ended, client?, kernel: <this kernel's
@@ -48,7 +48,7 @@
 // stage 3: `kernel/thread/<it>` naming its opening, withMarkers). Every statement, alike, starts its
 // subscriptions through the one path (`fireMarks`); a thread runs only by its own due call. A
 // request's handler is its thread's next step after the admitting step: a
-// kernel command's `kernel.<op>` (objects, head, route, grant, claim, reject: its answer the done
+// kernel command's `kernel.<op>` (objects, head, route, grant, claim, fuel, session: its answer the done
 // value) or an app's class, whose done value is the answer. The instance's first step (enterImage,
 // `kernel.genesis`: the image's thread) states the starting grants and the starting route table.
 //
@@ -83,7 +83,6 @@ const cbor = @import("cbor");
 const cidm = @import("cid");
 const json = @import("json.zig");
 const logm = @import("log.zig");
-const chain_status = @import("chain_status.zig");
 const bsvz = @import("bsvz");
 const heads = @import("heads.zig");
 const dispatch = @import("dispatch.zig");
@@ -136,10 +135,6 @@ pub fn callFuelLimit(defaults: ?Value) u64 {
 /// How deep in-VM calls may nest.
 const MAX_CALL_DEPTH = 8;
 
-/// The kernel's BEEF check (kernel-app section 6): `kernel.beef`, on a row of the BEEF type: the
-/// object the type made handed to the chain (chainSubmit), and the transaction followed. A rejection
-/// is the kernel operation `reject` (plan-chain-instance.md section 11: rejectHere, rejectCheck).
-pub const BEEF_CHECK = "kernel.beef";
 /// A call's result (its stdout) may be this big: 64 MiB.
 const CALL_OUTPUT_LIMIT = 64 << 20;
 
@@ -444,24 +439,19 @@ pub const Runtime = struct {
         unique: ?[]const u8 = null,
         /// An event's name (the route): its firing's.
         name: ?[]const u8 = null,
-        /// What each check of the row passed on, in row order (kernel.beef's: the chain's pass,
-        /// {txid, version, status}): the handler's `passed`.
+        /// What each check of the row passed on, in row order: the handler's `passed`.
         passed: std.ArrayListUnmanaged(Value) = .empty,
         /// A request's base (K2-3): the bytes of the signed path before the route.
         base: usize = 0,
         ran: std.array_list.Managed(Value),
         blocks: std.StringArrayHashMapUnmanaged(?[]const u8) = .empty,
-        /// What `kernel.beef` proved — the BEEF's pointer record (in `blocks`, with the transactions
-        /// and nodes it was taken apart into), its subject's txid, and the subject's status after the
-        /// chain's half (its version and word). Only the kernel's check sets it.
-        tx: ?Tx = null,
         /// What a subscription's arrival took (only the kernel's own check of it sets it).
         read: ?Read = null,
         /// Every fact row a check read from the chain area (plan-chain-module 5.3.5 `door.relied`,
         /// Q-D): what the decision stood on.
         relied: std.ArrayListUnmanaged(Read) = .empty,
-        /// What an app check's `submit`s passed (plan-ka-chain 8): the admitting step
-        /// follows each (followStatement), as it does what kernel.beef proved (`tx`).
+        /// The BEEFs an app check's `submit`s passed (plan-ka-chain 8): the admitting step follows
+        /// each (followStatement), under the submitting app.
         follow: std.ArrayListUnmanaged(Follow) = .empty,
         /// Request types by hash: the type the row names (its module's CID; the door's `type`), and
         /// what its hydrate gave at admission — the object and its ids — which the checks are handed.
@@ -471,37 +461,19 @@ pub const Runtime = struct {
         ids: []const []const u8 = &.{},
     };
 
-    /// What a chain pass names of its subject (passTx): its txid (32 bytes, display order), the
-    /// version of its `chain/tx/<txid>` and its word — the follow fact's first content.
-    const Follow = struct { txid: []const u8, version: u64, status: []const u8 };
+    /// A BEEF a check passed (cSubmit): the app that submitted it and its subject's txid (32 bytes,
+    /// display order: its hex names `<app>/tx/<txid hex>`).
+    const Follow = struct { app: []const u8, txid: []const u8 };
 
-    /// {txid: bytes(32), version, status}: a pass as a step's `submit` is handed it, as the admitting
-    /// step's `follow` carries it, and as followStatement takes it.
-    fn followValue(a: std.mem.Allocator, f: Follow) !Value {
-        var m = cbor.MapBuilder.init(a);
-        try m.put("txid", .{ .bytes = f.txid });
-        try m.put("version", cbor.int(f.version));
-        try m.put("status", cbor.string(f.status));
-        return m.value();
-    }
-
-    /// The subject a chain pass names (`{txid: bytes(32) internal order, version, status, …}`), or
+    /// The subject a chain's pass of a BEEF names ({txid: bytes(32) internal order}), display order;
     /// null when the pass is not one.
-    fn passTx(a: std.mem.Allocator, p: Value) !?Follow {
+    fn passTxid(a: std.mem.Allocator, p: Value) !?[]const u8 {
         const internal = Value.bytesOf(p.get("txid")) orelse return null;
-        const version = Value.intOf(p.get("version")) orelse return null;
-        const status = Value.str(p.get("status")) orelse return null;
-        if (internal.len != 32 or version < 0 or status.len == 0) return null;
+        if (internal.len != 32) return null;
         const txid = try a.dupe(u8, internal);
         std.mem.reverse(u8, txid);
-        return .{ .txid = txid, .version = @intCast(version), .status = status };
+        return txid;
     }
-
-    /// The transaction an admitting step names (door.tx): its BEEF's pointer record CID (dag-cbor),
-    /// its txid (32 bytes, display order: their hex is the txid as the chain's facts name it), and its
-    /// status as the chain's pass gave it — the version of its `chain/tx/<txid>` fact and the word —
-    /// the follow fact's first content (followStatement).
-    const Tx = struct { beef: []const u8, txid: []const u8, version: u64, status: []const u8 };
 
     /// What a subscription's arrival took (door.read): the source, the fact's name, its version
     /// (opaque bytes, newer sorts after) and its record's CID.
@@ -608,10 +580,16 @@ pub const Runtime = struct {
         try m.put("name", cbor.string(f.name));
         try m.put("version", .{ .bytes = f.version });
         try m.put("cid", cbor.cidv(f.cid));
-        try m.put("record", cbor.decode(a, f.record) catch return error.BadSource);
-        pkg.record = m.value();
-        if (!cidm.hashMatches(f.cid, f.record)) return error.BadSource;
-        try pkg.blocks.put(a, f.cid, f.record);
+        if (program.isZeroId(f.cid)) {
+            // A ZERO HASH (X7): nothing is there — the record null, no block.
+            try m.put("record", .null);
+            pkg.record = m.value();
+        } else {
+            try m.put("record", cbor.decode(a, f.record) catch return error.BadSource);
+            pkg.record = m.value();
+            if (!cidm.hashMatches(f.cid, f.record)) return error.BadSource;
+            try pkg.blocks.put(a, f.cid, f.record);
+        }
         return .{ .ok = .{ .source = p.source, .name = f.name, .version = f.version, .cid = f.cid } };
     }
 
@@ -638,7 +616,7 @@ pub const Runtime = struct {
 
     /// THE ONE ENTRY POINT (plan-ka-stage5): {arrival, time} — time the host's clock for the call,
     /// ns — and the arrival one of {request: {record, base}}, {due: <thread>}, {answer: {from:
-    /// "chain" | "sub", name, body}}, {image: <the boot input's ID>}. One pass: what the arrival
+    /// "sub", name, body}}, {image: <the boot input's ID>}. One pass: what the arrival
     /// needs is read, checked and (when it is admitted or due) built into ONE step, handed out with
     /// the out; nothing is written here. The host writes it, held to what this call read; when a
     /// read changed it calls again with the same bytes and time.
@@ -665,11 +643,9 @@ pub const Runtime = struct {
                 out = try rt.enterDue(a, Value.cidOf(v) orelse return .{ .invalid = "enter: due: a thread's ID" }, time);
             } else if (std.mem.eql(u8, kind, "answer")) {
                 const from = Value.str(v.get("from")) orelse "";
-                if (std.mem.eql(u8, from, "chain")) {
-                    out = try rt.enterChain(a, v, time);
-                } else if (std.mem.eql(u8, from, logm.SUB_SERVICE)) {
+                if (std.mem.eql(u8, from, logm.SUB_SERVICE)) {
                     out = try rt.enterSub(a, g, v, time);
-                } else return .{ .invalid = "enter: an answer is from \"chain\" or \"sub\"" };
+                } else return .{ .invalid = "enter: an answer is from \"sub\"" };
             } else return .{ .invalid = "enter: an arrival is one of {request}, {due}, {answer}, {image}" };
         }
         if (out == .commit) {
@@ -727,9 +703,7 @@ pub const Runtime = struct {
         }
         // A kernel operation is checked before its step (its row has no checks).
         if (row.op) |op| {
-            if (std.mem.eql(u8, op, "reject")) {
-                if (try rt.rejectCheck(a, g, rec)) |x| return refused(a, x);
-            } else if (std.mem.eql(u8, op, "session")) {
+            if (std.mem.eql(u8, op, "session")) {
                 if (try sessionProblem(a, rec.get("payload").?)) |x| return refused(a, x);
             } else if (try kernelOpProblem(a, store, op, rec.get("payload").?, principal)) |why|
                 return refused(a, refusal(400, "ERR_KERNEL_OP", why));
@@ -995,23 +969,18 @@ pub const Runtime = struct {
     /// a function of an app's program, run as a call in the deterministic profile — its clock the
     /// arrival's time, its random seeded by the arrival record's CID, nothing written. It answers {refuse: {status, code?, reason}} or
     /// {pass: <value> | null}, the value handed on to the handler (`passed`, in row order) as
-    /// opaque data. Null: passed on (`pkg` updated); else the refusal. The kernel's own kernel.beef
-    /// passes the chain's pass {txid, version, status} (followValue: the shape a `submit` is handed).
+    /// opaque data. Null: passed on (`pkg` updated); else the refusal. A BEEF its `submit`s passed is
+    /// followed by the admitting step, typed with the row's type: on a row that names none, 500
+    /// ERR_CHECK.
     fn runCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Self, rows: []const dispatch.Row, name: []const u8, row: dispatch.Row, pkg: *Pkg, seed: []const u8, at: i64) !?Refusal {
         try pkg.ran.append(cbor.string(name));
-        if (std.mem.eql(u8, name, BEEF_CHECK)) {
-            if (try rt.chainCheck(a, store, row, pkg, name)) |no| return no;
-            const t = pkg.tx.?;
-            try pkg.passed.append(a, try followValue(a, .{ .txid = t.txid, .version = t.version, .status = t.status }));
-            return null;
-        }
         const what = "check";
         const f = (try resolveFn(a, store, name)) orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s}: no such function (the app's record at <app>/app names no program for it)", .{ what, name }));
         const arg = try checkArg(a, row, pkg);
         const res = try rt.callIn(a, store, g, f.program, f.func, try cbor.encode(a, arg), null, at, .{ .seed = seed, .routes = rows });
         try pkg.relied.appendSlice(a, res.relied);
         // A chain call that faulted (plan-ka-chain 8, M-17): the host's fault, the check's whatever
-        // the app answered — kernel.beef's code and text.
+        // the app answered.
         if (res.chain_fault) |t| return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: the chain: {s}", .{ name, t }));
         if (!res.result.ok) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} failed: {s}", .{ what, name, res.result.err }));
         const out = cbor.decode(a, res.result.result) catch return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} answered no dag-cbor", .{ what, name }));
@@ -1020,19 +989,10 @@ pub const Runtime = struct {
             return .{ .status = Value.intOf(x.get("status")) orelse 400, .code = Value.str(x.get("code")), .reason = Value.str(x.get("reason")) orelse "refused" };
         }
         const pass = out.get("pass") orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} answered neither refuse nor pass", .{ what, name }));
+        if (res.follows.len > 0 and pkg.type == null) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: the row names no type", .{name}));
         try pkg.passed.append(a, pass);
         try pkg.follow.appendSlice(a, res.follows);
         return null;
-    }
-
-    /// {beef: <cid>, txid: bytes, version, status}.
-    fn txValue(a: std.mem.Allocator, t: Tx) !Value {
-        var m = cbor.MapBuilder.init(a);
-        try m.put("beef", cbor.cidv(t.beef));
-        try m.put("txid", .{ .bytes = t.txid });
-        try m.put("version", cbor.int(t.version));
-        try m.put("status", cbor.string(t.status));
-        return m.value();
     }
 
     /// What the chain's one host function answered (chainSubmit): its pass (a map), its refusal (the
@@ -1040,9 +1000,9 @@ pub const Runtime = struct {
     /// that is not one).
     const ChainAnswer = union(enum) { pass: Value, refused: Refusal, fault: []const u8 };
 
-    /// THE CHAIN'S ONE HOST FUNCTION (kernel-app section 6): `chain.check` — `{beef: bytes}` (a BEEF,
-    /// whoever hands it: a route's `kernel.beef` check now, a step's submit when it is built) or
-    /// `{reject: {txid, reason, statement}}` (kernel.reject). The chain validates it and works out its
+    /// THE CHAIN'S ONE HOST FUNCTION (kernel-app section 6): `chain.check` — a submission, `{beef:
+    /// <the BEEF object>}`, `{proof: {txid, bump: <the BUMP type's object>}}` or `{header: bytes(80)}`
+    /// (the `submit` import's, chainOne). The chain validates it and works out its
     /// WHOLE HALF — the records it would write and the versions it read — keeps the half with this
     /// call (the host's, never the kernel's), and answers at once: `{pass: {…}}` or `{refused:
     /// {status, code, reason}}`. Nothing is written or reserved: the half rides the write of the step
@@ -1067,100 +1027,12 @@ pub const Runtime = struct {
         return .{ .pass = p };
     }
 
-    /// The kernel's BEEF check (kernel-app section 6), `kernel.beef`: it VERIFIES AND FOLLOWS. The row
-    /// names the BEEF type (`type`), which took the body apart at entry (typedAdmit: the envelope where
-    /// the body was, the blocks with the admitting step) and handed the BEEF object; that object goes
-    /// to the chain (chainSubmit, `{beef: <object>}`), whose word is the check's (a value that is not
-    /// a BEEF object: its 400 ERR_BEEF). Passed: door.tx names the pointer record the envelope links,
-    /// the subject and its status after the chain's half (the follow fact's first content). The
-    /// chain's refusal is passed on as it is. Every wiring fault — an event row, a row that names no
-    /// type, a second BEEF, the row's app not holding the chain service, no chain, a stored form that
-    /// is no BEEF envelope, a failed or malformed answer — is 500 ERR_CHECK, nothing kept.
-    fn chainCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, row: dispatch.Row, pkg: *Pkg, name: []const u8) !?Refusal {
-        const no = struct {
-            fn f(al: std.mem.Allocator, check_name: []const u8, comptime fmt: []const u8, args: anytype) !Refusal {
-                return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(al, "check {s}: " ++ fmt, .{check_name} ++ args));
-            }
-        }.f;
-        if (row.kind != .request) return try no(a, name, "a request row's (no event row takes it)", .{});
-        if (pkg.type == null) return try no(a, name, "the row names no type", .{});
-        const app: ?[]const u8 = if (dispatch.fnRef(row.handler)) |f| f.app else null;
-        if (app == null or !try grants.holdsService(a, store, null, app.?, grants.CHAIN))
-            return try no(a, name, "the row's app ({s}) does not hold the chain service", .{app orelse "none"});
-        if (rt.peers.chain_check == null) return try no(a, name, "this host has no chain", .{});
-        if (pkg.tx != null) return try no(a, name, "one BEEF per commit", .{});
-        var req = cbor.MapBuilder.init(a);
-        try req.put("beef", pkg.object);
-        const p = switch (try rt.chainSubmit(a, req.value())) {
-            .fault => |t| return try no(a, name, "the chain: {s}", .{t}),
-            .refused => |x| return x,
-            .pass => |x| x,
-        };
-        const subject = (try passTx(a, p)) orelse return try no(a, name, "the chain: BadAnswer", .{});
-        // The pointer record the stored envelope links (the type's map put it with the blocks).
-        const env = if (pkg.record.get("payload")) |pl| pl.get("body") else null;
-        const pointer = if (env) |e| Value.cidOf(e.get("beef")) else null;
-        if (pointer == null or !pkg.blocks.contains(pointer.?)) return try no(a, name, "the row's type stored no BEEF envelope", .{});
-        pkg.tx = .{ .beef = pointer.?, .txid = subject.txid, .version = subject.version, .status = subject.status };
-        return null;
-    }
-
-    /// THE REJECTION (`kernel.reject`, plan-chain-instance.md section 11): a request at a kernel row,
-    /// honoured only in the chain instance, the one whose handle (`kernel/handle`) is `chain`
-    /// (dispatch.CHAIN_INSTANCE); in any other instance it is refused when called. rejectHere is that
-    /// one rule, asked once, in the admitting call (enterRequest → rejectCheck); the operation's step
-    /// does not ask again. No refusal at boot or at `kernel.route`.
-    fn rejectHere(g: Self) ?Refusal {
-        if (std.mem.eql(u8, g.handle, dispatch.CHAIN_INSTANCE)) return null;
-        return refusal(403, "ERR_FORBIDDEN", "kernel.reject: only the chain instance (handle chain) records a rejection");
-    }
-
-    /// The admitting call's check of a rejection: rejectHere; the body (rejectBody); then the chain's one host function
-    /// with `{reject: {txid (internal order), reason, statement: <the request record as received,
-    /// its signature with it>}}` — the chain works out the rejection's whole half and keeps it with
-    /// this call (it rides the admitting step's write), or refuses: not held (404 ERR_UNKNOWN), it or
-    /// a descendant proven on our chain (409 ERR_PROVEN), passed on as it is. No chain, or a failed
-    /// answer: 500 ERR_CHAIN. Nothing written.
-    fn rejectCheck(rt: *Runtime, a: std.mem.Allocator, g: Self, rec: Value) !?Refusal {
-        if (rejectHere(g)) |x| return x;
-        const b = switch (try rejectBody(a, rec.get("payload").?)) {
-            .bad => |why| return refusal(400, "ERR_BAD_REQUEST", why),
-            .ok => |b| b,
-        };
-        var r = cbor.MapBuilder.init(a);
-        try r.put("txid", .{ .bytes = try a.dupe(u8, &b.txid) });
-        try r.put("reason", cbor.string(b.reason));
-        try r.put("statement", .{ .bytes = try cbor.encode(a, rec) });
-        var req = cbor.MapBuilder.init(a);
-        try req.put("reject", r.value());
-        return switch (try rt.chainSubmit(a, req.value())) {
-            .fault => |t| refusal(500, "ERR_CHAIN", try std.fmt.allocPrint(a, "kernel.reject: the chain: {s}", .{t})),
-            .refused => |x| x,
-            .pass => null,
-        };
-    }
-
-    /// The body of a rejection, dag-cbor as every kernel operation's: {txid: <64 hex, display
-    /// order>, reason: <text>}.
-    const RejectBody = union(enum) { ok: struct { txid: [32]u8, txid_hex: []const u8, reason: []const u8 }, bad: []const u8 };
-    fn rejectBody(a: std.mem.Allocator, payload: Value) !RejectBody {
-        const want = "kernel.reject: the body is dag-cbor {txid: <64 hex>, reason: <text>}";
-        const body = (try kernelOpBodyOf(a, payload)) orelse return .{ .bad = want };
-        const txid = Value.str(body.get("txid")) orelse return .{ .bad = want };
-        const reason = Value.str(body.get("reason")) orelse return .{ .bad = want };
-        if (txid.len != 64 or reason.len == 0) return .{ .bad = want };
-        var t: [32]u8 = undefined;
-        _ = std.fmt.hexToBytes(&t, txid) catch return .{ .bad = want };
-        std.mem.reverse(u8, &t);
-        return .{ .ok = .{ .txid = t, .txid_hex = txid, .reason = reason } };
-    }
-
     /// What a check is called with (input kind "call", `check: true`; arg dag-cbor): a request's
     /// {row, method, path, query, headers, body, sender?: {key, scheme}} (the payload's fields as the
     /// package stands; the sender the signature proved); an event's {row, firing: {name, record}}
     /// (the record as it stands); a delivery at a request row's {row, firing: {name, record: the
     /// package, sender: {key, scheme} | null}} (who its door proved). On a row that names a type the
-    /// body is the type's object, with `ids` (typedAdmit): a kernel.beef row's, the BEEF object.
+    /// body is the type's object, with `ids` (typedAdmit): a BEEF row's, the BEEF object.
     fn checkArg(a: std.mem.Allocator, row: dispatch.Row, pkg: *const Pkg) !Value {
         var m = cbor.MapBuilder.init(a);
         try m.put("row", row.value);
@@ -1301,7 +1173,6 @@ pub const Runtime = struct {
         try d.put("checks", .{ .array = pkg.ran.items });
         try d.put("passed", .{ .array = pkg.passed.items });
         if (blocks.items.len > 0) try d.put("blocks", .{ .array = blocks.items });
-        if (pkg.tx) |t| try d.put("tx", try txValue(a, t));
         // Request types by hash: the type the request's body was mapped by (its stored form).
         if (pkg.type) |ty| try d.put("type", cbor.cidv(ty));
         // The delivery's read (the version taken), a block of its own (linked by its commit step's
@@ -1313,8 +1184,7 @@ pub const Runtime = struct {
         // Kernel-app stage 4: the door is a block of its own, linked by the admitting step's kernel
         // part (`door`); the thread's later steps read it there (carriedOf).
         const door_link = try store.put(a, d.value());
-        const follow = try a.alloc(Value, pkg.follow.items.len);
-        for (pkg.follow.items, follow) |f, *o| o.* = try followValue(a, f);
+        const stored_body: Value = if ((handed orelse rec).get("payload")) |pl| pl.get("body") orelse .null else .null;
         const t = try rt.commitStep(a, .{
             .time = time,
             .request = if (is_request) named else null,
@@ -1322,7 +1192,9 @@ pub const Runtime = struct {
             .name = name,
             .door = door_link,
             .door_value = d.value(),
-            .follow = follow,
+            .follow = pkg.follow.items,
+            .body = stored_body,
+            .type = pkg.type,
         });
         return .{ .commit = .{ .thread = t } };
     }
@@ -1458,8 +1330,11 @@ pub const Runtime = struct {
         name: ?[]const u8 = null,
         door: ?[]const u8 = null,
         door_value: Value = .null,
-        /// What the row's app checks' `submit`s passed: {txid, version, status} each.
-        follow: []const Value = &.{},
+        /// The BEEFs the row's app checks' `submit`s passed, each followed (followStatement) with
+        /// the request's stored body (`body`) typed by the row's type (`type`).
+        follow: []const Follow = &.{},
+        body: Value = .null,
+        type: ?[]const u8 = null,
     };
 
     /// The admitting step (A8, plan 3.2): the first step of the new thread that handles what the
@@ -1495,21 +1370,21 @@ pub const Runtime = struct {
         try c.put("method", cbor.string(method));
         var end = cbor.MapBuilder.init(a);
         try end.put("continue", c.value());
-        const rec = try kernelPart(a, .{ .door = adm.door, .method = "kernel.commit", .end = end.value() });
         if (row) |r| {
             if (try logm.requestFactName(a, r.key)) |n| {
                 _ = try said.list(n, try rt.store.put(a, logm.requestFact()));
             } else rt.say("{s}: the route's address {s} makes no fact's name; no fact stated", .{ short(a, thread), r.key });
         }
         if (uniqueOf(door)) |u| _ = try said.list(try logm.uniqueFactName(a, u), try rt.store.put(a, logm.requestFact()));
-        // Kernel-app section 6: the step that carries the chain's half states the follow fact.
-        if (door.get("tx")) |t| if (t != .null) try rt.followStatement(a, &said, t);
-        for (adm.follow) |f| try rt.followStatement(a, &said, f);
+        // Kernel-app section 6: the step that carries the chain's half states the follow facts.
+        var types: std.ArrayListUnmanaged(TypedFact) = .empty;
+        for (adm.follow) |f| try rt.followStatement(a, &said, &types, f, adm.body, adm.type orelse return error.BadEntry);
         if (Value.cidOf(door.get("read"))) |rc| {
             const r = readOf(try rt.getOrNotFound(a, rc)) orelse return error.BadEntry;
             const route = adm.name orelse return error.BadEntry;
             _ = try said.list(try logm.takenFactName(a, r.source, r.name, route), rc);
         }
+        const rec = try kernelPart(a, .{ .door = adm.door, .method = "kernel.commit", .end = end.value(), .types = types.items });
         // Its statements, and the markers of what they set going (withMarkers: the subscriptions
         // they fire; the thread itself is due by this step's own place-0 row).
         // Its own arrival: the stored request record, or the delivery's stored package.
@@ -1519,104 +1394,22 @@ pub const Runtime = struct {
         return thread;
     }
 
-    /// What the kernel reads of the chain's status answer (kernel-app section 6; chain_status.zig): the
-    /// answer's shape; its thread (the CID of the opening {kind: "thread", arrival: {answer: <the
-    /// answer's content hash, bytes>}}: the same answer is one thread, handled once; the answer is
-    /// named, never stored — plan-ka-beef-boundary S3);
-    /// the follow fact it names, read (a noted read: the write's condition) — absent: 403
-    /// ERR_NOT_SUBSCRIBED; the body's version of what it speaks of (the transaction, or one of its
-    /// outputs) not above the one the fact holds: 409 ERR_NOT_NEWER.
-    const StatusRead = union(enum) {
-        invalid: []const u8,
-        thread: []const u8,
-        refused: Refusal,
-        ok: struct { name: []const u8, body: chain_status.Body, answer: []const u8, thread: []const u8, content: Value },
-    };
-
-    fn statusRead(a: std.mem.Allocator, store: Store, ans: Value) !StatusRead {
-        if (ans != .map or !std.mem.eql(u8, Value.str(ans.get("from")) orelse "", "chain"))
-            return .{ .invalid = "check: an answer is {from: \"chain\", name: \"kernel/chain/tx/<txid hex>\", body}" };
-        const name = Value.str(ans.get("name")) orelse return .{ .invalid = "check: an answer names the follow fact it is for" };
-        const body = chain_status.bodyOf(ans.get("body") orelse .null) orelse
-            return .{ .invalid = "check: an answer's body is a status {txid, version, record, tx, vout?, proof?, spender?} (chain_status.zig)" };
-        const hex = chain_status.hexOf(body.txid);
-        if (!std.mem.eql(u8, name, try logm.chainTxFactName(a, &hex))) return .{ .invalid = "check: an answer's name is not the follow fact of its body's transaction" };
-        const answer = try cbor.cidOfValue(a, ans);
-        const thread = try cbor.cidOfValue(a, try statusOpening(a, store, answer));
-        if (try lastStepIn(a, store, thread)) |_| return .{ .thread = thread };
-        const held = (try program.latestRecord(a, store, name, null)) orelse
-            return .{ .refused = refusal(403, "ERR_NOT_SUBSCRIBED", try std.fmt.allocPrint(a, "{s}: the instance does not follow the transaction", .{name})) };
-        const content = (try store.get(a, held)) orelse return error.NotFound;
-        const had = chain_status.heldVersion(content, body.vout);
-        if (body.version <= had) return .{ .refused = refusal(409, "ERR_NOT_NEWER", try std.fmt.allocPrint(a, "{s}: version {d} is not after the one followed ({d})", .{ name, body.version, had })) };
-        return .{ .ok = .{ .name = name, .body = body, .answer = answer, .thread = thread, .content = content } };
-    }
-
-    /// A status answer's thread opening: {kind: "thread", arrival: {answer: <its content hash,
-    /// bytes>}} — bytes, not a link: the answer is not stored (S3; as requestThread's request).
-    fn statusOpening(a: std.mem.Allocator, store: Store, answer: []const u8) !Value {
-        var arr = cbor.MapBuilder.init(a);
-        try arr.put("answer", .{ .bytes = answer });
-        return openingFor(a, store, null, arr.value());
-    }
-
-    /// The chain's status of a followed transaction (kernel-app section 6; plan-ka-chain 2.5, M-2):
-    /// {from: "chain", name: "kernel/chain/tx/<txid hex>", body}. The kernel's own check, no row and no
-    /// app check — statusRead, then the proof, verified by the kernel itself (chain_status.verify) →
-    /// else 422 ERR_PROOF — then ONE step (statusStep): the thread statusRead names, opened and ended
-    /// by it, stating the follow fact's new content. Its conditions are what this call read (the
-    /// follow fact's version among them): a status written between them refuses the write, and the
-    /// call again answers ERR_NOT_NEWER or a fresh step. The same answer taken already: its thread.
-    fn enterChain(rt: *Runtime, a: std.mem.Allocator, ans: Value, time: syscalls.Stamp) !EnterOut {
-        const s = switch (try statusRead(a, rt.store, ans)) {
-            .invalid => |why| return .{ .invalid = why },
-            .thread => |t| return .{ .commit = .{ .thread = t } },
-            .refused => |x| return refused(a, x),
-            .ok => |x| x,
-        };
-        if (try chain_status.verify(a, s.body)) |why|
-            return refused(a, refusal(422, "ERR_PROOF", try std.fmt.allocPrint(a, "{s}: {s}", .{ s.name, why })));
-        return .{ .commit = .{ .thread = (try rt.statusStep(a, s, time)).? } };
-    }
-
-    /// The status step (S3): what it verified kept as links — the blocks chain_status.blocksOf names,
-    /// each put only when the store does not hold it, and the chain's status record — never the answer;
-    /// the follow fact's next content links that record (`last`).
-    fn statusStep(rt: *Runtime, a: std.mem.Allocator, s: @FieldType(StatusRead, "ok"), at: syscalls.Stamp) !?[]const u8 {
-        const thread = try rt.store.put(a, try statusOpening(a, rt.store, s.answer));
-        if (!std.mem.eql(u8, thread, s.thread)) return error.BadEntry;
-        for (try chain_status.blocksOf(a, s.body)) |b| if (!try rt.store.has(b.cid)) try rt.store.putBlock(b.cid, b.bytes);
-        const record = try rt.store.put(a, s.body.record);
-        var said = program.Said.init(a);
-        _ = try said.list(s.name, try rt.store.put(a, try chain_status.next(a, s.content, s.body, record)));
-        const end = try rt.doneEnd(a, .{ .map = &.{} });
-        const rec = try kernelPart(a, .{ .method = "kernel.chain", .end = end });
-        try rt.putStep(a, thread, rec, try rt.withMarkers(a, thread, null, try saidItems(a, &said, &.{}, thread), &.{}, end), .{ .at = at.ms(), .arrival = try arrivalLink(a, "answer", record) }, null);
-        rt.say("committed → {s} kernel.chain {s}", .{ short(a, thread), s.name });
-        return thread;
-    }
-
-    /// THE FOLLOW FACT (kernel-app section 6; the chain stage's ruling R1): `kernel/chain/tx/<txid
-    /// hex>` — submitting is following. Not a service request: the chain is part of the host
-    /// interface. Stated by the step that carries the chain's half (a route's admitting step, for
-    /// kernel.beef and its app checks' `submit`s; a step, for its own `submit`s: plan-ka-chain 8),
-    /// and only when the instance does not follow the transaction yet (that read is noted: a
-    /// condition of the write), so a version the status handler wrote is never set back. Its first
-    /// content is the chain's pass: {txid (hex), version (of the chain's `chain/tx/<txid>`),
-    /// status}; the chain's status handler (kernel.chain) restates it. The same content twice in one
-    /// step is listed once (program.Said). `tx`: {txid: bytes(32) display order, version, status}
-    /// (door.tx, the admitting step's `follow`, a step's pass).
-    fn followStatement(rt: *Runtime, a: std.mem.Allocator, said: *program.Said, tx: Value) !void {
-        const txid = Value.bytesOf(tx.get("txid")) orelse return error.BadEntry;
-        if (txid.len != 32) return error.BadEntry;
-        const hex = std.fmt.bytesToHex(txid[0..32].*, .lower);
-        const name = try logm.chainTxFactName(a, &hex);
+    /// THE FOLLOW FACT (kernel-app section 6; plan-ka-chain-rework X6): `<app>/tx/<txid hex>`, under the
+    /// app whose check's `submit` passed the BEEF (`f.app`: the chain app) — submitting is following.
+    /// Stated by the admitting step that carries the chain's half, and only when the instance does not
+    /// follow the transaction yet (that read is noted: a condition of the write), so a statement the
+    /// app made since is never set back. Its content is the request's stored body (`body`: what the
+    /// row's type mapped it to), typed with the row's type (`ty`): the step's kernel part records it at
+    /// its position (`types`), as a step's `stateTyped` does. The same content twice in one step is
+    /// listed once (program.Said).
+    fn followStatement(rt: *Runtime, a: std.mem.Allocator, said: *program.Said, types: *std.ArrayListUnmanaged(TypedFact), f: Follow, body: Value, ty: []const u8) !void {
+        if (f.txid.len != 32) return error.BadEntry;
+        const hex = std.fmt.bytesToHex(f.txid[0..32].*, .lower);
+        const name = try std.fmt.allocPrint(a, "{s}/tx/{s}", .{ f.app, &hex });
         if (try program.latestRecord(a, rt.store, name, null)) |_| return;
-        var m = cbor.MapBuilder.init(a);
-        try m.put("txid", cbor.string(try a.dupe(u8, &hex)));
-        try m.put("version", tx.get("version") orelse return error.BadEntry);
-        try m.put("status", tx.get("status") orelse return error.BadEntry);
-        _ = try said.list(name, try rt.store.put(a, m.value()));
+        const n = said.facts.items.len;
+        _ = try said.list(name, try rt.store.put(a, body));
+        if (said.facts.items.len > n) try types.append(a, .{ .i = @intCast(said.facts.items.len), .type = ty });
     }
 
     /// A thread's opening (kernel-app stage 1): {kind: "thread", program?, class?, arrival} — the
@@ -1864,9 +1657,6 @@ pub const Runtime = struct {
     ///   claim     {handle?, domain?} → {done: {root: <the claimant>}}: in one step, root granted to
     ///             the sender (`kernel/grant/root/<key, hex>`), `kernel/claim` {}, the claim's own
     ///             row's removal stated. Refused when root is held already.
-    ///   reject    {txid, reason} → {done: {txid, reason}}: a rejection of a held transaction, only in
-    ///             the chain instance (rejectHere, rejectCheck in the admitting call); its recording,
-    ///             the chain's part, went on the admitting step's write: the step writes nothing more.
     ///   fuel      {compiler: <bytes: a raw CID>} → {done: {compiler, changed}}: the fuel compiler the
     ///             instance's code is counted with, `kernel/fuel` stated when it changes (the next
     ///             step's code is counted with it; the kernel does not know which compilers hosts have)
@@ -1876,7 +1666,6 @@ pub const Runtime = struct {
     fn kernelOp(rt: *Runtime, a: std.mem.Allocator, op: []const u8, payload: Value, principal: ?[]const u8, row: dispatch.Row, said: *program.Said) !Value {
         const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
         if (std.mem.eql(u8, op, "claim")) return rt.claim(a, principal.?, row, said);
-        if (std.mem.eql(u8, op, "reject")) return rejectDone(a, payload);
         return rt.kernelOpDone(a, op, body, said);
     }
 
@@ -1885,18 +1674,6 @@ pub const Runtime = struct {
         var m = cbor.MapBuilder.init(a);
         try m.put("done", done);
         return .{ .status = 200, .type = "application/cbor", .body = try cbor.encode(a, m.value()) };
-    }
-
-    /// A rejection's answer, {txid, reason} (its body, checked in the admitting call).
-    fn rejectDone(a: std.mem.Allocator, payload: Value) !Value {
-        const b = switch (try rejectBody(a, payload)) {
-            .bad => return error.Cbor,
-            .ok => |b| b,
-        };
-        var m = cbor.MapBuilder.init(a);
-        try m.put("txid", cbor.string(b.txid_hex));
-        try m.put("reason", cbor.string(b.reason));
-        return m.value();
     }
 
     /// A kernel operation's body: the payload's body, dag-cbor (empty: {}); null when it is not.
@@ -2293,7 +2070,7 @@ pub const Runtime = struct {
     /// request and door) — (the first step, `kernel.genesis`, is firstStep's). It lists what it states
     /// in its `said` (program.Said, as an app step does) and reads it first; it writes nothing
     /// directly (blocks only):
-    ///   kernel.<op>      a kernel command's (objects, head, route, grant, claim, reject, fuel):
+    ///   kernel.<op>      a kernel command's (objects, head, route, grant, claim, fuel):
     ///                    kernelOpState, then kernelOp — ends done with its answer, {status, type,
     ///                    body}, or with the refusal the state decided (nothing stated);
     ///   kernel.sign      a signing thread's one step (signStep): the wallet asked — ends done with
@@ -3727,13 +3504,14 @@ pub const Runtime = struct {
     /// The `stateId` import (runtime stage B, objects, R3): the fact `name` (under the stating app's
     /// name, as `state`'s) whose content is the one `id` names — listed as {name, value: id}: nothing
     /// put, nothing hashed again. The ID is taken only when it was handed into this step (what its
-    /// thread was started on, a `facts` row's id, what the step itself stated:
-    /// StepState.handed); any other is refused, naming it.
+    /// thread was started on, a `facts` row's id, what the step itself stated, the ids a typed
+    /// arrival's type resolved: StepState.handed) or when it is a ZERO HASH (program.isZeroId:
+    /// nothing is there; X7); any other is refused, naming it.
     fn hStateId(imp: *program.Imports, name: []const u8, id: []const u8) program.Err!void {
         const st = stepOf(imp);
         const a = st.a;
         try factName(st, imp, "stateId", name);
-        if (!st.handed.contains(id)) return imp.failFmt("stateId: the ID {s} was not handed to this step (an ID is taken when this step was handed it: its thread's opening arrival, a `facts` row's id, what it stated)", .{fmtCid(a, id)});
+        if (!st.handed.contains(id) and !program.isZeroId(id)) return imp.failFmt("stateId: the ID {s} was not handed to this step (an ID is taken when this step was handed it: its thread's opening arrival, a `facts` row's id, what it stated)", .{fmtCid(a, id)});
         _ = try st.said.list(try a.dupe(u8, name), try a.dupe(u8, id));
     }
 
@@ -3797,30 +3575,44 @@ pub const Runtime = struct {
         _ = try listContent(st, imp, f.name, f.record);
     }
 
-    /// What one BEEF handed to the chain came to (chainOne): passed (its subject), refused (the
-    /// chain's word), or the host's fault.
-    const Submitted = union(enum) { pass: Follow, refused: Refusal, fault: []const u8 };
+    /// What one submission handed to the chain came to (chainOne): passed (the chain's pass as it is,
+    /// and for a BEEF its subject's txid, display order), refused (the chain's word), or the host's
+    /// fault.
+    const Submitted = union(enum) { pass: struct { pass: Value, beef: ?[]const u8 }, refused: Refusal, fault: []const u8 };
 
-    /// One BEEF to the chain's one host function, exactly as kernel.beef hands its body (chainSubmit):
-    /// the pass read as kernel.beef reads it (passTx); a pass that is not one is the host's fault.
-    fn chainOne(rt: *Runtime, a: std.mem.Allocator, object: []const u8) !Submitted {
-        var req = cbor.MapBuilder.init(a);
-        // The program's BEEF object, as its dag-cbor; bytes that are not dag-cbor are handed as they
-        // are, which is no BEEF object: the chain's own refusal (400 ERR_BEEF).
-        try req.put("beef", cbor.decode(a, object) catch Value{ .bytes = object });
-        return switch (try rt.chainSubmit(a, req.value())) {
+    /// One submission to the chain's one host function (chainSubmit), as the program handed it: its
+    /// dag-cbor `{beef: <the BEEF object>}`, `{proof: {txid, bump}}` or `{header: bytes(80)}` handed
+    /// as it is. Anything else — bytes that are not dag-cbor, a value that is not one of the three —
+    /// is handed as `{beef: <it>}`, which is no BEEF object: the chain's own refusal (400 ERR_BEEF). A
+    /// BEEF's pass that names no subject is the host's fault.
+    fn chainOne(rt: *Runtime, a: std.mem.Allocator, input: []const u8) !Submitted {
+        const v = cbor.decode(a, input) catch Value{ .bytes = input };
+        const tagged = v == .map and v.map.len == 1 and (std.mem.eql(u8, v.map[0].key, "beef") or
+            std.mem.eql(u8, v.map[0].key, "proof") or std.mem.eql(u8, v.map[0].key, "header"));
+        const req: Value = if (tagged) v else blk: {
+            var m = cbor.MapBuilder.init(a);
+            try m.put("beef", v);
+            break :blk m.value();
+        };
+        const is_beef = std.mem.eql(u8, req.map[0].key, "beef");
+        return switch (try rt.chainSubmit(a, req)) {
             .fault => |t| .{ .fault = t },
             .refused => |x| .{ .refused = x },
-            .pass => |p| if (try passTx(a, p)) |f| .{ .pass = f } else .{ .fault = "BadAnswer" },
+            .pass => |p| if (!is_beef)
+                .{ .pass = .{ .pass = p, .beef = null } }
+            else if (try passTxid(a, p)) |t|
+                .{ .pass = .{ .pass = p, .beef = t } }
+            else
+                .{ .fault = "BadAnswer" },
         };
     }
 
-    /// What `submit` hands the program: {pass: {txid, version, status}} | {refused: {status, code?,
-    /// reason}}.
+    /// What `submit` hands the program: {pass: <the chain's pass: a BEEF's {txid}, a proof's {txid,
+    /// height}, a header's {height}>} | {refused: {status, code?, reason}}.
     fn submittedBytes(a: std.mem.Allocator, r: Submitted) ![]const u8 {
         var m = cbor.MapBuilder.init(a);
         switch (r) {
-            .pass => |f| try m.put("pass", try followValue(a, f)),
+            .pass => |x| try m.put("pass", x.pass),
             .refused => |x| {
                 var e = cbor.MapBuilder.init(a);
                 try e.put("status", cbor.int(x.status));
@@ -3833,16 +3625,15 @@ pub const Runtime = struct {
         return cbor.encode(a, m.value());
     }
 
-    /// THE `submit` IMPORT in a step (plan-ka-chain 8): a BEEF OBJECT (its dag-cbor; the BEEF type's
-    /// object, as a BEEF row hands it) handed to the chain through its one host function, the same
-    /// tool and the same input as a route's kernel.beef (chainOne). The calling app
-    /// (the program running now: an in-VM callee's own) holds the kernel service `chain` (the rule
-    /// kernel.beef asks of its row's app). Passed: the step follows the transaction
-    /// (followStatement), and what the chain would record — its half, worked out over the step's
-    /// earlier calls' (the host's pending read) — rides the step's write, or is dropped with the step
-    /// when it fails (step). Refused: the chain's word, handed as it is; nothing kept. A fault is the
-    /// host's: the step does not end, nothing is written (error.ChainFault, M-17). Any number per step.
-    fn hSubmit(imp: *program.Imports, object: []const u8) program.Err![]const u8 {
+    /// THE `submit` IMPORT in a step (plan-ka-chain 8; X5): a submission — a BEEF object, a proof or a
+    /// header (chainOne) — handed to the chain through its one host function. The calling app (the
+    /// program running now: an in-VM callee's own) holds the kernel service `chain` (the chain app).
+    /// Passed: what the chain would record — its half, worked out over the step's earlier calls' (the
+    /// host's pending read) — rides the step's write, or is dropped with the step when it fails
+    /// (step); the step states nothing for it (what the app follows it states itself). Refused: the
+    /// chain's word, handed as it is; nothing kept. A fault is the host's: the step does not end,
+    /// nothing is written (error.ChainFault, M-17). Any number per step.
+    fn hSubmit(imp: *program.Imports, input: []const u8) program.Err![]const u8 {
         const st = stepOf(imp);
         const a = st.a;
         const app = (try callingApp(st, imp)) orelse return imp.failWith("submit: the calling program is not installed (an app's program), so it submits nothing");
@@ -3852,20 +3643,13 @@ pub const Runtime = struct {
         };
         if (!holds) return imp.failFmt("submit: the calling app ({s}) does not hold the chain service", .{app});
         st.rt.chain_called = true;
-        const r = st.rt.chainOne(a, object) catch |err| switch (err) {
+        const r = st.rt.chainOne(a, input) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return imp.failWith("store error"),
         };
-        switch (r) {
-            .fault => |t| {
-                st.chain_fault = t;
-                return imp.failFmt("submit: the chain: {s}", .{t});
-            },
-            .refused => {},
-            .pass => |f| st.rt.followStatement(a, &st.said, try followValue(a, f)) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return imp.failWith("store error"),
-            },
+        if (r == .fault) {
+            st.chain_fault = r.fault;
+            return imp.failFmt("submit: the chain: {s}", .{r.fault});
         }
         return submittedBytes(a, r) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -4240,11 +4024,12 @@ pub const Runtime = struct {
         return imp.failWith("srv: not in a check or a read (a service request is made by a step)");
     }
     /// The `submit` import in a call (plan-ka-chain 8). In a check (and its in-VM callees): as a
-    /// step's (hSubmit), its half riding the admitting step's write, its pass
-    /// followed by that step (its `follow`); a fault is the admitting call's 500 ERR_CHECK whatever the check
-    /// answers (runCheck). In a read row or a plain call: the rule of every writing import in a call
-    /// (M-16) — it writes nothing, so a submit has no write to ride.
-    fn cSubmit(imp: *program.Imports, object: []const u8) program.Err![]const u8 {
+    /// step's (hSubmit), its half riding the admitting step's write; a BEEF's pass is followed by that
+    /// step under the submitting app (its `follow`: followStatement, the request's body typed with the
+    /// row's type — a row naming no type: runCheck's 500 ERR_CHECK); a fault is the admitting call's
+    /// 500 ERR_CHECK whatever the check answers (runCheck). In a read row or a plain call: the rule of
+    /// every writing import in a call (M-16) — it writes nothing, so a submit has no write to ride.
+    fn cSubmit(imp: *program.Imports, input: []const u8) program.Err![]const u8 {
         const cs = callOf(imp);
         if (!cs.check) return readOnly(imp, "submit");
         const a = cs.a;
@@ -4256,7 +4041,7 @@ pub const Runtime = struct {
             else => return imp.failWith("store error"),
         };
         if (!holds) return imp.failFmt("submit: the calling app ({s}) does not hold the chain service", .{app});
-        const r = cs.rt.chainOne(a, object) catch |err| switch (err) {
+        const r = cs.rt.chainOne(a, input) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return imp.failWith("store error"),
         };
@@ -4266,7 +4051,7 @@ pub const Runtime = struct {
                 return imp.failFmt("submit: the chain: {s}", .{t});
             },
             .refused => {},
-            .pass => |f| try cs.follows.append(a, f),
+            .pass => |x| if (x.beef) |t| try cs.follows.append(a, .{ .app = app, .txid = t }),
         }
         return submittedBytes(a, r) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,

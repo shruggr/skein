@@ -17,23 +17,34 @@ import (
 // The verified chain, held in memory while the host runs (HANDOFF-2026-11-30 item 162 step 2; plan-
 // chain-module.md section 1 point 2: the running chain knows the chain without reading disk). Loaded
 // from the store at start (load); every header write is written to the store first and only then
-// applied here (Service.headerWrite), so memory never runs ahead of the store. The module's `header`
-// and `tip` reads are answered from here, each with its fact's version and record CID (a reliance
-// names them).
+// applied here (Service.headerWrite), so memory never runs ahead of the store. The module's `header`,
+// `height` and `tip` reads are answered from here, each with its fact's version and value CID (a
+// reliance names them); so are its `latest` reads of the by-hash and by-root header facts
+// (chain/header/hash/<hash>, chain/header/root/<root>: every one the chain holds, on our best chain or
+// not — only the header method writes them).
 
 // held: one height's header fact as memory holds it.
 type held struct {
 	hash, root chainhash.Hash
 	time, bits uint32
-	header     bool   // false: a "no header" fact ({height}: above the tip of a heavier, shorter branch)
-	version    uint64 // the version of chain/header/<height> in the store
-	cid        []byte // that version's record CID
+	header     bool   // false: the zero hash (above the tip of a heavier, shorter branch)
+	version    uint64 // the version of chain/header/height/<height> in the store
+	cid        []byte // that version's value: the header block's CID, or the zero hash
 }
 
-// memory: every height that has a header fact (0 … the highest), and the tip.
+// named: the latest version of a by-hash or by-root header fact and its value's CID.
+type named struct {
+	version uint64
+	cid     []byte
+}
+
+// memory: every height that has a header fact (0 … the highest), the heights of our best chain's
+// headers by hash, every by-hash and by-root header fact, and the tip.
 type memory struct {
 	mu    sync.RWMutex
 	hs    []held
+	by    map[chainhash.Hash]uint32
+	named map[string]named // chain/header/hash/… and chain/header/root/…: the latest of each
 	tip   uint32
 	tipH  chainhash.Hash
 	tipV  uint64 // the version of chain/tip
@@ -57,6 +68,36 @@ func (m *memory) at(height uint32) (held, bool) {
 	return m.hs[height], true
 }
 
+// heightOf: the height of a header our best chain has (ok false: none).
+func (m *memory) heightOf(hash chainhash.Hash) (uint32, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	h, ok := m.by[hash]
+	return h, ok
+}
+
+// namedFact: the latest of a by-hash or by-root header fact (ok false: not such a name; found false:
+// no such fact).
+func (m *memory) namedFact(name string) (n named, ok, found bool) {
+	if !strings.HasPrefix(name, HashPrefix) && !strings.HasPrefix(name, RootPrefix) {
+		return named{}, false, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n, found = m.named[name]
+	return n, true, found
+}
+
+// index: the heights by hash, from hs. With mu held for writing.
+func (m *memory) index() {
+	m.by = make(map[chainhash.Hash]uint32, len(m.hs))
+	for h, x := range m.hs {
+		if x.header {
+			m.by[x.hash] = uint32(h)
+		}
+	}
+}
+
 // tipNow: the tip, its fact's version and record CID (version 0: no chain yet).
 func (m *memory) tipNow() (Tip, uint64, []byte) {
 	m.mu.RLock()
@@ -78,6 +119,13 @@ func (m *memory) apply(a *headersAnswer) {
 			m.tipV, m.tipC = w.base+1, w.cid.Bytes()
 			continue
 		}
+		if strings.HasPrefix(w.name, HashPrefix) || strings.HasPrefix(w.name, RootPrefix) {
+			if m.named == nil {
+				m.named = map[string]named{}
+			}
+			m.named[w.name] = named{w.base + 1, w.cid.Bytes()}
+			continue
+		}
 		height, ok := headerHeight(w.name)
 		if !ok {
 			continue
@@ -86,8 +134,17 @@ func (m *memory) apply(a *headersAnswer) {
 			m.hs = append(m.hs, held{})
 		}
 		e := held{version: w.base + 1, cid: w.cid.Bytes()}
-		if h, ok := taken[height]; ok {
+		if h, ok := taken[height]; ok && !IsZero(w.cid) {
 			e.hash, e.root, e.time, e.bits, e.header = h.hash, h.root, h.time, h.bits, true
+		}
+		if old := m.hs[height]; old.header && m.by[old.hash] == height {
+			delete(m.by, old.hash)
+		}
+		if e.header {
+			if m.by == nil {
+				m.by = map[chainhash.Hash]uint32{}
+			}
+			m.by[e.hash] = height
 		}
 		m.hs[height] = e
 	}
@@ -97,7 +154,7 @@ func (m *memory) apply(a *headersAnswer) {
 
 // headerHeight: the height a header fact's name names.
 func headerHeight(name string) (uint32, bool) {
-	rest, ok := strings.CutPrefix(name, HeaderPrefix)
+	rest, ok := strings.CutPrefix(name, HeightPrefix)
 	if !ok || len(rest) != 10 {
 		return 0, false
 	}
@@ -105,21 +162,21 @@ func headerHeight(name string) (uint32, bool) {
 	return uint32(h), err == nil
 }
 
-// load: the chain the store holds, walked down from its tip: each header fact's record read (the
-// module wrote it: {height, hash, header: <bitcoin-block CID>, root: <the root node's CID>}), its
-// header block by that link, the block's hash computed again and its merkle root the root linked,
-// linked to block 0; each fact above the tip a "no header" record ({height} alone). nil: no chain yet.
+// load: the chain the store holds, walked down from its tip: the tip record ({height, hash}), each
+// height fact's value the header block's CID (bitcoin-block, under the hash our chain links to), the
+// block held and its hash computed again, linked to block 0; each fact above the tip the zero hash;
+// then the latest of every by-hash and by-root header fact. nil: no chain yet.
 func load(st store.Engine) (*memory, error) {
 	v, err := st.ChainView()
 	if err != nil {
 		return nil, err
 	}
 	defer v.Close()
-	tr, _, err := latestOf(v, TipName)
+	tr, err := latestOf(v, TipName)
 	if err != nil {
 		return nil, err
 	}
-	p := store.FactPrefix(HeaderPrefix, false)
+	p := store.FactPrefix(HeightPrefix, false)
 	rows, err := v.Keys(p, succ(p), 0, false)
 	if err != nil {
 		return nil, err
@@ -163,7 +220,7 @@ func load(st store.Engine) (*memory, error) {
 		if facts[h].ver == 0 {
 			return nil, fmt.Errorf("%w: no header fact at %d, below the tip", ErrBadArea, h)
 		}
-		r, _, err := readRecord(v, HeaderName(uint32(h)), facts[h].ver, facts[h].val)
+		r, err := readRecord(v, HeightName(uint32(h)), facts[h].ver, facts[h].val)
 		if err != nil {
 			return nil, err
 		}
@@ -181,36 +238,39 @@ func load(st store.Engine) (*memory, error) {
 		if facts[h].ver == 0 {
 			return nil, fmt.Errorf("%w: no header fact at %d, below the highest", ErrBadArea, h)
 		}
-		r, _, err := readRecord(v, HeaderName(uint32(h)), facts[h].ver, facts[h].val)
+		r, err := readRecord(v, HeightName(uint32(h)), facts[h].ver, facts[h].val)
 		if err != nil {
 			return nil, err
 		}
-		if n, ok := r.Uint("height"); !ok || n != h || r.Fields["hash"] != nil {
-			return nil, fmt.Errorf("%w: the header fact at %d, above the tip, does not say our chain has no header there", ErrBadArea, h)
+		if !r.CID.Equals(ZeroBlock) {
+			return nil, fmt.Errorf("%w: the header fact at %d, above the tip, is not the zero hash", ErrBadArea, h)
 		}
 		m.hs[h] = held{version: r.Version, cid: r.CID.Bytes()}
+	}
+	m.index()
+	m.named = map[string]named{}
+	for _, prefix := range []string{HashPrefix, RootPrefix} {
+		rs, err := underOf(v, prefix)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range rs {
+			m.named[r.Name] = named{r.Version, r.CID.Bytes()}
+		}
 	}
 	return m, nil
 }
 
-// headerOf: the header a header fact's record names, proven to be the one our chain links to (hash
-// want) and to be what the record says (its height, hash, header link and root link).
+// headerOf: the header a height fact names, proven to be the one our chain links to (hash want): its
+// value that header's block CID, the block held and hashing to it.
 func headerOf(v store.View, r *Record, height uint32, want chainhash.Hash) (*block.Header, error) {
 	bad := func(why string) error {
 		return fmt.Errorf("%w: the header fact at %d: %s", ErrBadArea, height, why)
 	}
-	if n, ok := r.Uint("height"); !ok || n != uint64(height) {
-		return nil, bad("not its height")
-	}
-	if r.Text("hash") != want.String() {
+	if !r.CID.Equals(HeaderCID(want)) {
 		return nil, bad("not the header our chain links to")
 	}
-	hl, ok1 := r.Link("header")
-	rl, ok2 := r.Link("root")
-	if !ok1 || !ok2 || !hl.Equals(HeaderCID(want)) {
-		return nil, bad("its links")
-	}
-	raw, ok, err := v.Get(hl.Bytes())
+	raw, ok, err := v.Get(r.CID.Bytes())
 	if err != nil {
 		return nil, err
 	}
@@ -218,7 +278,7 @@ func headerOf(v store.View, r *Record, height uint32, want chainhash.Hash) (*blo
 		return nil, bad("its header block is not held")
 	}
 	hd, err := block.NewHeaderFromBytes(raw)
-	if err != nil || hd.Hash() != want || !rl.Equals(NodeCID(hd.MerkleRoot)) {
+	if err != nil || hd.Hash() != want {
 		return nil, bad("its header block is not the header named")
 	}
 	return hd, nil
@@ -234,7 +294,7 @@ func (m *memory) reload(st store.Engine) error {
 		return fmt.Errorf("%w: the store holds no chain", ErrNoChain)
 	}
 	m.mu.Lock()
-	m.hs, m.tip, m.tipH, m.tipV, m.tipC, m.stale = x.hs, x.tip, x.tipH, x.tipV, x.tipC, false
+	m.hs, m.by, m.named, m.tip, m.tipH, m.tipV, m.tipC, m.stale = x.hs, x.by, x.named, x.tip, x.tipH, x.tipV, x.tipC, false
 	m.mu.Unlock()
 	return nil
 }
@@ -243,8 +303,14 @@ func (m *memory) reload(st store.Engine) error {
 func (m *memory) equal(x *memory) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if len(m.hs) != len(x.hs) || m.tip != x.tip || m.tipH != x.tipH || m.tipV != x.tipV || !bytes.Equal(m.tipC, x.tipC) {
+	if len(m.hs) != len(x.hs) || len(m.by) != len(x.by) || len(m.named) != len(x.named) || m.tip != x.tip || m.tipH != x.tipH || m.tipV != x.tipV || !bytes.Equal(m.tipC, x.tipC) {
 		return false
+	}
+	for k, a := range m.named {
+		b, ok := x.named[k]
+		if !ok || a.version != b.version || !bytes.Equal(a.cid, b.cid) {
+			return false
+		}
 	}
 	for i := range m.hs {
 		a, b := m.hs[i], x.hs[i]

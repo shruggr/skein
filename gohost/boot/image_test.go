@@ -16,10 +16,10 @@ import (
 
 // plan-ka-stage5 7.2-8 (C-2, worked case 2.4): the boot writes only what the image builder's plan
 // names. The image (a temp folder through Maker.Make) holds a file under node_modules/ — the walk
-// hands its blob to the kernel with the others, the install rules drop it — and installs
-// ../txstatus, an entry outside the image. So:
-//   - the first {image} answers 200 {need: ["../txstatus"]} and writes nothing (the call made here as
-//     the Maker makes it, before the Make); the Maker walks the entry and calls again; that call
+// hands its blob to the kernel with the others, the install rules drop it — and installs ../chain
+// and ../txstatus, entries outside the image. So:
+//   - the first {image} answers 200 {need: ["../chain", "../txstatus"]} and writes nothing (the call
+//     made here as the Maker makes it, before the Make); the Maker walks the entries and calls again; that call
 //     writes the instance: exactly ONE write for the whole Make (a batch commit of the set), three
 //     writers of it in the Make (Made's and the two {image} jobs);
 //   - after it the ignored file's blob is not in the store, every blob the kept files name is, and
@@ -63,7 +63,11 @@ func TestBootWritesOnlyThePlan(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			input["apps"] = map[string]any{"../txstatus": app}
+			chainApp, err := src.walk(im, im.entry("../chain"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			input["apps"] = map[string]any{"../chain": chainApp, "../txstatus": app}
 			given, made, err := src.given(input)
 			if err != nil {
 				t.Fatal(err)
@@ -75,7 +79,7 @@ func TestBootWritesOnlyThePlan(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if need, err := needOf(out.Response); out.Wrote || err != nil || len(need) != 1 || need[0] != "../txstatus" {
+			if need, err := needOf(out.Response); out.Wrote || err != nil || len(need) != 2 || need[0] != "../chain" || need[1] != "../txstatus" {
 				t.Fatalf("the first {image}: %+v (response %+v): need %v %v", out, out.Response, need, err)
 			}
 			if s.count(s.commits, tsHandle) != 0 || s.count(s.puts, tsHandle) != 0 || s.Low() != low {
@@ -87,7 +91,7 @@ func TestBootWritesOnlyThePlan(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.Join(in.Apps, ",") != "kernel,txstatus" {
+			if strings.Join(in.Apps, ",") != "chain,kernel,txstatus" {
 				t.Fatalf("%+v", in)
 			}
 			if n := s.count(s.commits, tsHandle); n != 1 {

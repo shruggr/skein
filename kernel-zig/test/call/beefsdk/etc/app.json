@@ -5,7 +5,6 @@
   "programs": {
     "beefsdk": "bin/beefsdk.wasm"
   },
-  "services": ["chain"],
   "types": ["beef"],
   "requires": [],
   "roles": {},
@@ -14,10 +13,10 @@
       "kind": "request",
       "path": "/beefsdk/take",
       "role": "anyone",
-      "type": "bafkreiadfs65iux2vamfid2zp5xorhfw3pshpot3pupl3uejkqqc4wueoa",
-      "checks": ["kernel.beef", "beefsdk.sees"],
+      "type": "bafkreif5ijgiv4vkhr37pl6qx3e67vljxzwou5b3bfeatpsslrcrqapg4y",
+      "checks": ["chain.beef", "beefsdk.sees"],
       "handler": "beefsdk.take"
     }
   ],
-  "description": "A kernel.beef row of the BEEF type (bin/beef.wasm, the SDK's) whose check and handler are written with the SDK: the check after kernel.beef and the handler are handed the BEEF object as the request's body and its pointer record as ids, read it with the SDK's chain package (chain.record.Object: the wire bytes back, the subject), and the handler reads kernel.beef's pass with sk.Passed.of."
+  "description": "A row of the BEEF type (bin/beef.wasm, the SDK's) naming the chain app's check chain.beef, whose own check and handler are written with the SDK: the check after chain.beef and the handler are handed the BEEF object as the request's body and what its type resolved as ids, read it with the SDK's chain package (chain.record.Object: the wire bytes back, the subject), and the handler reads chain.beef's pass with sk.Passed.of."
 }

@@ -264,6 +264,43 @@ func factAt(kv KV) (FactAt, error) {
 	return FactAt{Name: name, Tick: tick, I: i, Record: c}, nil
 }
 
+// FactCID: the CID a save's fact version names (its value): f.Record when the save was reported,
+// else read from its fact key in the set's (or the chain area's) view.
+func FactCID(e Engine, f Fact) (cid.Cid, error) {
+	if f.Record.Defined() {
+		return f.Record, nil
+	}
+	var (
+		v   View
+		err error
+	)
+	if f.Chain {
+		v, err = e.ChainView()
+	} else {
+		v, err = e.View(f.Source)
+	}
+	if err != nil {
+		return cid.Undef, err
+	}
+	defer v.Close()
+	val, ok, err := v.Key(append(FactPrefix(f.Name, true), f.Version...))
+	if err != nil {
+		return cid.Undef, err
+	}
+	if !ok {
+		return cid.Undef, fmt.Errorf("store: the fact %s of %s: the version is not held", f.Name, f.Source)
+	}
+	x, err := dagcbor.Decode(val)
+	if err != nil {
+		return cid.Undef, err
+	}
+	c, ok := x.(cid.Cid)
+	if !ok {
+		return cid.Undef, fmt.Errorf("store: the fact %s of %s links no record", f.Name, f.Source)
+	}
+	return c, nil
+}
+
 // Latest: the newest version of the fact name; false: none.
 func Latest(s Store, name string) (FactAt, bool, error) {
 	kvs, err := s.Keys(FactPrefix(name, true), append(FactPrefix(name, false), 1), 1, true)

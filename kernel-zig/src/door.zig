@@ -2,9 +2,9 @@
 // scheme (`verify`: brc104, signed); and the brc104 answer's signature part (`answerSignature`,
 // plan-ka-brc104: made by the host's signer, the kernel's call `brc104.sign`, while a handled
 // thread's ending step is built; no other answer is signed). The admitting call
-// verifies it, then matches the row, gates it and runs the row's checks (scheduler.zig). The BEEF check
-// (`kernel.beef`) and the rejection (`kernel.reject`) go to the chain's one host function
-// (scheduler.zig chainSubmit: the SDK's chain module, run by the host); none of them is here.
+// verifies it, then matches the row, gates it and runs the row's checks (scheduler.zig). A submission
+// to the chain goes to the chain's one host function (scheduler.zig chainSubmit: the SDK's chain
+// module, run by the host); it is not here.
 const std = @import("std");
 const cbor = @import("cbor");
 const authfetch = @import("authfetch.zig");

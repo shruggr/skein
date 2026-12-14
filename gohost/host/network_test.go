@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+
 	"github.com/shruggr/skein/gohost/chain"
 )
 
@@ -21,11 +23,19 @@ func startStop(t *testing.T, c Config) (network, block0 string, tip chain.Tip, e
 		return "", "", tip, err
 	}
 	network = h.Network()
-	r, err := h.Chain().Latest(chain.HeaderName(0))
+	r, err := h.Chain().Latest(chain.HeightName(0))
 	if err != nil || r == nil {
 		t.Fatalf("block 0's fact: %v %v", r, err)
 	}
-	block0, _ = r.Fields["hash"].(string)
+	raw, err := h.Chain().HeaderAt(0)
+	if err != nil || len(raw) != 80 {
+		t.Fatalf("block 0's header: %x %v", raw, err)
+	}
+	hash := chainhash.DoubleHashH(raw)
+	if r.CID != chain.HeaderCID(hash) {
+		t.Fatalf("block 0's fact %s, its header %s", r.CID, hash)
+	}
+	block0 = hash.String()
 	tip = h.Chain().Tip()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -85,7 +95,7 @@ func TestNetworkHome(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer h.Stop(context.Background())
-			for _, name := range []string{chain.HeaderName(0), chain.TipName} {
+			for _, name := range []string{chain.HeightName(0), chain.TipName} {
 				if vs, err := h.Chain().Versions(name); err != nil || len(vs) != 1 {
 					t.Fatalf("%s: %d versions %v", name, len(vs), err)
 				}

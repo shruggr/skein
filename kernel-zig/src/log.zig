@@ -9,16 +9,13 @@
 //            or a re-verification:
 //            {principal?: bytes(33), scheme?: text, base?: uint, row: <link to the matched row's
 //            block, the block its `kernel/route/…` statement links>, checks: [<names that ran>],
-//            passed: [<what each check passed on>], blocks?: [<cids the checks stored>], tx?: {beef:
-//            <cid>, txid: bytes(32), version, status}, read?: <link to {source, name, version:
-//            bytes, cid}>, relied?: [{source, name, version: bytes, cid}], received?: <cid>,
-//            unique?: <cid>}. `unique`: a signed request's replay key, the CID of what its signature
-//            covers (door.zig replayKey). `blocks`: every block written for the arrival. `tx`: what
-//            `kernel.beef` proved — the BEEF's pointer record (dag-cbor, among `blocks` with the
-//            transactions and merkle nodes it was taken apart into; no raw block), its subject's
-//            txid, and the subject's status after the chain's half (the version of its
-//            `chain/tx/<txid>` and the word: the follow fact's first content); the admitting step's
-//            write carried the chain's half and landed with it. `read`: a ping's — the version after
+//            passed: [<what each check passed on>], blocks?: [<cids the checks stored>], type?:
+//            <cid>, read?: <link to {source, name, version: bytes, cid}>, relied?: [{source, name,
+//            version: bytes, cid}], received?: <cid>, unique?: <cid>}. `unique`: a signed request's
+//            replay key, the CID of what its signature covers (door.zig replayKey). `blocks`: every
+//            block written for the arrival. `type`: the type the request's body was mapped by. A
+//            check's `submit` that passed a BEEF: the admitting step's write carried the chain's half
+//            and states the follow fact `<app>/tx/<txid hex>`. `read`: a ping's — the version after
 //            the one taken. `relied`: the fact rows a check read of another source (the chain's own
 //            reliances are its half's conditions, not named here). `base` (a request's; absent when
 //            0): the bytes of the signed `path` before the route — the host names it with the
@@ -268,8 +265,7 @@ pub fn compilerOf(v: Value) ?[]const u8 {
 /// `kernel/fuel`, in this order) from the image record, each read where the image record was:
 ///   `kernel/identity` → {key: bytes(33)}: the instance's identity key (the door's verify, a signing
 ///                       thread's answer, a step's and a call's `self.identity`);
-///   `kernel/handle`   → {handle: text}: its handle (a step's and a call's `self.handle`; only the
-///                       chain instance records a rejection);
+///   `kernel/handle`   → {handle: text}: its handle (a step's and a call's `self.handle`);
 ///   `kernel/defaults` → the image's `defaults` map as it is, stated only when the image has one (a
 ///                       step's and a call's fuel limit; a call's `defaults`).
 /// Separate facts, as all config is; nothing restates them.
@@ -331,19 +327,6 @@ fn hexOf(a: std.mem.Allocator, b: []const u8) ![]u8 {
 
 /// Design 2e: the facts of admitted entries: `kernel/request/<the route's address>`.
 pub const REQUEST_FACTS = "kernel/request/";
-
-/// Kernel-app section 6: an instance's follow facts, `kernel/chain/tx/<txid hex>` — the chain is part
-/// of the host interface, not a service by name, so the fact is not a service request (not under
-/// `kernel/srv/`); only the kernel states it (the step that carries the chain's half, and the
-/// chain's status handler). The host finds the instances following a transaction by its name
-/// (the store's name keys).
-pub const CHAIN_TX_FACTS = "kernel/chain/tx/";
-
-/// The follow fact of a transaction: `kernel/chain/tx/<txid hex>`, the hex in display order (as the
-/// chain's own `chain/tx/<txid hex>` names it).
-pub fn chainTxFactName(a: std.mem.Allocator, txid_hex: []const u8) ![]u8 {
-    return std.mem.concat(a, u8, &.{ CHAIN_TX_FACTS, txid_hex });
-}
 
 /// Design 2e: an admitted arrival is a fact named by its route's address — a request or read row's
 /// `path`, an event row's `name` (dispatch.zig Row.key) — after `kernel/request/`, one leading `/`
@@ -426,9 +409,9 @@ test "plan-host-events 9: a service request's fact — kernel/srv/<service>/<pat
     const a = arena.allocator();
     var r = cbor.MapBuilder.init(a);
     try r.put("route", cbor.string("txstatus/status"));
-    const f = (try srvFact(a, "sub", "chain/chain/tx/ab", "txstatus", r.value())).ok;
-    try std.testing.expectEqualStrings("kernel/srv/sub/chain/chain/tx/ab", f.name);
-    try std.testing.expectEqualStrings(f.name, try subFactName(a, "chain", "chain/tx/ab"));
+    const f = (try srvFact(a, "sub", "chain/chain/proof/tx/ab", "txstatus", r.value())).ok;
+    try std.testing.expectEqualStrings("kernel/srv/sub/chain/chain/proof/tx/ab", f.name);
+    try std.testing.expectEqualStrings(f.name, try subFactName(a, "chain", "chain/proof/tx/ab"));
     // Runtime stage B (objects): the content {from, request}; the name is not in it.
     try std.testing.expectEqual(@as(usize, 2), f.record.map.len);
     try std.testing.expect(f.record.get("event") == null and f.record.get("kind") == null and f.record.get("app") == null);

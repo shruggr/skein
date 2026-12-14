@@ -39,7 +39,7 @@ func TestCommitsMeasure(t *testing.T) {
 		t.Skip("SKEIN_COMMITS_MEASURE=N (transactions per instance) runs this measurement")
 	}
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		e := newEnv(t, b, opts{disk: true, app: tsApp})
+		e := newEnv(t, b, opts{disk: true, app: tsApp, chain: true})
 		handles := make([]string, measureInstances)
 		for i := range handles {
 			handles[i] = fmt.Sprintf("m%d", i)

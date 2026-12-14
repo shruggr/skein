@@ -4,6 +4,5 @@
   { "kind": "request", "path": "/kernel/route", "role": "root", "handler": "kernel.route" },
   { "kind": "request", "path": "/kernel/grant", "role": "root", "handler": "kernel.grant" },
   { "kind": "request", "path": "/kernel/claim", "role": "user", "handler": "kernel.claim" },
-  { "kind": "request", "path": "/.well-known/auth", "role": "anyone", "handler": "kernel.session" },
-  { "kind": "request", "path": "/kernel/reject", "role": "chain.status", "handler": "kernel.reject" }
+  { "kind": "request", "path": "/.well-known/auth", "role": "anyone", "handler": "kernel.session" }
 ]

@@ -2,37 +2,55 @@ package broadcast
 
 import (
 	"encoding/hex"
+	"errors"
 	"strings"
 	"time"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/tell"
 )
 
-// The queue: one row per transaction the chain made pending and has not settled (mined, rejected or
-// lost), in memory and in the service's own list in host records (tell.List: the txid; written before
-// the save that told it is marked done, removed when it settles). The service is a durable service of
-// the host's tool (plan-host-events.md 5.5): told every save of a `chain/tx/<txid>` fact, it reads the
-// told version's record — pending: a row (and a send); mined, rejected or lost: the row settled and
-// its waits released. A start reads the list, then the tool tells the saves since the service's
-// progress: no start reads every transaction the chain holds. A repeat finds the row there (keyed by
-// txid). Rows are kept in the order told: inside one save the chain writes parents first (the save's
-// entries keep put order, plan 6e); across saves no order is promised.
+// The queue: one row per transaction an instance follows that the chain holds unproven, and each
+// unproven ancestor of it the chain holds, in memory and in the service's own list in host records
+// (tell.List: the txid; written before the save that told it is marked done, removed when it
+// settles). The service is a durable service of the host's tool (plan-host-events.md 5.5): told every
+// save of an instance's follow fact `chain/tx/<txid>` (store.ChainTxPrefix) whose value is not the
+// zero hash, it walks the transaction and its inputs' transactions the chain holds, parents first —
+// each one the chain holds no proof of gets a row (and a send); told every save of the chain's
+// `chain/proof/tx/<txid>` naming a BUMP record, the row is settled (taken) and its waits released; a
+// rejection settles its row when the `chain` instance's intake answers 200 (intake.go). A start reads
+// the list, then the tool tells the saves since the service's progress: no start reads every
+// transaction the chain holds. A repeat finds the row there (keyed by txid). Rows are kept in the
+// order told, parents first; across saves no order is promised. What is told before Start is kept
+// (not done) and taken at Start.
 
 // Name: the broadcaster's service name (its progress and list in the tool).
 const Name = "broadcast"
 
-// Service: the broadcaster as the host's tool takes it (host.Config.Services): durable, the chain
-// area's `chain/tx/` facts.
+// Service: the broadcaster as the host's tool takes it (host.Config.Services): durable, every
+// instance's follow facts and the chain area's proof facts.
 func (s *Service) Service() tell.Service {
 	return tell.Service{Name: Name, Durable: true, Handle: s.told,
-		Patterns: []tell.Pattern{{Chain: true, Prefix: FactPrefix}}}
+		Patterns: []tell.Pattern{{Prefix: store.ChainTxPrefix}, {Chain: true, Prefix: chain.ProofTxPrefix}}}
 }
 
-// told: the tool's handler: every status fact of w taken (take), then w done; a store error tried
-// again after a back-off.
+// told: the tool's handler: before Start, w kept for Start; else every fact of w taken (take), then
+// w done; a store error tried again after a back-off.
 func (s *Service) told(w *tell.Work) {
+	s.mu.Lock()
+	if s.h == nil && !s.closed {
+		s.early = append(s.early, w)
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	s.takeDone(w)
+}
+
+func (s *Service) takeDone(w *tell.Work) {
 	for failures := 0; ; failures++ {
 		err := s.take(w)
 		if err == nil {
@@ -42,47 +60,60 @@ func (s *Service) told(w *tell.Work) {
 		if s.ctx.Err() != nil {
 			return
 		}
-		s.log.Warn("broadcast: a chain save not taken; again later", "save", w.Number, "error", err)
+		s.log.Warn("broadcast: a save not taken; again later", "save", w.Number, "error", err)
 		if tell.Pause(s.ctx, failures) != nil {
 			return
 		}
 	}
 }
 
-// take: each status fact of w in order: its told version's record read; pending → its row (stored,
-// then in memory); mined, rejected or lost → its row settled (removed, its waits released).
+// take: each fact of w in order: a follow fact not zero → the rows of its transaction and its
+// unproven ancestors (stored, then in memory); a proof fact naming a BUMP record → its row settled
+// (removed, its waits released).
 func (s *Service) take(w *tell.Work) error {
 	sent, settled := false, false
+	st := s.h.Store()
 	for _, f := range w.Facts {
-		t, ok := strings.CutPrefix(f.Name, FactPrefix)
+		prefix := store.ChainTxPrefix
+		if f.Chain {
+			prefix = chain.ProofTxPrefix
+		}
+		t, ok := strings.CutPrefix(f.Name, prefix)
 		if !ok || !validTxid(t) {
 			continue
 		}
-		rec, err := w.Record(f)
+		c, err := store.FactCID(st, f)
 		if err != nil {
 			return err
 		}
-		st, _ := rec["status"].(string)
-		switch st {
-		case "pending":
-			s.mu.Lock()
-			if err := w.List().Put(store.KV{Key: []byte(t)}); err != nil {
-				s.mu.Unlock()
-				return err
-			}
-			s.addLocked(t, time.Now())
-			s.mu.Unlock()
-			sent = true
-		case "mined", "rejected", "lost":
+		if chain.IsZero(c) {
+			continue
+		}
+		if f.Chain {
 			s.mu.Lock()
 			if err := w.List().Delete([]byte(t)); err != nil {
 				s.mu.Unlock()
 				return err
 			}
-			s.releaseLocked(t, outcomeOfRecord(rec))
+			s.releaseLocked(t, Taken{Taken: true})
 			s.dropLocked(t)
 			s.mu.Unlock()
 			settled = true
+			continue
+		}
+		ts, err := s.unproven(t)
+		if err != nil {
+			return err
+		}
+		for _, x := range ts {
+			s.mu.Lock()
+			if err := w.List().Put(store.KV{Key: []byte(x)}); err != nil {
+				s.mu.Unlock()
+				return err
+			}
+			s.addLocked(x, time.Now())
+			s.mu.Unlock()
+			sent = true
 		}
 	}
 	if sent || settled {
@@ -91,8 +122,44 @@ func (s *Service) take(w *tell.Work) error {
 	return nil
 }
 
-// FactPrefix: the chain's status facts, `chain/tx/<txid hex>` (chain.TxName).
-const FactPrefix = chain.App + "/tx/"
+// unproven: txid (display hex) and every ancestor of it the chain holds and holds no proof of,
+// parents first; nothing for a transaction the chain does not hold or holds proven.
+func (s *Service) unproven(txid string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	var walk func(t string) error
+	walk = func(t string) error {
+		if seen[t] {
+			return nil
+		}
+		seen[t] = true
+		id, err := chainhash.NewHashFromHex(t)
+		if err != nil {
+			return err
+		}
+		proven, err := s.h.Chain().Proven(*id)
+		if err != nil || proven {
+			return err
+		}
+		tx, err := s.h.Chain().Tx(s.ctx, *id)
+		if errors.Is(err, chain.ErrUnknown) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		for _, in := range tx.Inputs {
+			if in.SourceTransaction != nil {
+				if err := walk(in.SourceTXID.String()); err != nil {
+					return err
+				}
+			}
+		}
+		out = append(out, t)
+		return nil
+	}
+	return out, walk(txid)
+}
 
 // addLocked: a row in memory (none when there is one). Under s.mu.
 func (s *Service) addLocked(txid string, since time.Time) {

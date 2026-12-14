@@ -239,8 +239,9 @@ func hold(t testing.TB, v *env, h string) func() {
 }
 
 // Submissions through the real overlay: the STEAK; a repeat (the same request: kernel-app stage 1,
-// one thread) gets the same STEAK, is not logged again and not broadcast again; the chain's broadcast reached the recorder; a conflicting spend gets the chain's 409
-// ERR_SPENT; a body that is not a BEEF the gate's
+// one thread) gets the same STEAK, is not logged again and not broadcast again; the chain's broadcast reached the recorder; another spend of the same
+// output, neither proven, lands too (the chain refuses only a spend of an output whose spender is
+// proven), broadcast; a body that is not a BEEF the gate's
 // refusal; a root row unsigned the kernel's 401.
 func TestOverlaySubmit(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
@@ -268,8 +269,13 @@ func TestOverlaySubmit(t *testing.T) {
 		if v.recorded() != 1 {
 			t.Fatalf("the repeat broadcast: %d", v.recorded())
 		}
-		other := tokenOf(t, v, f, 0, 2) // the same output, spent again
-		wantErr(t, v.post("/@ov/overlay/submit", other), 409, "ERR_SPENT")
+		other := tokenOf(t, v, f, 0, 2) // the same output, spent again, neither spend proven
+		if r := v.post("/@ov/overlay/submit", other); r.status != 200 {
+			t.Fatalf("the unproven rival: %s", r)
+		}
+		if v.recorded() != 2 {
+			t.Fatalf("the rival's broadcast: %d", v.recorded())
+		}
 		r = v.post("/@ov/overlay/submit", []byte("not a beef"))
 		if r.status != 422 && r.status != 400 {
 			t.Fatalf("%s", r)
@@ -353,7 +359,7 @@ func TestConcurrent(t *testing.T) {
 			t.Error(e)
 		}
 		for i, tx := range txs {
-			v.wantStatus(names[i%apps], *tx.TxID(), "pending")
+			v.wantStatus(names[i%apps], *tx.TxID(), followed)
 		}
 		if v.recorded() != len(txs) {
 			t.Fatalf("%d broadcasts, want %d", v.recorded(), len(txs))

@@ -13,7 +13,7 @@ import (
 )
 
 // Read: the module's reads (plan-chain-module.md 5.2.0; kernel-zig/src/chain_methods.zig): a dag-cbor
-// request {op, …} → its answer. `header` and `tip` from memory; `latest`, `under` and `get` from the
+// request {op, …} → its answer. `header`, `height` and `tip` from memory; `latest`, `under` and `get` from the
 // one chain view of the module's call (view: opened at its first read, closed when the call
 // returns); `validated` and `verified` the host's validated set (Q-F: only ever a reason to skip
 // running scripts again, never a fact). None of these reads is a Range: the module states what it
@@ -45,6 +45,16 @@ func (s *Service) read(view func() (store.View, error), v []byte, note *store.Pa
 			a["header"] = map[string]any{"hash": x.hash[:], "root": x.root[:], "time": uint64(x.time), "bits": uint64(x.bits)}
 		}
 		return dagcbor.Encode(a)
+	case "height":
+		hash, ok := asHash(m["hash"])
+		if !ok {
+			return nil, errors.New("chain: height: want {hash}")
+		}
+		h, ok := s.mem.heightOf(hash)
+		if !ok {
+			return dagcbor.Encode(nil)
+		}
+		return dagcbor.Encode(uint64(h))
 	case "tip":
 		tp, ver, c := s.mem.tipNow()
 		if ver == 0 {
@@ -53,18 +63,24 @@ func (s *Service) read(view func() (store.View, error), v []byte, note *store.Pa
 		return dagcbor.Encode(map[string]any{"height": uint64(tp.Height), "hash": tp.Hash[:], "version": ver, "cid": mustCID(c)})
 	case "latest":
 		name, _ := m["name"].(string)
+		if n, ok, found := s.mem.namedFact(name); ok {
+			if !found {
+				return dagcbor.Encode(nil)
+			}
+			return dagcbor.Encode(map[string]any{"name": name, "version": n.version, "cid": mustCID(n.cid)})
+		}
 		cv, err := view()
 		if err != nil {
 			return nil, err
 		}
-		r, b, err := latestOf(cv, name)
+		r, err := latestOf(cv, name)
 		if err != nil {
 			return nil, err
 		}
 		if r == nil {
 			return dagcbor.Encode(nil)
 		}
-		return dagcbor.Encode(factValue(fact{r, b}))
+		return dagcbor.Encode(factValue(r))
 	case "under":
 		prefix, _ := m["prefix"].(string)
 		cv, err := view()
@@ -125,8 +141,8 @@ func mustCID(b []byte) cid.Cid {
 	return c
 }
 
-func factValue(f fact) map[string]any {
-	return map[string]any{"name": f.r.Name, "version": f.r.Version, "cid": f.r.CID, "record": f.rec}
+func factValue(r *Record) map[string]any {
+	return map[string]any{"name": r.Name, "version": r.Version, "cid": r.CID}
 }
 
 // recent: a bounded set, the oldest dropped first.

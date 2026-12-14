@@ -20,30 +20,38 @@ import (
 // rerun's `validated`, not the host's shared set (turned off here: chain.KeepValidated 0).
 //
 // The interleaving the test fixes:
-//  1. setup (as TestPartBeforeHeaderNeverLeavesProvenPending, the header first): s mined with g in a
-//     block whose header is NOT taken yet; s's proof held, so g's proof is held under a root not ours
-//     yet. g is a fresh spend: its scripts were never run.
-//  2. Pool.Enter of the submit of g at instance b. The VIEW PASS: chain.check runs g's scripts
-//     (`verified` g: into the arrival's note; the shared set keeps nothing); g's half says pending,
-//     relying on the header at that height being absent. The pass builds a step: one job.
+//  1. setup: s and g held, unproven (BEEFs naming their parent by txid alone, before they were mined:
+//     no proof recorded), then mined together, the header taken. k spends g's output: a fresh spend, its scripts never run;
+//     its BEEF carries g with g's own path (g flagged).
+//  2. Pool.Enter of the submit of k at instance b. The VIEW PASS: chain.check runs k's scripts
+//     (`verified` k: into the arrival's note; the shared set keeps nothing); k's half records k and
+//     proves g by g's path: chain/proof/root/<root>/<g> naming that path's BUMP record (absent when
+//     read). The pass builds a step: one job.
 //  3. The job's write of the pass's step (Writer.Commit): inside its Commit, before the store commits
-//     (the env's save hook, saveOnce), the chain service takes that header (TakeHeaders: the chain
-//     area's own writes; not the pool's queue).
-//  4. The write is refused (its half's condition on the absent header fails). Inside the job the
-//     arrival runs again on the writer with the same bytes and time: chain.check asks `validated` g —
-//     the note says yes, no scripts run — and g's half now says mined; written. Reruns 1.
+//     (the env's save hook, saveOnce), the chain service takes s's proof (OfferProof: the chain area's
+//     own writes; not the pool's queue) — a path of the same block flagging s alone, so another BUMP
+//     record: it covers g (held), so g is recorded and proven under the same root by that record.
+//  4. The write is refused (its half's write of g's root fact finds another record there). Inside the
+//     job the arrival runs again on the writer with the same bytes and time: chain.check asks
+//     `validated` k — the note says yes, no scripts run — and k's half now finds g proven (nothing of
+//     g written); written. Reruns 1.
 func TestRerunSameArrivalSameTimeScriptsOnce(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(2)
 		e.mustCommit("a", beefOf(t, f), f)
 		base := e.c.Height()
 		s, g := e.c.Spend(f, 0, 900, nil), e.c.Spend(f, 1, 900, nil)
-		beefS, beefG := txidOnly(t, s, f), txidOnly(t, g, f) // no proofs in them
-		raw := e.c.MineTogether(s, g)                        // not taken yet
-		e.mustCommit("a", beefS, s)
-		if err := e.s.OfferProof(e.ctx, *s.TxID(), s.MerklePath.Bytes()); err != nil {
-			t.Fatal(err) // s's path names g: g's proof is held under a root not ours yet
-		}
+		e.mustCommit("a", txidOnly(t, s, f), s) // not mined yet: no proofs in them
+		e.mustCommit("a", txidOnly(t, g, f), g)
+		e.headers(base+1, e.c.MineTogether(s, g))
+		e.wantUnproven(s)
+		e.wantUnproven(g)
+		yes := true
+		pathS := transaction.NewMerklePath(base+1, [][]*transaction.PathElement{{
+			{Offset: 0, Hash: s.TxID(), Txid: &yes}, {Offset: 1, Hash: g.TxID()},
+		}}) // the same block, s alone flagged: another BUMP record under the same root
+		k := e.c.Spend(g, 0, 800, nil)
+		beefK := beefOf(t, k) // k, and g with its own path
 		e.boot("b")
 		chain.KeepValidated(e.s, 0) // the shared validated set off: only the note can say yes
 		e.sw.noted()
@@ -53,39 +61,39 @@ func TestRerunSameArrivalSameTimeScriptsOnce(t *testing.T) {
 		e.st.saveOnce("b", func() {
 			v, a, _ := e.sw.noted() // what the view pass asked and reported
 			passVerified, passAsked = append(passVerified, v), append(passAsked, a)
-			if _, err := e.s.TakeHeaders(e.ctx, base+1, [][]byte{raw}); err != nil {
+			if err := e.s.OfferProof(e.ctx, *s.TxID(), pathS.Bytes()); err != nil {
 				t.Error(err)
 				return
 			}
 			took = true
 		})
-		x := submit(beefG)
+		x := submit(beefK)
 		out, err := e.p.Enter(e.ctx, "b", x.a, x.at)
 		e.st.setSave(nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !took {
-			t.Fatal("the header was not taken between the view pass and the job's write")
+			t.Fatal("s's proof was not taken between the view pass and the job's write")
 		}
 		if !out.Wrote || out.Response != nil || out.Reruns != 1 {
 			t.Fatalf("the submit: wrote %v, response %v, %d reruns; want written after 1 rerun", out.Wrote, out.Response, out.Reruns)
 		}
 
-		// The scripts ran once: the pass reported g verified; the rerun asked `validated` g and
-		// reported nothing verified (with the shared set off, a second `verified` g would mean the
+		// The scripts ran once: the pass reported k verified; the rerun asked `validated` k and
+		// reported nothing verified (with the shared set off, a second `verified` k would mean the
 		// scripts ran again).
 		rerunVerified, rerunAsked, _ := e.sw.noted()
-		sameIDs(t, "the view pass's verified", passVerified[0], g)
-		if countOf(passAsked[0], g) != 1 {
-			t.Fatalf("the view pass asked validated %v, want g once", passAsked[0])
+		sameIDs(t, "the view pass's verified", passVerified[0], k)
+		if countOf(passAsked[0], k) != 1 {
+			t.Fatalf("the view pass asked validated %v, want k once", passAsked[0])
 		}
 		sameIDs(t, "the rerun's verified", rerunVerified)
-		if countOf(rerunAsked, g) != 1 {
-			t.Fatalf("the rerun asked validated %v, want g once", rerunAsked)
+		if countOf(rerunAsked, k) != 1 {
+			t.Fatalf("the rerun asked validated %v, want k once", rerunAsked)
 		}
-		if e.s.Validated(*g.TxID()) {
-			t.Fatal("the shared validated set holds g (it was to keep nothing)")
+		if e.s.Validated(*k.TxID()) {
+			t.Fatal("the shared validated set holds k (it was to keep nothing)")
 		}
 
 		// The written admitting step is the rerun's: its kernel part's `at` is the arrival's time (ms)
@@ -142,12 +150,15 @@ func TestRerunSameArrivalSameTimeScriptsOnce(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantCommitted(t, r, g)
-		vs, _ := e.s.Versions(chain.TxName(*g.TxID()))
+		wantCommitted(t, r, k)
+		vs, _ := e.s.Versions(chain.ProofTxName(*g.TxID()))
 		if len(vs) != 1 {
-			t.Fatalf("g: %d status versions (the refused part's pending landed?)", len(vs))
+			t.Fatalf("g: %d versions of its proof (the refused part's landed?)", len(vs))
 		}
-		e.wantStatus(g, "mined")
+		g.MerklePath = pathS // proven by s's path's record
+		e.wantProven(g, base+1)
+		e.wantUnproven(k)
+		e.wantFollows("b", k)
 	})
 }
 

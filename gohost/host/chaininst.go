@@ -2,11 +2,14 @@ package host
 
 // THE CHAIN INSTANCE (plan-chain-instance.md section 11). An ordinary instance whose handle is
 // `chain` (store.ChainSource names the chain's own records as a source; the instance's own log is
-// nobody's source): the kernel honours its row POST /kernel/reject (handler kernel.reject, role
-// chain.status, gohost/chainimage) only in the instance of that handle. A rejection is a signed request
-// to it; its call hands it to the chain's one host function (chain.check {reject}), whose half —
-// chain/tx/<txid> rejected, the request's record the statement it links — rides the write of its
-// admitting step.
+// nobody's source). Its image (gohost/chainimage) installs the chain app and the signer app, and the
+// chain app's INTAKE row POST /chain/reject (role chain.status, handler chain.reject): a rejection is
+// a signed request to it from the broadcaster; the chain app makes it into ONE statement — the request
+// POST /chain/rejected/<txid hex>, signed through the signer app with the instance's own key,
+// addressed to anyone — and states it as `chain/rejected/<txid hex>`; the chain-status service
+// (gohost/chain/status) hands that record as it is to every follower of the transaction, where the
+// chain app's row /chain/rejected/ (role chain.status, granted to this instance's key at each make,
+// hosting.go makeFrom) takes it.
 //
 // The stock host makes it at a home's first start the way it makes the host instance (hosting.go):
 // from its embedded image, which carries the claim row and no root, so it is born UNCLAIMED and whoever
@@ -34,15 +37,15 @@ import (
 )
 
 const (
-	// ChainInstance: the handle the host makes the chain instance under, the one the kernel honours
-	// kernel.reject in (the same name as store.ChainSource, the chain's records as a source). Every
-	// use of the instance names it by this.
+	// ChainInstance: the handle the host makes the chain instance under (the same name as
+	// store.ChainSource, the chain's records as a source). Every use of the instance names it by this.
 	ChainInstance = store.ChainSource
 	// BroadcastKeyID: the key ID of the broadcaster's own service key (keys.ProviderKey).
 	BroadcastKeyID = "broadcast"
-	// RejectPath: the chain instance's rejection row (kernel.reject).
-	RejectPath = "/kernel/reject"
-	// RejectRole: the role its row names, granted to the broadcaster's key at the make.
+	// RejectPath: the chain instance's intake row (the chain app's chain.reject, its image's row).
+	RejectPath = "/chain/reject"
+	// RejectRole: the role its row names, granted to the broadcaster's key at its make; and the role
+	// of the followers' row /chain/rejected/, granted to the chain instance's key at every make.
 	RejectRole = "chain.status"
 )
 
@@ -84,9 +87,9 @@ func (h *Host) startChainInstance(ctx context.Context) error {
 }
 
 // Reject: the broadcaster's rejection of txid (its status word, reason) to the chain instance: the
-// request POST /kernel/reject, dag-cbor {txid, reason}, signed with the broadcaster's own key, handed
-// in as any signed request (the kernel checks the signature and the role). → the HTTP status and body of its answer:
-// 200 recorded; 404 ERR_UNKNOWN not held; 409 ERR_PROVEN it or a descendant is proven.
+// request POST /chain/reject, dag-cbor {txid, reason}, signed with the broadcaster's own key and
+// addressed to the chain instance, handed in as any signed request (the kernel checks the signature
+// and the role). → the HTTP status and body of its answer: 200 the statement made and stated.
 func (h *Host) Reject(ctx context.Context, txid chainhash.Hash, reason string) (int, []byte, error) {
 	w, err := h.ks.ServiceWallet(BroadcastKeyID)
 	if err != nil {

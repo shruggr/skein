@@ -64,7 +64,8 @@ pub const ANY = "*";
 pub const MAX_NAME = 256;
 /// The `sign` import (design 6: key work as a signing thread), granted as a kernel service.
 pub const SIGNER = "signer";
-/// The chain: the kernel's row check `kernel.beef` (scheduler.zig chainCheck, the chain's one host function). A read of another source's facts needs no grant (any facts can be read).
+/// The chain: the `submit` import (scheduler.zig hSubmit, cSubmit: the chain's one host function),
+/// held by the chain app. A read of another source's facts needs no grant (any facts can be read).
 pub const CHAIN = "chain";
 /// The kernel services that may be granted.
 pub const services_known = [_][]const u8{ SIGNER, CHAIN };

@@ -19,8 +19,7 @@
 //                                    or "<app>.<fn>" for an app with one program, as `on` names one),
 //                                    or a kernel operation (request rows only: objects, head, route,
 //                                    grant, fuel — role "root" — or claim — role "user" — or session
-//                                    — BRC-103's handshake, role "anyone" — or reject, honoured only
-//                                    in the chain instance). Every row names one
+//                                    — BRC-103's handshake, role "anyone"). Every row names one
 //        …}                          a handler's own settings, carried to it as `row`
 //
 // (The chain slice, 2026-12-05: `callback`, `answer` and `service` are no row fields any more — a
@@ -52,17 +51,10 @@ const Value = cbor.Value;
 pub const Kind = enum { request, event, read };
 
 /// The kernel's operations a request row's handler may name (`kernel.<op>`).
-/// `reject` (plan-chain-instance.md section 11): a rejection of a held transaction, honoured only in
-/// the chain instance (the genesis handle CHAIN_INSTANCE; scheduler.zig rejectHere); its row names
-/// whatever role its image or root gives it.
 /// `fuel` (kernel-app fuel stage): root declares the instance's fuel compiler (`kernel/fuel`).
 /// `session`: BRC-103's handshake (role anyone): its step answers the client's initialRequest and
 /// states the session (`kernel/session/<hex>`, log.zig).
-pub const kernel_ops = [_][]const u8{ "objects", "head", "route", "grant", "claim", "reject", "fuel", "session" };
-
-/// The handle of the one instance that honours `kernel.reject` (and the name of the chain's own
-/// source): elsewhere a reject row is refused when called (403 ERR_FORBIDDEN).
-pub const CHAIN_INSTANCE = "chain";
+pub const kernel_ops = [_][]const u8{ "objects", "head", "route", "grant", "claim", "fuel", "session" };
 
 pub const Row = struct {
     kind: Kind,
@@ -164,7 +156,7 @@ pub fn problem(a: std.mem.Allocator, v: Value) !?[]u8 {
     const h = Value.str(v.get("handler")) orelse return try a.dupe(u8, "handler: \"<app>.<fn>\" or \"kernel.<op>\"");
     if (std.mem.startsWith(u8, h, "kernel.")) {
         const op = h["kernel.".len..];
-        if (!isKernelOp(op)) return try std.fmt.allocPrint(a, "handler {s}: a kernel operation is objects, head, route, grant, claim, session, reject or fuel", .{try json.quoted(a, h)});
+        if (!isKernelOp(op)) return try std.fmt.allocPrint(a, "handler {s}: a kernel operation is objects, head, route, grant, claim, session or fuel", .{try json.quoted(a, h)});
         if (kind != .request) return try a.dupe(u8, "handler: a kernel operation is a request row's");
         if (n_checks > 0) return try a.dupe(u8, "checks: a kernel row has none (its operation checks the request itself)");
         const role = Value.str(v.get("role")).?;
@@ -172,9 +164,6 @@ pub fn problem(a: std.mem.Allocator, v: Value) !?[]u8 {
             if (!std.mem.eql(u8, role, grants.USER)) return try a.dupe(u8, "role: the claim's row names user (any proven sender)");
         } else if (std.mem.eql(u8, op, "session")) {
             if (!std.mem.eql(u8, role, grants.ANYONE)) return try a.dupe(u8, "role: the handshake's row names anyone (a client with no session yet)");
-        } else if (std.mem.eql(u8, op, "reject")) {
-            // The rejection's row names any role its image or root gives it (the chain image's:
-            // chain.status); the kernel honours it only in the chain instance (asked once, in the admitting call).
         } else if (!std.mem.eql(u8, role, grants.ROOT)) return try std.fmt.allocPrint(a, "role: kernel.{s} is gated by root", .{op});
     } else if (fnRef(h) == null) return try std.fmt.allocPrint(a, "handler {s}: \"<app>.<fn>\" or \"kernel.<op>\"", .{try json.quoted(a, h)});
     // A kernel row is exempt: its operation checks the request itself, in the admitting call.
@@ -351,7 +340,7 @@ test "rows: kinds, roles on every request and read row, anyone needs a check, ke
     }.f;
     // A signed request row; a content-proven one names its check; anyone with no check is refused.
     try std.testing.expect(try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/amm/admin") }, .{ "role", S("amm.admin") }, .{ "handler", S("amm.token.admin") } })));
-    try std.testing.expect(try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/overlay/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "kernel.beef", "overlay.admits" }) }, .{ "handler", S("overlay.submit") } })));
+    try std.testing.expect(try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/overlay/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "chain.beef", "overlay.admits" }) }, .{ "handler", S("overlay.submit") } })));
     try std.testing.expect(!try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/open") }, .{ "role", S("anyone") }, .{ "handler", S("x.y") } })));
     // A row without a role is refused: nothing is open by omission.
     try std.testing.expect(!try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x") }, .{ "handler", S("x.y") } })));
@@ -435,7 +424,7 @@ test "rows (the chain slice): every row names a handler; callback, answer and se
     const S = cbor.string;
     const checks = try strs(a, &.{"x.c"});
     // The submit row: an ordinary row with checks (the chain's among them) and a handler.
-    const submit = try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "x.admits", "kernel.beef" }) }, .{ "handler", S("x.submitted") } });
+    const submit = try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "x.admits", "chain.beef" }) }, .{ "handler", S("x.submitted") } });
     try std.testing.expect((try problem(a, submit)) == null);
     try std.testing.expectEqualStrings("submitted", fnRef(rowOf(submit).?.handler).?.func);
     // No handler: no row, whatever else it names.

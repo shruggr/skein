@@ -184,7 +184,8 @@ func TestStockServices(t *testing.T) {
 					t.Fatal("a service not given was told")
 				}
 				// Following: a submit to the fixture app states the instance's follow fact of its
-				// transaction (kernel/chain/tx/<txid>), told to the service.
+				// transaction (the chain app's chain/tx/<txid>), told to the service; the proof restates
+				// it and the fixture app's subscription to it is delivered (the follower).
 				v.txstatus("ts")
 				f := v.chain.Fund(1)
 				v.headers(v.chain.Mine(f))
@@ -192,9 +193,17 @@ func TestStockServices(t *testing.T) {
 				if r := v.post("/@ts/txstatus/submit", chaintest.BEEF(t, tx)); r.status != 200 {
 					t.Fatalf("submit: %s", r)
 				}
-				v.wantStatus("ts", *tx.TxID(), "pending")
+				v.wantStatus("ts", *tx.TxID(), followed)
 				if withHook && len(rec.facts("ts", store.ChainTxPrefix+tx.TxID().String())) != 1 {
 					t.Fatal("the service was not told the follow fact")
+				}
+				v.headers(v.chain.Mine(tx))
+				if err := v.h.Chain().OfferProof(context.Background(), *tx.TxID(), tx.MerklePath.Bytes()); err != nil {
+					t.Fatal(err)
+				}
+				v.wantStatus("ts", *tx.TxID(), proven)
+				if withHook && len(rec.facts("ts", store.ChainTxPrefix+tx.TxID().String())) != 2 {
+					t.Fatalf("the service was told %d versions of the follow fact, want 2", len(rec.facts("ts", store.ChainTxPrefix+tx.TxID().String())))
 				}
 			})
 		}

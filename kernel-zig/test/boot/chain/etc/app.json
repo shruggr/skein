@@ -1,0 +1,71 @@
+{
+  "kind": "app",
+  "name": "chain",
+  "version": "0.16.0",
+  "programs": {
+    "chain": "bin/chain.wasm"
+  },
+  "types": ["beef", "bump", "header"],
+  "services": ["chain"],
+  "roles": {
+    "status": "who hands this instance a rejection of a transaction: at a follower, the `chain` instance's key (its signed rejection statement, /chain/rejected/); in the `chain` instance, the broadcaster's key (its intake, /chain/reject)"
+  },
+  "calls": {
+    "signer": ["2/metanet handles envelope"]
+  },
+  "provides": [
+    {
+      "interface": "chain/1",
+      "functions": {
+        "follow": {
+          "writes": true,
+          "args": {
+            "beef": "map"
+          },
+          "answer": {
+            "pass?": "map",
+            "refused?": "map"
+          }
+        }
+      }
+    }
+  ],
+  "requires": [],
+  "routes": [
+    {
+      "kind": "request",
+      "path": "/chain/proof/",
+      "prefix": true,
+      "role": "anyone",
+      "type": "bafkreihxbsn64qvwrunfvzxp3f2vktiznsgour6iy5zbqn5nykgcs5syza",
+      "checks": ["chain.proof"],
+      "handler": "chain.proven"
+    },
+    {
+      "kind": "request",
+      "path": "/chain/stale/",
+      "prefix": true,
+      "role": "anyone",
+      "type": "bafkreicaf2awoiy67gv23il2sa2lfgyofwkohtfi7hhwkeld5lnv7r7fq4",
+      "checks": ["chain.stale"],
+      "handler": "chain.unproven"
+    },
+    {
+      "kind": "request",
+      "path": "/chain/spend/",
+      "prefix": true,
+      "role": "anyone",
+      "type": "bafkreif5ijgiv4vkhr37pl6qx3e67vljxzwou5b3bfeatpsslrcrqapg4y",
+      "checks": ["chain.spend"],
+      "handler": "chain.spent"
+    },
+    {
+      "kind": "request",
+      "path": "/chain/rejected/",
+      "prefix": true,
+      "role": "chain.status",
+      "handler": "chain.rejected"
+    }
+  ],
+  "description": "The chain app: installed in every instance that follows transactions, the only holder of the kernel service `chain`. What an instance follows is this app's: chain/tx/<txid> (a typed BEEF of the transaction, or the dag-cbor zero hash: rejected, or the proof its first statement carried went stale) and chain/spend/<txid>.<vout> (the bitcoin-tx CID of the proven transaction spending the output; its zero hash: that spender's proof went stale). The check chain.beef (another app's typed BEEF row names it) and the call function chain.follow ({beef: <a BEEF object>} from another app's step) are ONE piece that hands the BEEF to the chain: its pass {txid} or its refusal; the instance then follows the transaction (the admitting step states chain/tx/<txid>, the request's body typed BEEF; the call states it itself, the object's bytes typed BEEF, when not followed yet). The host's chain messages come to four prefix rows (a path's version part, /<v>, is not read): /chain/proof/<txid> (BUMP; chain.proof passes {txid, height} only for a proof the chain holds on our best chain; chain.proven states chain/tx/<txid> as the transaction's BEEF with that BUMP), /chain/stale/<txid> (header; chain.stale passes {height} only for our best chain's header; chain.unproven restates chain/tx/<txid> with zeros when its first statement carried the now stale proof, else with the first statement, and zeroes each chain/spend/… whose spender's proof went stale), /chain/spend/<txid>.<vout> (BEEF; chain.spend hands the chain the subject's proof, refusing 422 a subject that does not spend that output; chain.spent states chain/spend/<txid>.<vout> when the instance follows the transaction), /chain/rejected/<txid> (role chain.status: the chain instance's signed rejection statement as is; chain.rejected zeroes chain/tx/<txid> unless it holds a BEEF carrying the transaction's BUMP). In the chain instance its image's row /chain/reject (role chain.status, the broadcaster) runs chain.reject: the rejection {txid, reason} made into one statement POST /chain/rejected/<txid>, signed through the signer app (signed scheme, no recipient) and stated as chain/rejected/<txid>."
+}

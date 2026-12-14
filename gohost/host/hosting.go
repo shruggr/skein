@@ -25,6 +25,7 @@ package host
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sort"
@@ -170,7 +171,8 @@ func hostFacts(v store.View, hostHandle string, fs []store.FactAt) ([]hostFact, 
 	return out, nil
 }
 
-// makeFrom: the instance f names made from its configured image, born with root = f.root.
+// makeFrom: the instance f names made from its configured image, born with root = f.root and
+// chain.status = the `chain` instance's identity key.
 func (h *Host) makeFrom(ctx context.Context, f hostFact) error {
 	dir, ok := h.c.Images[f.image]
 	if !ok {
@@ -183,7 +185,13 @@ func (h *Host) makeFrom(ctx context.Context, f hostFact) error {
 	if f.root == "" {
 		return fmt.Errorf("host: the fact of %q names no root", f.handle)
 	}
-	if _, err := h.m.Make(ctx, f.handle, im, map[string][]string{"root": {f.root}}); err != nil {
+	// The `chain` instance's key holds chain.status here (X12): its signed rejection statements, one
+	// for every follower, pass the chain app's row /chain/rejected/.
+	ck, err := h.ks.Identity(ChainInstance)
+	if err != nil {
+		return fmt.Errorf("host: the chain instance's identity key: %w", err)
+	}
+	if _, err := h.m.Make(ctx, f.handle, im, map[string][]string{"root": {f.root}, RejectRole: {hex.EncodeToString(ck)}}); err != nil {
 		return fmt.Errorf("host: making %q from the image %q: %w", f.handle, f.image, err)
 	}
 	h.log.Info("host: an instance made", "handle", f.handle, "image", f.image, "root", f.root)
