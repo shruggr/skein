@@ -272,8 +272,9 @@ func writeNoInstance(w http.ResponseWriter, h string) {
 //     yourNonce names (a fact of THIS instance, made by its handshake) and checks the signature.
 //   - `signed` (a host service handing a request in, SPEC 2): no session. The caller
 //     signed with its own key under [2, "metanet handles envelope"], key "send", counterparty anyone
-//     (go-sdk CreateSignature), over the dag-cbor of {sender, recipient, nonce, payload}: recipient
-//     the instance's identity key (its genesis `identity`), nonce fresh random bytes, payload exactly
+//     (go-sdk CreateSignature), over the dag-cbor of {sender, recipient?, nonce, payload}: recipient
+//     the instance's identity key (its genesis `identity`; absent: a statement any instance it
+//     reaches verifies alike), nonce fresh random bytes, payload exactly
 //     rec.Payload(), the {method, path, query, headers, body} the kernel gets.
 //
 // Whatever the caller did, this entry never reads rec.Signature: the kernel's check verifies it and

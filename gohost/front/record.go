@@ -172,7 +172,7 @@ type Record struct {
 	// Body: nil = empty.
 	Body []byte
 	// Signature: the record's `signature`, embedded as it is: the module's bytes for brc104; for
-	// `signed`, dag-cbor {scheme: "signed", sender, recipient, nonce, signature} (kernel-zig/src/
+	// `signed`, dag-cbor {scheme: "signed", sender, recipient?, nonce, signature} (kernel-zig/src/
 	// log.zig:28-45); nil = an unsigned request (the record has no `signature` key). Never read by
 	// the front: the kernel's check verifies it.
 	Signature dagcbor.Raw
@@ -180,8 +180,8 @@ type Record struct {
 
 // Payload: the record's payload exactly as the kernel gets it — {method, path, query, headers, body},
 // nil Headers and Body as an empty map and empty bytes (what an HTTP request with none gives). A
-// `signed` sender signs dag-cbor {sender, recipient, nonce, payload: Payload()} (kernel-zig/src/
-// door.zig signedPreimage).
+// `signed` sender signs dag-cbor {sender, recipient?, nonce, payload: Payload()} (kernel-zig/src/
+// door.zig signedPreimage; no recipient: a statement any instance it reaches verifies alike).
 func (r Record) Payload() map[string]any {
 	hs := r.Headers
 	if hs == nil {

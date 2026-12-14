@@ -5338,6 +5338,50 @@ test "skein next (WP-K12): a `signed` request is admitted once — its other-S c
     try testing.expect(r == .refused and std.mem.eql(u8, r.refused.code.?, "ERR_REPLAYED"));
 }
 
+/// A `signed` statement that names no recipient: the same signing over {sender, nonce, payload}.
+fn signedNoRecipient(a: std.mem.Allocator, k: Key, p: Value, nonce: []const u8) !Value {
+    const pre = try doorm.signedPreimage(a, &k.public, null, nonce, p);
+    const der = try k.signAnyone(a, doorm.MESSAGE_PROTOCOL, doorm.MESSAGE_KEY_ID, pre);
+    var sig = cbor.MapBuilder.init(a);
+    try sig.put("scheme", cbor.string("signed"));
+    try sig.put("sender", .{ .bytes = try a.dupe(u8, &k.public) });
+    try sig.put("nonce", .{ .bytes = nonce });
+    try sig.put("signature", .{ .bytes = der });
+    var m = cbor.MapBuilder.init(a);
+    try m.put("kind", cbor.string("request"));
+    try m.put("payload", p);
+    try m.put("signature", sig.value());
+    return m.value();
+}
+
+test "a `signed` statement that names no recipient: verified as an addressed one is, at two instances — admitted once at each (each keeps its own replay key, the same key), the same record again 409 at either; a recipient added after signing does not verify (401); an addressed request still checked against this instance" {
+    const w1 = try world(true);
+    defer w1.deinit();
+    const w2 = try world(true);
+    defer w2.deinit();
+    const a = w1.a();
+    const st = try signedNoRecipient(a, kk().stranger, (try plain(a, "/user", "hi")).get("payload").?, "no-recipient");
+    try testing.expect(st.get("signature").?.get("recipient") == null);
+    for ([_]*World{ w1, w2 }) |w| {
+        const c = try w.arrive(st);
+        try testing.expectEqualStrings("finished", c.state);
+        const d = try admDoor(w.store(), a, c.admitted);
+        try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf(d.get("principal")).?);
+        try testing.expectEqualSlices(u8, (try doorm.replayKey(a, st)).?, Value.cidOf(d.get("unique")).?);
+        const r = try w.check(st);
+        try testing.expect(r == .refused and std.mem.eql(u8, r.refused.code.?, "ERR_REPLAYED"));
+    }
+    // A recipient added to the statement after it was signed: not what was signed.
+    const added = try withSig(a, st, "recipient", .{ .bytes = try a.dupe(u8, &kk().instance.public) });
+    const r = try w1.check(added);
+    try testing.expect(r == .refused and r.refused.status == 401);
+    try testing.expectEqualStrings("signed: the signature does not verify", r.refused.reason);
+    // Addressed to another key: refused as before.
+    const elsewhere = try signedOverTo(a, kk().stranger, &kk().admin.public, (try plain(a, "/user", "hi")).get("payload").?, "addressed");
+    const e = try w1.check(elsewhere);
+    try testing.expectEqualStrings("signed: the request is addressed to another key", e.refused.reason);
+}
+
 // ---------------------------------------------------------------- the chain slice: the one read (K-2)
 //
 // `events` with a `source`: the chain area, `chain`, through the host's gate (here the test Mem's

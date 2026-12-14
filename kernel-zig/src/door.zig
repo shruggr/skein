@@ -103,7 +103,9 @@ fn brc104(a: std.mem.Allocator, w: ?Signer, sig: Value, payload: Value) !Verifie
 ///   brc104  dag-cbor {scheme: "brc104", identityKey: bytes(33), keyID: "<nonce> <yourNonce>",
 ///           data: the request payload (authfetch.requestPayload, the bytes the signature covers)}
 ///   signed  dag-cbor {scheme: "signed", sender: bytes(33), data: signedPreimage}
-/// (the recipient — this instance — is in the brc104 key's derivation and in the signed preimage).
+/// (the recipient — this instance — is in the brc104 key's derivation; in the signed preimage when
+/// the request names one). A `signed` statement that names no recipient is keyed the same way: each
+/// instance keeps its own `kernel/unique/<key>`, so it is admitted once at each instance it reaches.
 /// Null when the record's signature is not of either shape: verify refuses it. Pure: no wallet.
 pub fn replayKey(a: std.mem.Allocator, rec: Value) !?[]u8 {
     const sig = rec.get("signature") orelse return null;
@@ -126,7 +128,7 @@ pub fn replayKey(a: std.mem.Allocator, rec: Value) !?[]u8 {
         try m.put("data", .{ .bytes = bytes });
     } else if (std.mem.eql(u8, scheme, SIGNED)) {
         const sender = Value.bytesOf(sig.get("sender")) orelse return null;
-        const recipient = Value.bytesOf(sig.get("recipient")) orelse return null;
+        const recipient: ?[]const u8 = if (sig.get("recipient")) |r| Value.bytesOf(r) orelse return null else null;
         const nonce = Value.bytesOf(sig.get("nonce")) orelse return null;
         try m.put("scheme", cbor.string(SIGNED));
         try m.put("sender", .{ .bytes = sender });
@@ -135,28 +137,31 @@ pub fn replayKey(a: std.mem.Allocator, rec: Value) !?[]u8 {
     return try cbor.cidOfValue(a, m.value());
 }
 
-/// What the `signed` scheme signs: dag-cbor {sender, recipient, nonce, payload} — the request
-/// without its signature, the signature's own fields beside the payload.
-pub fn signedPreimage(a: std.mem.Allocator, sender: []const u8, recipient: []const u8, nonce: []const u8, payload: Value) ![]u8 {
+/// What the `signed` scheme signs: dag-cbor {sender, recipient?, nonce, payload} — the request
+/// without its signature, the signature's own fields beside the payload (`recipient` only when the
+/// request names one: the two preimages differ in their keys, so a signature over one never
+/// verifies as the other).
+pub fn signedPreimage(a: std.mem.Allocator, sender: []const u8, recipient: ?[]const u8, nonce: []const u8, payload: Value) ![]u8 {
     var m = cbor.MapBuilder.init(a);
     try m.put("sender", .{ .bytes = sender });
-    try m.put("recipient", .{ .bytes = recipient });
+    if (recipient) |r| try m.put("recipient", .{ .bytes = r });
     try m.put("nonce", .{ .bytes = nonce });
     try m.put("payload", payload);
     return cbor.encode(a, m.value());
 }
 
 /// `signed`: BRC-169's message signing — [2, "metanet handles envelope"], key "send",
-/// counterparty anyone — by `sender` over signedPreimage; `recipient` is this instance. Anyone can
-/// check it; no signer needed.
+/// counterparty anyone — by `sender` over signedPreimage. A request that names a `recipient` must
+/// name this instance; one that names none is verified the same way (a statement any instance it
+/// reaches checks alike). Anyone can check it; no signer needed.
 fn signed(a: std.mem.Allocator, identity: []const u8, sig: Value, payload: Value) !Verified {
     const MALFORMED = "ERR_AUTH_MALFORMED";
     const sender = Value.bytesOf(sig.get("sender")) orelse return refused(400, MALFORMED, "signed: sender: want 33 bytes");
     if (!logm.isKey(sender)) return refused(400, MALFORMED, "signed: sender is not a key");
-    const recipient = Value.bytesOf(sig.get("recipient")) orelse return refused(400, MALFORMED, "signed: recipient: want 33 bytes");
+    const recipient: ?[]const u8 = if (sig.get("recipient")) |r| Value.bytesOf(r) orelse return refused(400, MALFORMED, "signed: recipient: want 33 bytes") else null;
     const nonce = Value.bytesOf(sig.get("nonce")) orelse return refused(400, MALFORMED, "signed: nonce: want bytes");
     const der = Value.bytesOf(sig.get("signature")) orelse return refused(400, MALFORMED, "signed: no signature");
-    if (!std.mem.eql(u8, recipient, identity)) return refused(401, "ERR_AUTH_FAILED", "signed: the request is addressed to another key");
+    if (recipient) |r| if (!std.mem.eql(u8, r, identity)) return refused(401, "ERR_AUTH_FAILED", "signed: the request is addressed to another key");
     const pre = try signedPreimage(a, sender, recipient, nonce, payload);
     const sender_key = bsvz.primitives.ec.PublicKey.fromSec1(sender) catch return refused(401, "ERR_AUTH_FAILED", "signed: the signature does not verify");
     bsvz.wallet.proto_wallet.ProtoWallet.anyone().verifySignature(a, .{ .protocol = .{ .security_level = 2, .name = MESSAGE_PROTOCOL }, .key_id = MESSAGE_KEY_ID, .counterparty = .{ .type_ = .other, .public_key = sender_key }, .data = pre, .signature = der }) catch |e| return if (e == error.OutOfMemory) e else refused(401, "ERR_AUTH_FAILED", "signed: the signature does not verify");
