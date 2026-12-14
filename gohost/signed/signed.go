@@ -1,4 +1,4 @@
-// Package signed makes the signature part of a request for the kernel's default door, `kernel.signed`
+// Package signed makes the signature part of a request for the kernel's default door, `kernel.full`
 // (SPEC 2: a host service handing a request in; front.ServeRecord's contract; kernel-zig/src/door.zig
 // signedPart, signed): the sender signs, with go-sdk's CreateSignature under [2, "metanet handles
 // envelope"], a fresh key ID (32 random bytes, base64) and the counterparty given — anyone, or a

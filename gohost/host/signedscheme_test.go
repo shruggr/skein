@@ -22,7 +22,7 @@ import (
 )
 
 // certifierSign: what a host service (the certifier) does to hand a request in at the kernel's
-// default door (SPEC 2; kernel-zig/src/door.zig signed): package signed's signature part from k
+// default door (SPEC 2; kernel-zig/src/door.zig full): package signed's signature part from k
 // toward counterparty (nil: anyone), over the dag-cbor of rec.Payload(). It returns the record with
 // its signature part and the bytes signed.
 func certifierSign(t testing.TB, k *ec.PrivateKey, counterparty []byte, rec front.Record) (front.Record, []byte) {
@@ -41,12 +41,12 @@ func certifierSign(t testing.TB, k *ec.PrivateKey, counterparty []byte, rec fron
 	return rec, data
 }
 
-// replayKey: the default door's replay key (kernel-zig/src/door.zig signedReplayKey) computed in Go
-// from a signature part and the bytes it signed: the CID of {scheme: "signed", sender, protocol,
+// replayKey: the default door's replay key (kernel-zig/src/door.zig fullReplayKey) computed in Go
+// from a signature part and the bytes it signed: the CID of {scheme: "full", sender, protocol,
 // keyID, counterparty, data}.
 func replayKey(t testing.TB, part map[string]any, data []byte) cid.Cid {
 	t.Helper()
-	key := dagcbor.MustEncode(map[string]any{"scheme": "signed", "sender": part["sender"], "protocol": part["protocol"],
+	key := dagcbor.MustEncode(map[string]any{"scheme": "full", "sender": part["sender"], "protocol": part["protocol"],
 		"keyID": part["keyID"], "counterparty": part["counterparty"], "data": data})
 	sum := sha256.Sum256(key)
 	mhash, _ := mh.Encode(sum[:], mh.SHA2_256)
@@ -68,10 +68,10 @@ func withSig(t testing.TB, rec front.Record, f func(m map[string]any)) front.Rec
 // H2: a record signed for the default door handed in through ServeRecord (rows /sping, /sread: no
 // door named), signed by go-sdk exactly as a certifier service would (package signed):
 //   - counterparty the instance's identity key: the instance's wallet derives the sender's key and
-//     the kernel verifies (the genuine record is admitted, door scheme `kernel.signed`, the sender its
+//     the kernel verifies (the genuine record is admitted, door scheme `kernel.full`, the sender its
 //     principal);
 //   - Go's dag-cbor of the payload is byte-equal to the kernel's signedData: the logged door's
-//     `unique` (door.zig signedReplayKey) equals the one computed here from the Go bytes;
+//     `unique` (door.zig fullReplayKey) equals the one computed here from the Go bytes;
 //   - changed signature bytes (another valid signature over other data; one byte flipped) and another
 //     counterparty: the kernel's 401, nothing logged;
 //   - admitted once: the same record again, the kernel's 409 ERR_REPLAYED;
@@ -124,7 +124,7 @@ func TestServeRecordSignedScheme(t *testing.T) {
 			t.Fatalf("the genuine signed record: %s", r)
 		}
 		d := v.tipDoor("app")
-		if d["scheme"] != "kernel.signed" || !bytes.Equal(d["principal"].([]byte), k.PubKey().Compressed()) {
+		if d["scheme"] != "kernel.full" || !bytes.Equal(d["principal"].([]byte), k.PubKey().Compressed()) {
 			t.Fatalf("door %v", d)
 		}
 		gp, _ := dagcbor.Map(good.Signature)
@@ -166,7 +166,7 @@ func (v *env) signedPingBody(t testing.TB, k *ec.PrivateKey) []byte {
 	return r.body
 }
 
-// A statement signed toward anyone (kernel-zig door.zig signed, counterparty "anyone"): ONE
+// A statement signed toward anyone (kernel-zig door.zig full, counterparty "anyone"): ONE
 // statement verified alike by every instance it reaches with public keys alone — entered as is at
 // two instances (as a host service enters a record: pool.Writer.Enter, base 0), admitted once at
 // each, the same key at each, the same record again at either 409 ERR_REPLAYED; the counterparty
@@ -207,7 +207,7 @@ func TestSignedStatementAnyone(t *testing.T) {
 				t.Fatalf("%s: the statement refused: %d %s", h, r.Status, r.Code())
 			}
 			d := v.tipDoor(h)
-			if d["scheme"] != "kernel.signed" || !bytes.Equal(d["principal"].([]byte), k.PubKey().Compressed()) {
+			if d["scheme"] != "kernel.full" || !bytes.Equal(d["principal"].([]byte), k.PubKey().Compressed()) {
 				t.Fatalf("%s: door %v", h, d)
 			}
 			if got, _ := d["unique"].(cid.Cid); !got.Equals(want) {

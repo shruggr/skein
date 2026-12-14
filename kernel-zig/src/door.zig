@@ -1,5 +1,5 @@
 // THE KERNEL APP'S DOORS, as a row names them (`door`, dispatch.zig): `kernel.brc104` and
-// `kernel.signed` (the default: a row that names no door gets it). A door is the filter the kernel runs
+// `kernel.full` (the default: a row that names no door gets it). A door is the filter the kernel runs
 // on a request after its row is found: it proves who signed it, if anyone (the identity), and builds
 // the request the row goes on with (the stored record: what the type maps, what the checks and the
 // handler see) — one step. The kernel's doors also give the once-only key a proven request is admitted
@@ -26,7 +26,7 @@ pub const Signer = signer.Signer;
 
 /// The kernel's two doors' names (a row's `door`).
 pub const BRC104 = "kernel.brc104";
-pub const SIGNED = "kernel.signed";
+pub const FULL = "kernel.full";
 
 const MALFORMED = "ERR_AUTH_MALFORMED";
 const FAILED = "ERR_AUTH_FAILED";
@@ -168,25 +168,25 @@ fn partRefused(reason: []const u8) Part {
 
 /// The part as the record carries it, every field there and of its shape, or 400.
 pub fn signedPart(sig: Value) Part {
-    if (sig != .map) return partRefused("signed: the signature part is a map {sender, protocol, keyID, counterparty, signature}");
-    const sender = Value.bytesOf(sig.get("sender")) orelse return partRefused("signed: sender: want 33 bytes");
-    if (!logm.isKey(sender)) return partRefused("signed: sender is not a key");
-    const pv = sig.get("protocol") orelse return partRefused("signed: protocol: want [level, name]");
-    if (pv != .array or pv.array.len != 2) return partRefused("signed: protocol: want [level, name]");
-    const level = Value.intOf(pv.array[0]) orelse return partRefused("signed: protocol: want [level, name]");
-    if (level < 0 or level > 2) return partRefused("signed: protocol: the level is 0, 1 or 2");
-    const name = Value.str(pv.array[1]) orelse return partRefused("signed: protocol: want [level, name]");
-    const key_id = Value.str(sig.get("keyID")) orelse return partRefused("signed: keyID: want text");
-    const cv = sig.get("counterparty") orelse return partRefused("signed: counterparty: want \"anyone\" or 33 bytes");
+    if (sig != .map) return partRefused("full: the signature part is a map {sender, protocol, keyID, counterparty, signature}");
+    const sender = Value.bytesOf(sig.get("sender")) orelse return partRefused("full: sender: want 33 bytes");
+    if (!logm.isKey(sender)) return partRefused("full: sender is not a key");
+    const pv = sig.get("protocol") orelse return partRefused("full: protocol: want [level, name]");
+    if (pv != .array or pv.array.len != 2) return partRefused("full: protocol: want [level, name]");
+    const level = Value.intOf(pv.array[0]) orelse return partRefused("full: protocol: want [level, name]");
+    if (level < 0 or level > 2) return partRefused("full: protocol: the level is 0, 1 or 2");
+    const name = Value.str(pv.array[1]) orelse return partRefused("full: protocol: want [level, name]");
+    const key_id = Value.str(sig.get("keyID")) orelse return partRefused("full: keyID: want text");
+    const cv = sig.get("counterparty") orelse return partRefused("full: counterparty: want \"anyone\" or 33 bytes");
     var counterparty: ?[]const u8 = null;
     if (Value.str(cv)) |t| {
-        if (!std.mem.eql(u8, t, "anyone")) return partRefused("signed: counterparty: want \"anyone\" or 33 bytes");
+        if (!std.mem.eql(u8, t, "anyone")) return partRefused("full: counterparty: want \"anyone\" or 33 bytes");
     } else {
-        const k = Value.bytesOf(cv) orelse return partRefused("signed: counterparty: want \"anyone\" or 33 bytes");
-        if (!logm.isKey(k)) return partRefused("signed: counterparty is not a key");
+        const k = Value.bytesOf(cv) orelse return partRefused("full: counterparty: want \"anyone\" or 33 bytes");
+        if (!logm.isKey(k)) return partRefused("full: counterparty is not a key");
         counterparty = k;
     }
-    const der = Value.bytesOf(sig.get("signature")) orelse return partRefused("signed: signature: want bytes");
+    const der = Value.bytesOf(sig.get("signature")) orelse return partRefused("full: signature: want bytes");
     return .{ .ok = .{ .sender = sender, .level = @intCast(level), .protocol = name, .key_id = key_id, .counterparty = counterparty, .signature = der } };
 }
 
@@ -200,32 +200,32 @@ pub fn signedData(a: std.mem.Allocator, payload: Value) ![]u8 {
 /// wallet derives the sender's key for this instance (getPublicKey, as the brc104 door asks it: `w`;
 /// no signer: 401); any other counterparty: refused (it cannot be verified here). The protocol and key
 /// ID by BRC-43, as bsvz checks them.
-pub fn signed(a: std.mem.Allocator, w: ?Signer, identity: []const u8, part: SignedPart, payload: Value) !Verified {
+pub fn full(a: std.mem.Allocator, w: ?Signer, identity: []const u8, part: SignedPart, payload: Value) !Verified {
     const data = try signedData(a, payload);
-    const sender_key = bsvz.primitives.ec.PublicKey.fromSec1(part.sender) catch return refused(401, FAILED, "signed: the signature does not verify");
+    const sender_key = bsvz.primitives.ec.PublicKey.fromSec1(part.sender) catch return refused(401, FAILED, "full: the signature does not verify");
     const args: bsvz.wallet.proto_wallet.VerifySignatureArgs = .{ .protocol = .{ .security_level = part.level, .name = part.protocol }, .key_id = part.key_id, .counterparty = .{ .type_ = .other, .public_key = sender_key }, .for_self = false, .data = data, .signature = part.signature };
     if (part.counterparty) |cp| {
-        if (!std.mem.eql(u8, cp, identity)) return refused(401, FAILED, "signed: the counterparty is another key (only anyone or this instance's key can be verified here)");
-        const sg = w orelse return refused(401, FAILED, "signed: this host has no signer to derive the sender's key with");
+        if (!std.mem.eql(u8, cp, identity)) return refused(401, FAILED, "full: the counterparty is another key (only anyone or this instance's key can be verified here)");
+        const sg = w orelse return refused(401, FAILED, "full: this host has no signer to derive the sender's key with");
         var failure: ?[]const u8 = null;
         const pw = signer.Wallet{ .key_ops = .{ .a = a, .signer = sg, .failure = &failure } };
         pw.verifySignature(a, args) catch |e| return switch (e) {
             error.OutOfMemory => e,
-            error.InvalidSignature, error.InvalidEncoding => refused(401, FAILED, "signed: the signature does not verify"),
-            else => refused(401, FAILED, "signed: the wallet derived no key for the sender"),
+            error.InvalidSignature, error.InvalidEncoding => refused(401, FAILED, "full: the signature does not verify"),
+            else => refused(401, FAILED, "full: the wallet derived no key for the sender"),
         };
         return .{ .ok = part.sender };
     }
-    bsvz.wallet.proto_wallet.ProtoWallet.anyone().verifySignature(a, args) catch |e| return if (e == error.OutOfMemory) e else refused(401, FAILED, "signed: the signature does not verify");
+    bsvz.wallet.proto_wallet.ProtoWallet.anyone().verifySignature(a, args) catch |e| return if (e == error.OutOfMemory) e else refused(401, FAILED, "full: the signature does not verify");
     return .{ .ok = part.sender };
 }
 
-/// The default door's replay key: the CID of dag-cbor {scheme: "signed", sender, protocol: [level,
+/// The default door's replay key: the CID of dag-cbor {scheme: "full", sender, protocol: [level,
 /// name], keyID, counterparty, data: signedData} — sender, protocol, key ID, counterparty and the
 /// signed data; a re-encoded signature (another DER of the same) is the same request.
-pub fn signedReplayKey(a: std.mem.Allocator, part: SignedPart, payload: Value) ![]u8 {
+pub fn fullReplayKey(a: std.mem.Allocator, part: SignedPart, payload: Value) ![]u8 {
     var m = cbor.MapBuilder.init(a);
-    try m.put("scheme", cbor.string("signed"));
+    try m.put("scheme", cbor.string("full"));
     try m.put("sender", .{ .bytes = part.sender });
     const pv = try a.alloc(Value, 2);
     pv[0] = cbor.int(part.level);

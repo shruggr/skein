@@ -30,7 +30,7 @@ and does not read these stores.
 
 Built and tested: the wasm kernel and its one call; steps and the route table as facts; the native Go
 host with the host instance and the chain instance; a row names its door (`kernel.brc104`, the default
-`kernel.signed`, or an app's), the host only routing; the chain
+`kernel.full`, or an app's), the host only routing; the chain
 (submit; the chain app with its check `chain.beef`, its function `chain.follow`, and the host's
 proofs, stale proofs, spends and rejections brought to its rows; a BEEF kept taken apart); `on` within an
 instance; subscriptions between instances, whose delivery carries the fact and meets the request door;

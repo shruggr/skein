@@ -31,7 +31,7 @@ A new design in place of the released line; it does not read the released stores
 - Store format 38. A home made at an earlier format is not read; it is made again.
 - The doors (format 38). A row names its door (`door`): `kernel.brc104` (the kernel reads a wallet's
   x-bsv-auth-* headers, its session and signature; the stored request keeps the signed headers only),
-  `kernel.signed`, the default (the request whole; an optional signature part `{sender, protocol,
+  `kernel.full`, the default (the request whole; an optional signature part `{sender, protocol,
   keyID, counterparty, signature}` over the payload's dag-cbor, counterparty `anyone` or this
   instance's key; it replaces the `signed` scheme's `{scheme, sender, recipient?, nonce}`), or an
   app's `<app>.<fn>` (a door function of its program, run as a check is; the SDK's

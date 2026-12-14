@@ -1715,7 +1715,7 @@ fn plain(a: std.mem.Allocator, path: []const u8, body: []const u8) !Value {
 /// envelope"]).
 const MESSAGE_PROTOCOL = "metanet handles envelope";
 
-/// A request signed by `k` for the default door (`kernel.signed`): the signature part {sender,
+/// A request signed by `k` for the default door (`kernel.full`): the signature part {sender,
 /// protocol, keyID, counterparty: anyone, signature} over the payload's dag-cbor; `key_id` the key ID.
 fn signedBy(a: std.mem.Allocator, k: Key, path: []const u8, body: []const u8, key_id: []const u8) !Value {
     return signedOver(a, k, try payload(a, path, body), key_id);
@@ -1879,7 +1879,7 @@ fn objWorld() !*World {
 
 // ---------------------------------------------------------------- the two request kinds
 
-test "skein next: a signed request (the default door, kernel.signed) is admitted, its sender the principal; the handler runs directly and answers" {
+test "skein next: a signed request (the default door, kernel.full) is admitted, its sender the principal; the handler runs directly and answers" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
@@ -1898,7 +1898,7 @@ test "skein next: a signed request (the default door, kernel.signed) is admitted
     try testing.expectEqualSlices(u8, before, Value.cidOf((try settledOf(w.store(), a, c.admitted)).get("parent")).?);
     const d = try admDoor(w.store(), a, c.admitted);
     try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf(d.get("principal")).?);
-    try testing.expectEqualStrings("kernel.signed", Value.str(d.get("scheme")).?);
+    try testing.expectEqualStrings("kernel.full", Value.str(d.get("scheme")).?);
     const row_c = Value.cidOf(d.get("row")).?;
     try testing.expectEqualStrings("/user", Value.str((try w.store().get(a, row_c)).?.get("path")).?);
     const rn = try logm.routeFactName(a, dispatch.rowOf((try w.store().get(a, row_c)).?).?);
@@ -3303,7 +3303,7 @@ test "runtime stage B (objects, P2): the opening record holds no copy — its ar
     for ([_][]const u8{ "method", "path", "query", "headers", "body" }) |k| try want.put(k, pl.get(k).?);
     var snd = cbor.MapBuilder.init(a);
     try snd.put("key", .{ .bytes = &kk().stranger.public });
-    try snd.put("scheme", S("kernel.signed"));
+    try snd.put("scheme", S("kernel.full"));
     try want.put("sender", snd.value());
     try want.put("passed", .{ .array = &.{} });
     try want.put("id", cbor.cidv(pc));
@@ -5362,9 +5362,9 @@ fn otherS(a: std.mem.Allocator, der: []const u8) ![]u8 {
     return a.dupe(u8, sig.toDer(&buf));
 }
 
-/// The default door's replay key of a signed record (door.zig signedReplayKey).
+/// The default door's replay key of a signed record (door.zig fullReplayKey).
 fn signedKey(a: std.mem.Allocator, rec: Value) ![]u8 {
-    return doorm.signedReplayKey(a, doorm.signedPart(rec.get("signature").?).ok, rec.get("payload").?);
+    return doorm.fullReplayKey(a, doorm.signedPart(rec.get("signature").?).ok, rec.get("payload").?);
 }
 
 test "skein next (WP-K12): one brc104 request is admitted once — a content-type parameter copy and a re-encoded signature are each 409; two honest requests that differ in their nonce pair are both admitted" {
@@ -5406,7 +5406,7 @@ test "skein next (WP-K12): a request signed for the default door is admitted onc
     const flipped = try withSig(a, rec, "signature", .{ .bytes = try otherS(a, Value.bytesOf(rec.get("signature").?.get("signature")).?) });
     try testing.expect(!std.mem.eql(u8, try cbor.cidOfValue(a, flipped), try cbor.cidOfValue(a, rec)));
     // The copy verifies (bsvz's verifySignature takes either S) …
-    try testing.expect((try doorm.signed(a, null, &kk().instance.public, doorm.signedPart(flipped.get("signature").?).ok, flipped.get("payload").?)) == .ok);
+    try testing.expect((try doorm.full(a, null, &kk().instance.public, doorm.signedPart(flipped.get("signature").?).ok, flipped.get("payload").?)) == .ok);
     // … and is the same signed request: refused.
     const r = try w.check(flipped);
     try testing.expect(r == .refused and std.mem.eql(u8, r.refused.code.?, "ERR_REPLAYED"));
@@ -5428,7 +5428,7 @@ test "doors: the default door's signature part — counterparty anyone verified 
         try testing.expectEqual(calls, w.wallet.calls);
         const d = try admDoor(w.store(), a, c.admitted);
         try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf(d.get("principal")).?);
-        try testing.expectEqualStrings("kernel.signed", Value.str(d.get("scheme")).?);
+        try testing.expectEqualStrings("kernel.full", Value.str(d.get("scheme")).?);
         try testing.expectEqualSlices(u8, try signedKey(a, st), Value.cidOf(d.get("unique")).?);
         const r = try w.check(st);
         try testing.expect(r == .refused and std.mem.eql(u8, r.refused.code.?, "ERR_REPLAYED"));
@@ -5451,7 +5451,7 @@ test "doors: the default door's signature part — counterparty anyone verified 
     // Another key: it cannot be verified here, 401.
     const elsewhere = try w1.check(try signedOverTo(a, kk().stranger, &kk().admin.public, pl, "addressed"));
     try testing.expect(elsewhere == .refused and elsewhere.refused.status == 401);
-    try testing.expectEqualStrings("signed: the counterparty is another key (only anyone or this instance's key can be verified here)", elsewhere.refused.reason);
+    try testing.expectEqualStrings("full: the counterparty is another key (only anyone or this instance's key can be verified here)", elsewhere.refused.reason);
     // A field missing: 400.
     for ([_][]const u8{ "sender", "protocol", "keyID", "counterparty", "signature" }) |k| {
         const full = try signedOverTo(a, kk().stranger, null, pl, "missing");
@@ -5469,7 +5469,7 @@ test "doors: the default door's signature part — counterparty anyone verified 
     const tampered = try withSig(a, try signedOverTo(a, kk().stranger, null, pl, "kid-a"), "keyID", S("kid-b"));
     const t = try w1.check(tampered);
     try testing.expect(t == .refused and t.refused.status == 401);
-    try testing.expectEqualStrings("signed: the signature does not verify", t.refused.reason);
+    try testing.expectEqualStrings("full: the signature does not verify", t.refused.reason);
     // No part: no sender — a `user` row refuses 401; an `anyone` row's checks decide.
     const none = try w1.check(try plain(a, "/user", "hi"));
     try testing.expect(none == .refused and none.refused.status == 401);
@@ -5763,7 +5763,7 @@ test "plan-ka-step-contract: an app reads a step by a fact's version (kernel/ste
     try testing.expectEqualStrings("/clockstep", Value.str(rq.get("path")).?);
     try testing.expectEqualStrings("tick tock", Value.bytesOf(rq.get("body")).?);
     try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf(rq.get("sender").?.get("key")).?);
-    try testing.expectEqualStrings("kernel.signed", Value.str(rq.get("sender").?.get("scheme")).?);
+    try testing.expectEqualStrings("kernel.full", Value.str(rq.get("sender").?.get("scheme")).?);
     // Its id: the stored request record, the block its arrival links (one block).
     try testing.expectEqualSlices(u8, try admRequest(w.store(), a, c.admitted), Value.cidOf(rq.get("id")).?);
 
@@ -6694,7 +6694,7 @@ test "a delivery meets the request door: (i) a signed request record addressed t
     try testing.expect(o == .committed);
     const d = try admDoor(w.store(), a, o.committed.admitted);
     try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf(d.get("principal")).?);
-    try testing.expectEqualStrings("kernel.signed", d.get("scheme").?.string);
+    try testing.expectEqualStrings("kernel.full", d.get("scheme").?.string);
     const uk = Value.cidOf(d.get("unique")).?;
     try testing.expectEqualSlices(u8, try signedKey(a, signed), uk);
     try testing.expect((try w.store().events(a, .{ .name = try logm.uniqueFactName(a, uk) })).len == 1);
@@ -6718,7 +6718,7 @@ test "a delivery meets the request door: (i) a signed request record addressed t
     const elsewhere = try signedOverTo(a, kk().stranger, &kk().admin.public, try payload(a, "/messagebox/sendMessage", "hi"), "msg3");
     const ev = try w.enter(try msgDelivery(w, "/heardu", 2, elsewhere));
     try refusedAs(ev, 401, "ERR_AUTH_FAILED");
-    try testing.expectEqualStrings("signed: the counterparty is another key (only anyone or this instance's key can be verified here)", ev.refused.reason);
+    try testing.expectEqualStrings("full: the counterparty is another key (only anyone or this instance's key can be verified here)", ev.refused.reason);
     // (vi) The signed record of (i) again: as a newer version at /heardu, and at /heard2 — the replay
     // key's 409; the same version at /heardu — the taken mark's 409, before the door.
     try nothing(w, try msgDelivery(w, "/heardu", 3, signed), 409, "ERR_REPLAYED");

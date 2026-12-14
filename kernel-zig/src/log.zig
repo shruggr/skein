@@ -12,9 +12,9 @@
 //            passed: [<what each check passed on>], blocks?: [<cids the checks stored>], type?:
 //            <cid>, read?: <link to {source, name, version: bytes, cid}>, relied?: [{source, name,
 //            version: bytes, cid}], unique?: <cid>}. `principal`: the key the row's door proved;
-//            `scheme`: that door's name (`kernel.brc104`, `kernel.signed`, `<app>.<fn>`), with it.
+//            `scheme`: that door's name (`kernel.brc104`, `kernel.full`, `<app>.<fn>`), with it.
 //            `unique`: a proven request's replay key, the CID of what its signature covers (the
-//            kernel's doors, door.zig brc104ReplayKey / signedReplayKey). `blocks`: every
+//            kernel's doors, door.zig brc104ReplayKey / fullReplayKey). `blocks`: every
 //            block written for the arrival. `type`: the type the request's body was mapped by. A
 //            check's `submit` that passed a BEEF: the admitting step's write carried the chain's half
 //            and states the follow fact `<app>/tx/<txid hex>`. `read`: a ping's — the version after
@@ -30,7 +30,7 @@
 //            `path` is the path as signed; the route table matches path[door.base..]. The host hands
 //            the request whole (every header, names lower-cased); the row's DOOR (dispatch.zig
 //            `door`) builds what is kept, and proves who signed it, if anyone:
-//              kernel.signed (the default: a row that names no door) the record whole, nothing
+//              kernel.full (the default: a row that names no door) the record whole, nothing
 //                      stripped. Its signature part is optional: present, {sender: bytes(33),
 //                      protocol: [level, name], keyID: text, counterparty: "anyone" | bytes(33),
 //                      signature: DER bytes}, a signature by `sender` over the dag-cbor of

@@ -13,11 +13,11 @@
 //                                    the request itself), "user" (any proven sender), "root",
 //                                    or "<app>.<role>". An event row names none (an event has no
 //                                    principal)
-//        door?: "kernel.brc104" | "kernel.signed" | "<app>.<fn>",
+//        door?: "kernel.brc104" | "kernel.full" | "<app>.<fn>",
 //                                    request and read rows: the DOOR the kernel runs on the request
 //                                    after the row is found — it proves who signed it, if anyone, and
 //                                    builds the request the row goes on with (scheduler.zig openDoor;
-//                                    door.zig). None: `kernel.signed`, the default (the request whole;
+//                                    door.zig). None: `kernel.full`, the default (the request whole;
 //                                    a signature part, when there is one, verified). An app's door is
 //                                    a function of its program, run as a check is. An event row names
 //                                    none
@@ -81,8 +81,8 @@ pub const Row = struct {
     /// Request types by hash: the type a request row names, `type: "<CID text of its module>"`, as
     /// stored (null: none). Its body is mapped by that module at entry (scheduler.zig typedAdmit).
     type: ?Value = null,
-    /// The door the row names, as written ("kernel.brc104", "kernel.signed", "<app>.<fn>"); null:
-    /// none (the default, `kernel.signed`).
+    /// The door the row names, as written ("kernel.brc104", "kernel.full", "<app>.<fn>"); null:
+    /// none (the default, `kernel.full`).
     door: ?[]const u8 = null,
     /// The row as stored (every field, the handler's settings included).
     value: Value,
@@ -93,9 +93,9 @@ pub const Row = struct {
 };
 
 /// The kernel app's doors a row may name (`kernel.<door>`, door.zig).
-pub const kernel_doors = [_][]const u8{ "brc104", "signed" };
+pub const kernel_doors = [_][]const u8{ "brc104", "full" };
 
-/// Whether `s` names a door: one of the kernel's (`kernel.brc104`, `kernel.signed`) or an app's
+/// Whether `s` names a door: one of the kernel's (`kernel.brc104`, `kernel.full`) or an app's
 /// function ("<app>.<fn>").
 pub fn isDoor(s: []const u8) bool {
     if (std.mem.startsWith(u8, s, "kernel.")) {
@@ -169,8 +169,8 @@ pub fn problem(a: std.mem.Allocator, v: Value) !?[]u8 {
         const role = Value.str(v.get("role")) orelse return try a.dupe(u8, "role: every request and read row names its role (anyone, user, root or <app>.<role>): nothing is open by omission");
         if (!isRowRole(role)) return try std.fmt.allocPrint(a, "role {s}: anyone, user, root or <app>.<role>", .{try json.quoted(a, role)});
         if (v.get("door")) |dv| if (dv != .null) {
-            const d = Value.str(dv) orelse return try a.dupe(u8, "door: \"kernel.brc104\", \"kernel.signed\" or \"<app>.<fn>\"");
-            if (!isDoor(d)) return try std.fmt.allocPrint(a, "door {s}: \"kernel.brc104\", \"kernel.signed\" or \"<app>.<fn>\"", .{try json.quoted(a, d)});
+            const d = Value.str(dv) orelse return try a.dupe(u8, "door: \"kernel.brc104\", \"kernel.full\" or \"<app>.<fn>\"");
+            if (!isDoor(d)) return try std.fmt.allocPrint(a, "door {s}: \"kernel.brc104\", \"kernel.full\" or \"<app>.<fn>\"", .{try json.quoted(a, d)});
         };
     }
     var n_checks: usize = 0;

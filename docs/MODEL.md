@@ -147,7 +147,7 @@ When a request arrives, the kernel:
 the body) and gathers nothing. A row names its door with `door`; a row that names none has the
 default door. There are three kinds:
 
-- `kernel.signed`, **the default door**: the request is kept whole, nothing stripped. It may carry a
+- `kernel.full`, **the default door**: the request is kept whole, nothing stripped. It may carry a
   signature part `{sender, protocol: [level, name], keyID, counterparty, signature}` over the
   dag-cbor of its `{method, path, query, headers, body}`. Counterparty `anyone`: the kernel verifies
   it with public keys alone; counterparty this instance's identity key: the instance's wallet
@@ -208,7 +208,7 @@ when its thread ends: the ending step asks the host's signer and keeps the signa
 step's `client`, `{scheme, version, identityKey, nonce, yourNonce, requestId, signature}`, which the
 host writes as the six `x-bsv-auth-*` headers. So every signature made with an instance's key is
 made in a step and kept in it.
-<!-- kernel-zig/src/scheduler.zig enterRequest, openDoor, brc104Door, signedDoor, appDoor, gateRow; door.zig; dispatch.zig (match, isDoor) -->
+<!-- kernel-zig/src/scheduler.zig enterRequest, openDoor, brc104Door, fullDoor, appDoor, gateRow; door.zig; dispatch.zig (match, isDoor) -->
 
 ## The same request is the same thread
 

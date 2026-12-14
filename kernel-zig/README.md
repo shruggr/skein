@@ -12,7 +12,7 @@ stores in memory.
 **skein next (store format 38).** An
 instance is its steps, a store, a route table with roles, and programs. An arrival earns its
 admitting step in one of two ways: its SENDER is proven (by the door its row names, door.zig and
-scheduler.zig openDoor: `kernel.brc104` reads the request's x-bsv-auth-* headers, `kernel.signed`,
+scheduler.zig openDoor: `kernel.brc104` reads the request's x-bsv-auth-* headers, `kernel.full`,
 the default, a signature part {sender, protocol, keyID, counterparty, signature}, an app's door
 `<app>.<fn>` run as a check is; the host hands every request whole and gathers nothing) or its CONTENT is proven (its row's checks: the chain app's `chain.beef`, which asks the
 host's chain; a proof check). ONE KERNEL CALL (plan-ka-stage5): `skein_enter(store, {arrival,
@@ -384,7 +384,7 @@ text on every host.
 | `index.zig`, `store.zig` | the index as ordered keys beside the blocks, and the store interface the kernel sees |
 | `dispatch.zig` | the route table: rows, their checks and the fold of `kernel/route/…` |
 | `grants.zig` | roles, grants and the gate |
-| `door.zig`, `authfetch.zig`, `signer.zig` | the kernel's two doors (`kernel.brc104`: the record built from the x-bsv-auth-* headers, its check; `kernel.signed`: the signature part's check), the replay keys, BRC-104's request framing, the kernel's own key questions |
+| `door.zig`, `authfetch.zig`, `signer.zig` | the kernel's two doors (`kernel.brc104`: the record built from the x-bsv-auth-* headers, its check; `kernel.full`: the signature part's check), the replay keys, BRC-104's request framing, the kernel's own key questions |
 | `heads.zig`, `on.zig`, `programs.zig` | heads as facts and the install rule (`kernel/code`); subscriptions; program records |
 | `boot_rules.zig`, `boot_manifest.zig`, `boot_json.zig` | the install rules the `{image}` call runs: an image's files and its apps' manifests checked, the image record built |
 | `chain_module.zig`, `chain_methods.zig` | the chain module the host runs (`zig build chain`) and its methods |

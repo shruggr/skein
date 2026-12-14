@@ -93,7 +93,7 @@ A row says which requests reach which function. Every row has a `kind` and a `ha
   role, no path, no door.
 
 `door` names what reads the request and proves its sender (§4, "Doors"): `kernel.brc104` (a wallet's
-BRC-104 request), `kernel.signed` (the default, when the row names none), or `<app>.<fn>`, a door
+BRC-104 request), `kernel.full` (the default, when the row names none), or `<app>.<fn>`, a door
 function of an app's program.
 
 `path` is the request's path (the `/@<handle>` mount, when there is one, is cut off first). An app's
@@ -319,7 +319,7 @@ answers 500.
 A request is unsigned or signed. An unsigned request is identified by its content (the record its
 door stored, its body mapped by the row's type): the same request sent again is the same thread and
 gets the same answer, and is handled once. A request whose door proved a sender (`kernel.brc104` or
-`kernel.signed`) is admitted once; sending the same signed request again is refused `409
+`kernel.full`) is admitted once; sending the same signed request again is refused `409
 ERR_REPLAYED`. `sender` names the proven key and, as `scheme`, the door that proved it.
 
 ### Doors
@@ -328,7 +328,7 @@ A row names its door (`door`); a row that names none has the kernel's default do
 every request whole (method, path, query, every header lower-cased, the body); the door decides what
 is stored and who sent it, before the role, the type and the checks.
 
-- `kernel.signed` (default): the request whole. A signature part `{sender: bytes(33), protocol:
+- `kernel.full` (default): the request whole. A signature part `{sender: bytes(33), protocol:
   [level, name], keyID: text, counterparty: "anyone" | bytes(33), signature: DER}` over the dag-cbor
   of `{method, path, query, headers, body}` proves the sender: counterparty `anyone` with public keys
   alone, counterparty this instance's identity key through the instance's wallet; another
@@ -340,7 +340,7 @@ is stored and who sent it, before the role, the type and the checks.
   (deterministic, writes nothing, no wallet), is handed `{request, signature?, row}` (the request as it
   arrived) and answers `.{ .admit = .{ .request, .identity } }` (the request to store, and the sender
   it proves, if any) or `.{ .refuse = … }`. `sk.doors.noHeaders` is one the SDK provides: the request
-  with no headers and no sender, for requests the host produces (the chain app's `chain.internal`).
+  with no headers and no sender, for requests the host produces (the chain app's `chain.noHeaders`).
 
 A signature the row's door does not prove gives no sender, and the role decides.
 

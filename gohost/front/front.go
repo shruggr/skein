@@ -11,7 +11,7 @@
 // The host only routes (plan-ka-doors): every request is handed to the kernel whole — its method,
 // path, query, every header (names lower-cased) and its body — and the route's row names the door that
 // reads it (the kernel's `kernel.brc104` reads the x-bsv-auth-* headers, its session and its signature;
-// the default door, `kernel.signed`, a record's signature part). The host gathers no auth header and
+// the default door, `kernel.full`, a record's signature part). The host gathers no auth header and
 // refuses none. The BRC-103 handshake, `POST /.well-known/auth`, is a request like any other: the
 // instance's row `kernel.session` answers it in a step and states the session as its fact. Nothing is
 // signed here: a kernel answer that carries a brc104 signature part (made by the kernel's call to the
@@ -253,7 +253,7 @@ func writeNoInstance(w http.ResponseWriter, h string) {
 //
 // What the caller has done before calling, by the door of the row its path meets:
 //   - none (rec.Signature nil): nothing more; the row's door proves no sender and its role decides.
-//   - the default door (`kernel.signed`; a host service handing a request in, SPEC 2): the record's
+//   - the default door (`kernel.full`; a host service handing a request in, SPEC 2): the record's
 //     signature part, made by package signed — {sender, protocol, keyID, counterparty, signature}
 //     over the dag-cbor of rec.Payload(), the {method, path, query, headers, body} the kernel gets.
 //   - `kernel.brc104` (a wallet's BRC-104 request taken off some carrier): its x-bsv-auth-* headers

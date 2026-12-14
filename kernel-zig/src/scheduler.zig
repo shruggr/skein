@@ -432,7 +432,7 @@ pub const Runtime = struct {
     const Pkg = struct {
         record: Value,
         principal: ?[]const u8 = null,
-        /// The door that proved `principal` (its name: kernel.brc104, kernel.signed, <app>.<fn>).
+        /// The door that proved `principal` (its name: kernel.brc104, kernel.full, <app>.<fn>).
         scheme: ?[]const u8 = null,
         /// The replay key a proven request record is admitted once by (the door's: openDoor), written as
         /// the admitting step's `door.unique` and `kernel/unique/<key>`; null: no signature.
@@ -810,21 +810,21 @@ pub const Runtime = struct {
         refused: Refusal,
     };
 
-    /// THE DOOR the row names (`door`; none: `kernel.signed`, the default), run on the request
+    /// THE DOOR the row names (`door`; none: `kernel.full`, the default), run on the request
     /// record `rec` as it arrived — a request's, or a subscription's delivered fact that is a request
     /// record. It proves who signed it, if anyone, and builds the request the row goes on with:
     /// - `kernel.brc104` (brc104Door): only the headers BRC-104 signs; the `x-bsv-auth-*` headers,
     ///   when there are any, read into the brc104 signature part and verified (the session, the
     ///   wallet's derived key);
-    /// - `kernel.signed` (signedDoor): the record whole; its signature part, when it has one,
+    /// - `kernel.full` (fullDoor): the record whole; its signature part, when it has one,
     ///   verified;
     /// - `<app>.<fn>` (appDoor): the app's function, run as a check is.
     /// A signature the row's door does not prove (a brc104 request at a default-door row, a signature
     /// part at a brc104 row, none at all) proves no one: the role decides.
     fn openDoor(rt: *Runtime, a: std.mem.Allocator, g: Self, rows: []const dispatch.Row, row: dispatch.Row, rec: Value, at: i64) !Opened {
-        const name = row.door orelse doorm.SIGNED;
+        const name = row.door orelse doorm.FULL;
         if (std.mem.eql(u8, name, doorm.BRC104)) return rt.brc104Door(a, rec);
-        if (std.mem.eql(u8, name, doorm.SIGNED)) return rt.signedDoor(a, g, rec);
+        if (std.mem.eql(u8, name, doorm.FULL)) return rt.fullDoor(a, g, rec);
         return rt.appDoor(a, g, rows, name, row, rec, at);
     }
 
@@ -875,24 +875,24 @@ pub const Runtime = struct {
         return w;
     }
 
-    /// `kernel.signed`, the default door: the record whole, nothing stripped. No signature part: no
+    /// `kernel.full`, the default door: the record whole, nothing stripped. No signature part: no
     /// sender. A signature part (door.zig signedPart: every field there and of its shape, else 400):
-    /// admitted once (door.zig signedReplayKey: 409), then verified (door.zig signed: counterparty
+    /// admitted once (door.zig fullReplayKey: 409), then verified (door.zig full: counterparty
     /// anyone with public keys alone; this instance's key through the wallet's derived key; any
     /// other: 401).
-    fn signedDoor(rt: *Runtime, a: std.mem.Allocator, g: Self, rec: Value) !Opened {
+    fn fullDoor(rt: *Runtime, a: std.mem.Allocator, g: Self, rec: Value) !Opened {
         const sig = rec.get("signature") orelse return .{ .ok = .{ .record = rec } };
         const part = switch (doorm.signedPart(sig)) {
             .refused => |x| return doorRefusal(x),
             .ok => |p| p,
         };
         const payload = rec.get("payload").?;
-        const uk = try doorm.signedReplayKey(a, part, payload);
+        const uk = try doorm.fullReplayKey(a, part, payload);
         if (try admittedOnce(a, rt.store, uk)) |x| return .{ .refused = x };
         const w = rt.doorSigner();
-        return switch (try doorm.signed(a, w, g.identity, part, payload)) {
+        return switch (try doorm.full(a, w, g.identity, part, payload)) {
             .refused => |x| doorRefusal(x),
-            .ok => |k| .{ .ok = .{ .record = rec, .principal = k, .scheme = doorm.SIGNED, .unique = uk } },
+            .ok => |k| .{ .ok = .{ .record = rec, .principal = k, .scheme = doorm.FULL, .unique = uk } },
         };
     }
 
