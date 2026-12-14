@@ -29,7 +29,8 @@ skein-onboard. Nothing of it is released. The released line (0.9.x, CHANGES.md) 
 and does not read these stores.
 
 Built and tested: the wasm kernel and its one call; steps and the route table as facts; the native Go
-host with the host instance and the chain instance; unsigned, BRC-104 and `signed` requests; the chain
+host with the host instance and the chain instance; a row names its door (`kernel.brc104`, the default
+`kernel.signed`, or an app's), the host only routing; the chain
 (submit; the chain app with its check `chain.beef`, its function `chain.follow`, and the host's
 proofs, stale proofs, spends and rejections brought to its rows; a BEEF kept taken apart); `on` within an
 instance; subscriptions between instances, whose delivery carries the fact and meets the request door;
@@ -37,7 +38,7 @@ the signer app and the onboard app.
 
 Not built, or open:
 
-- A signed client (`brc104` or `signed`) whose request got `504 ERR_TIMEOUT` (a host started with
+- A signed client (BRC-104, or a default-door signature part) whose request got `504 ERR_TIMEOUT` (a host started with
   `-answer-wait` set) or `503 ERR_STOPPING` has no way today to fetch that thread's answer. An unsigned
   client sends the identical request again.
 - No tool builds an app's records for installing it into a running instance; apps are installed from

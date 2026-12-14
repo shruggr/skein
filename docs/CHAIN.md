@@ -178,8 +178,8 @@ position (the module's read `bump`).
   one row of its own: `POST /chain/reject` (role `chain.status`, granted at its make to the
   broadcaster's own service key; handler `chain.reject`). The broadcaster's rejection `{txid, reason}`
   comes there signed; the chain app makes it ONE statement — the request `POST /chain/rejected/<txid>`,
-  signed through the signer app with the instance's key, addressed to anyone (the `signed` scheme
-  without a recipient) — and states it as `chain/rejected/<txid>`. The service hands that record to
+  signed through the signer app with the instance's key, counterparty anyone (the kernel's default
+  door's signature part) — and states it as `chain/rejected/<txid>`. The service hands that record to
   every follower; each make grants `chain.status` to the `chain` instance's key, so the followers'
   row takes it, once per follower (a copy again is `409 ERR_REPLAYED`).
 <!-- gohost/host/host.go; gohost/hostflags/hostflags.go; gohost/chain/status/status.go;

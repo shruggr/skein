@@ -55,7 +55,7 @@ On a new home the host makes two instances:
   /chain/reject`, where the broadcaster's rejection of a transaction is taken and made one signed
   statement for every follower (CHAIN.md).
 
-Both are born **unclaimed**: nobody is root. The first signed `POST /kernel/claim` to an instance makes
+Both are born **unclaimed**: nobody is root. The first BRC-104 `POST /kernel/claim` to an instance makes
 its sender root, and removes the claim row in the same step. Claim the host instance before you expose
 the host: until then, anyone may.
 <!-- gohost/host/hosting.go:1-25, chaininst.go; gohost/chainimage/image/etc/apps.json -->
@@ -102,28 +102,33 @@ calling the kernel. An instance's origin is `-instance-origin` (default `http://
 
 ## Requests and answers
 
-A request is unsigned or signed.
+The host only routes: it hands every request to the kernel whole (method, path, query, every header
+with its name lower-cased, the body) and gathers or refuses nothing for its auth headers. The route's
+row names the door that reads it (MODEL.md, "Doors"):
 
 - **Unsigned**: plain HTTP. The same unsigned request is the same thread (MODEL.md).
-- **BRC-104**: the client shakes hands at the instance's `POST /.well-known/auth` and signs each request
-  with BRC-104 headers (go-sdk's `authhttp.AuthFetch`, ts-sdk's `AuthFetch`). The handshake is the
-  instance's own row (`kernel.session`): a recorded thread whose one step states the session as a fact
-  of the instance (MODEL.md). The host only gathers the six `x-bsv-auth-*` headers into the record's
-  signature (`400 ERR_AUTH_MALFORMED` when they are not all there); the kernel checks the session (`401
-  ERR_SESSION`), the nonce (`409 ERR_REPLAYED`) and the signature itself. The answer of a thread that
-  handled the request is signed for the client: the host renders the signature part its ending step
-  keeps as the `x-bsv-auth-*` headers. Every refusal and a read row's answer are plain; a BRC-104
-  client library takes a plain answer as an error (go-sdk: `server failed to authenticate`), and on a
-  plain `401` it shakes hands again and sends the request once more.
-- **`signed`**: a request record a host service hands in (not over HTTP), signed by its sender under
-  `[2, "metanet handles envelope"]`, key ID `send`, counterparty anyone, over dag-cbor
-  `{sender, recipient, nonce, payload}` (`gohost/signed`). The kernel checks it.
+- **BRC-104**, at a row naming `kernel.brc104` (the kernel rows, the host app's, the onboard,
+  messagebox and accounts rows a wallet reaches): the client shakes hands at the instance's `POST
+  /.well-known/auth` and signs each request with BRC-104 headers (go-sdk's `authhttp.AuthFetch`,
+  ts-sdk's `AuthFetch`). The handshake is the instance's own row (`kernel.session`): a recorded thread
+  whose one step states the session as a fact of the instance (MODEL.md). The kernel's door reads the
+  six `x-bsv-auth-*` headers (`400 ERR_AUTH_MALFORMED` when they are not all there), checks the session
+  (`401 ERR_SESSION`), the nonce (`409 ERR_REPLAYED`) and the signature. The answer of a thread that
+  handled the request is signed for the client: when a kernel answer carries a signature part, the
+  host renders it as the `x-bsv-auth-*` headers. Every refusal and a read row's answer are plain; a
+  BRC-104 client library takes a plain answer as an error (go-sdk: `server failed to authenticate`),
+  and on a plain `401` it shakes hands again and sends the request once more. A BRC-104 request at a
+  row with another door has no sender (its headers are only headers): the row's role decides.
+- **Signed for the default door** (a row naming no door): a request record a host service hands in
+  (not over HTTP, `Front.ServeRecord`) with a signature part `{sender, protocol, keyID, counterparty,
+  signature}` made by `gohost/signed`: `[2, "metanet handles envelope"]`, a fresh key ID,
+  counterparty `anyone` or the instance's identity key, over the dag-cbor of the record's payload. The
+  kernel checks it.
 
 The kernel's refusals and the host's own errors are JSON `{"status":"error","code","description"}`. The
 host's codes: `ERR_NO_INSTANCE` 404, `ERR_BAD_REQUEST` 400, `ERR_TOO_LARGE` 413, `ERR_BUSY` 503,
-`ERR_STOPPING` 503, `ERR_TIMEOUT` 504 (a set `-answer-wait` run out), `ERR_SIGNED` 401 (a host started
-without BRC-104), `ERR_HOST` 500.
-<!-- gohost/front/front.go; record.go; signed.go gather, rendered; reply.go writeAnswer -->
+`ERR_STOPPING` 503, `ERR_TIMEOUT` 504 (a set `-answer-wait` run out), `ERR_HOST` 500.
+<!-- gohost/front/front.go; record.go; signed.go rendered; reply.go writeAnswer -->
 
 A request that starts a thread waits for the thread's answer. `-request-timeout` covers the request
 up to the commit; the wait after it is `-answer-wait`'s alone: 0 (the default) is no limit, the
@@ -274,7 +279,7 @@ Skein's host's own choices, which another host may do differently:
 
 Two settings a host built from these parts must give: `boot.Config.Kernel` (the kernel added to an image
 that carries none; without it such an image has no kernel), and `pool.Config.BRC104` (without it,
-answers to BRC-104 requests stand unsigned and the front answers `500 ERR_HOST`).
+answers to BRC-104 requests stand unsigned and are written plain, which a BRC-104 client refuses).
 <!-- gohost/boot/boot.go:66-77, :318-337; gohost/pool/pool.go:68-100 -->
 
 Today the services in `due`, `follow` and `chain/status` take a `*pool.Pool`, so they come with skein's

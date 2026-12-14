@@ -28,7 +28,19 @@ A new design in place of the released line; it does not read the released stores
   the request's body and names the type in the door; the checks, the handler and an app reading the
   step are handed the type's object and its `ids`. `stateTyped` states a typed fact the same way. A
   type's refusal is answered as given. The SDK has the `types` module and the BRC-33 type.
-- Store format 36. A home made at an earlier format is not read; it is made again.
+- Store format 38. A home made at an earlier format is not read; it is made again.
+- The doors (format 38). A row names its door (`door`): `kernel.brc104` (the kernel reads a wallet's
+  x-bsv-auth-* headers, its session and signature; the stored request keeps the signed headers only),
+  `kernel.signed`, the default (the request whole; an optional signature part `{sender, protocol,
+  keyID, counterparty, signature}` over the payload's dag-cbor, counterparty `anyone` or this
+  instance's key; it replaces the `signed` scheme's `{scheme, sender, recipient?, nonce}`), or an
+  app's `<app>.<fn>` (a door function of its program, run as a check is; the SDK's
+  `sk.doors.noHeaders` for requests the host produces). The host only routes: it hands every request
+  whole and no longer gathers or refuses auth headers (`ERR_SIGNED` and the auth module's `request`
+  op are gone); it renders a signed answer when the kernel's answer carries one. The fixed header
+  strip and `door.received` are gone; an unsigned request's identity is the hash of the record its
+  door stored. The kernel rows, the host app's rows and the onboard, messagebox and accounts user rows
+  name `kernel.brc104`.
 - The step is the contract between the kernel and the host (format 34). The settled step holds its
   time (`at`), its `fuel` and its own `arrival` — a link to the block it arrived as (the request
   record, a delivery's package, the chain's status record, the image record), `{due: null}`, or the

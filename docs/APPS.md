@@ -84,13 +84,17 @@ The fields. Any other field refuses the install. <!-- kernel-zig/src/boot_manife
 
 A row says which requests reach which function. Every row has a `kind` and a `handler`.
 
-- `request`: `{kind, path, prefix?, role, type?, checks?, handler}`. A request that may change state.
-  The handler is a **class** of the app: the request starts a thread of it. `type` is the CID text of a
-  type module (§4, "Request types").
-- `read`: `{kind, path, prefix?, role, handler}`. A request that changes nothing. The handler is a
-  **read** function and answers at once. A read row has no checks.
+- `request`: `{kind, path, prefix?, role, door?, type?, checks?, handler}`. A request that may change
+  state. The handler is a **class** of the app: the request starts a thread of it. `type` is the CID
+  text of a type module (§4, "Request types").
+- `read`: `{kind, path, prefix?, role, door?, handler}`. A request that changes nothing. The handler
+  is a **read** function and answers at once. A read row has no checks.
 - `event`: `{kind, name, checks?, handler}`. A chain fact the app subscribed to (§5, CHAIN.md). No
-  role, no path.
+  role, no path, no door.
+
+`door` names what reads the request and proves its sender (§4, "Doors"): `kernel.brc104` (a wallet's
+BRC-104 request), `kernel.signed` (the default, when the row names none), or `<app>.<fn>`, a door
+function of an app's program.
 
 `path` is the request's path (the `/@<handle>` mount, when there is one, is cut off first). An app's
 own rows have paths under `/<app>` and event names under `<app>`; an image's own rows (§14) may take
@@ -100,8 +104,8 @@ the exact path if there is one, else the longest prefix.
 
 `role` is who may send:
 
-- `anyone`: any request, signed or not;
-- `user`: a signed request (any proven sender);
+- `anyone`: any request, whether its door proved a sender or not;
+- `user`: a request whose door proved a sender;
 - `root`: the instance's root;
 - `<app>.<role>`: a key root granted that role.
 
@@ -312,10 +316,33 @@ text. A thread that fails answers 500 with its error message. A done value that 
 answers 500.
 <!-- kernel-zig/src/scheduler.zig:200-237, 1674-1686 -->
 
-A request is unsigned or signed. An unsigned request is identified by its content: the same request
-sent again is the same thread and gets the same answer, and is handled once. A signed request (the
-`brc104` or `signed` scheme, see [HOST.md](HOST.md)) is admitted once; sending the same signed request
-again is refused `409 ERR_REPLAYED`. `sender` names the proven key and its scheme.
+A request is unsigned or signed. An unsigned request is identified by its content (the record its
+door stored, its body mapped by the row's type): the same request sent again is the same thread and
+gets the same answer, and is handled once. A request whose door proved a sender (`kernel.brc104` or
+`kernel.signed`) is admitted once; sending the same signed request again is refused `409
+ERR_REPLAYED`. `sender` names the proven key and, as `scheme`, the door that proved it.
+
+### Doors
+
+A row names its door (`door`); a row that names none has the kernel's default door. The host hands
+every request whole (method, path, query, every header lower-cased, the body); the door decides what
+is stored and who sent it, before the role, the type and the checks.
+
+- `kernel.signed` (default): the request whole. A signature part `{sender: bytes(33), protocol:
+  [level, name], keyID: text, counterparty: "anyone" | bytes(33), signature: DER}` over the dag-cbor
+  of `{method, path, query, headers, body}` proves the sender: counterparty `anyone` with public keys
+  alone, counterparty this instance's identity key through the instance's wallet; another
+  counterparty `401`, a malformed part `400`. No part: no sender.
+- `kernel.brc104`: the request's `x-bsv-auth-*` headers read by the kernel; the request stored with
+  its signed headers only; the session and signature checked (HOST.md); the answer signed.
+- `<app>.<fn>`: a door function of the app's program (`.doors` in `sk.program`, signature
+  `fn (d: *sk.Door, in: sk.DoorInput) anyerror!sk.DoorAnswer`). It runs as a check runs
+  (deterministic, writes nothing, no wallet), is handed `{request, signature?, row}` (the request as it
+  arrived) and answers `.{ .admit = .{ .request, .identity } }` (the request to store, and the sender
+  it proves, if any) or `.{ .refuse = … }`. `sk.doors.noHeaders` is one the SDK provides: the request
+  with no headers and no sender, for requests the host produces (the chain app's `chain.internal`).
+
+A signature the row's door does not prove gives no sender, and the role decides.
 
 ### Request types
 
@@ -427,8 +454,8 @@ const req = made.arrival.request;                             // req.sender, req
 
 `sk.stepQuery(a, tick)` is `{name: "kernel/step", after: {tick, i: -1}, limit: 1}`: the step at that
 tick. `sk.threadQuery(a, t)` is `{name: "kernel/thread/<t>", limit: 1}`: the thread's first row.
-`sender` is the key the kernel proved (a `brc104` request's identity key, a `signed` request's
-sender); an unsigned request has none. A step exists only because the kernel admitted what arrived,
+`sender` is the key the row's door proved (a BRC-104 request's identity key, a signature part's
+sender, an app door's identity); an unsigned request has none. A step exists only because the kernel admitted what arrived,
 so what the walk finds is what the kernel checked.
 <!-- skein-sdk lib/thread.zig StepRecord, stepRecordOf, stepQuery, threadQuery; kernel-zig/src/scheduler.zig factView -->
 
@@ -455,10 +482,10 @@ is:
 2. bookkeeping that proves nothing about the fact: the subscription is live, else `403
    ERR_NOT_SUBSCRIBED`; the version is newer than the last one this row took, else `409
    ERR_NOT_NEWER`;
-3. the door: if the fact is a signed request record, the kernel verifies its signature as it verifies a
-   request's (a `signed` record must be addressed to this instance's key, else `401`), and the signer is
-   the sender; that record is admitted once in this instance, and `409 ERR_REPLAYED` after that. Any
-   other fact has no sender;
+3. the door the row names: if the fact is a request record, the door proves its sender as it proves a
+   request's (the default door: its signature part, counterparty `anyone` or this instance's key,
+   else `401`); a proven record is admitted once in this instance, and `409 ERR_REPLAYED` after that.
+   The record is kept as delivered. Any other fact has no sender;
 4. the row's role: `anyone` takes a fact with no sender, and such a row names at least one check, as
    every `anyone` request row does; any other role needs a sender who holds it (`401` with no sender,
    `403` when the sender does not hold it);
@@ -480,8 +507,7 @@ checks get `in.firing = {name, record}` and no door applies (CHAIN.md, "Subject 
 
 `facts` cannot read another instance: its only `source` is `"chain"` (CHAIN.md), and any other source
 is refused as a malformed query.
-<!-- kernel-zig/src/scheduler.zig:757-884 (doorOf, enterSub), :1150-1170 (checkArg), :2386-2398
-(the firing); program.zig:150-165; skein-sdk lib/thread.zig Firing, checkInputOf; lib/sk.zig subscribe
+<!-- kernel-zig/src/scheduler.zig (openDoor, enterSub, checkArg, the firing); program.zig:150-165; skein-sdk lib/thread.zig Firing, checkInputOf; lib/sk.zig subscribe
 (skein 7b884db, skein-sdk a14d9db) -->
 
 ## 6. Files

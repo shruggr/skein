@@ -131,17 +131,42 @@ which handler starts. Routes come from the apps' manifests and root's own rows (
 
 When a request arrives, the kernel:
 
-1. finds the row by path (an exact path first, then the longest prefix row);
-2. applies the **door**: if the request is signed, the kernel verifies the signature itself and
-   records the sender (a BRC-104 request must also name a session of this instance, below); the
-   row's **role** says who may send (`anyone`, `user` = any proven sender, `root`, or
-   `<app>.<role>`, a role an app declares and root grants);
+1. finds the row by path (an exact path first, then the longest prefix row; none: `404`);
+2. opens the **door the row names** (below): the door is handed the request as it arrived and
+   answers the request as stored and, when it proves one, the sender; then the row's **role** says
+   who may send (`anyone`, `user` = any proven sender, `root`, or `<app>.<role>`, a role an app
+   declares and root grants);
 3. if the row names a **type** (below), maps the request's body with it;
 4. runs the row's **checks**, in order. A check is a function of an app: it reads the instance and
    answers **pass** (optionally handing a value on to the handler) or **refuse** (`{status, code?,
    reason}`). A check writes nothing.
 5. If every check passes, the call's step is the request's **admitting step**. The handler is the next
    step.
+
+**Doors.** The host only routes: it hands the request whole (method, path, query, every header,
+the body) and gathers nothing. A row names its door with `door`; a row that names none has the
+default door. There are three kinds:
+
+- `kernel.signed`, **the default door**: the request is kept whole, nothing stripped. It may carry a
+  signature part `{sender, protocol: [level, name], keyID, counterparty, signature}` over the
+  dag-cbor of its `{method, path, query, headers, body}`. Counterparty `anyone`: the kernel verifies
+  it with public keys alone; counterparty this instance's identity key: the instance's wallet
+  derives the sender's key and the kernel verifies; any other counterparty (or a field missing,
+  `400`) is refused (`401`). A request with no signature part has no sender: the role decides. A
+  signed request is admitted once (its key: sender, protocol, key ID, counterparty and the signed
+  bytes; `409 ERR_REPLAYED` after that).
+- `kernel.brc104`, **the BRC-104 door**, for rows a wallet reaches: it reads the request's
+  `x-bsv-auth-*` headers itself, stores the request with the signed headers only (BRC-104 signs
+  `content-type`, `authorization` and `x-bsv-*`) and the signature part it read, checks the session
+  (below) and the signature, and admits each signed request once. With no auth headers: no sender.
+- `<app>.<fn>`, **an app's door**: a function of the app's program, run as a check is (deterministic,
+  writes nothing, no wallet). It is handed the request as it arrived (and its signature part, if
+  any) and the row, and answers the request to store and, if it proves one, the sender's key, or a
+  refusal. The SDK's `sk.doors.noHeaders` is one: a request the host produced (the chain app's
+  messages), its headers dropped, no sender.
+
+A signature the row's door does not prove (a BRC-104 request at a default-door row, a signature part
+at a BRC-104 row) gives no sender: the role decides, and nothing more is refused.
 
 **Request types.** A row may name a type: the hash of a **type module**, a wasm module in the instance
 that maps a body into the store (`map`: a stored form and the blocks it links) and back (`hydrate`: the
@@ -180,17 +205,19 @@ nonce>` `{nonce, peer, peer_nonce}` and ends done with the `initialResponse`. Th
 BRC-104 request only when its `x-bsv-auth-your-nonce` names such a fact of this instance and the
 fact's `peer` is the request's key (else `401 ERR_SESSION`). A BRC-104 request's answer is signed
 when its thread ends: the ending step asks the host's signer and keeps the signature part on the
-step's `client`, `{scheme, version, identityKey, nonce, yourNonce, requestId, signature}`. So every
-signature made with an instance's key is made in a step and kept in it.
-<!-- kernel-zig/src/scheduler.zig:690-798 (enterRequest, doorOf: replay, signature, row, gate); dispatch.zig:301 (match) -->
+step's `client`, `{scheme, version, identityKey, nonce, yourNonce, requestId, signature}`, which the
+host writes as the six `x-bsv-auth-*` headers. So every signature made with an instance's key is
+made in a step and kept in it.
+<!-- kernel-zig/src/scheduler.zig enterRequest, openDoor, brc104Door, signedDoor, appDoor, gateRow; door.zig; dispatch.zig (match, isDoor) -->
 
 ## The same request is the same thread
 
 A thread's ID is the hash of what it is: what it runs, what caused it, and its place among what that
-cause created. Nothing is added to make two IDs differ. So the same unsigned request (same method,
-path, query, headers and body) to the same route is **one thread**, however often it arrives: it is
-handled once, and every copy gets that thread's answer. A signed request carries its signature and
-nonce, so each signed request is its own thread; a signed request is admitted at most once.
+cause created. Nothing is added to make two IDs differ. A request's identity is the hash of the record
+stored: the one its door built, its body mapped by the row's type. So the same unsigned request (the
+same stored method, path, query, headers and body) to the same route is **one thread**, however often
+it arrives: it is handled once, and every copy gets that thread's answer. A signed request carries
+its signature, so each signed request is its own thread; a signed request is admitted at most once.
 
 ## Time, randomness and fuel
 
@@ -235,9 +262,9 @@ Two kinds, one idea: a fact being stated starts a thread.
   fact itself (its name, version and content) to the subscriber, and the kernel passes it in as a
   request to that row. First comes bookkeeping that proves nothing: the subscription is live (else
   `403`) and the version is newer than the last one this row took (else `409`). Then the fact meets the
-  door a request meets. If the fact is a signed request record addressed to this instance's key, the
-  kernel verifies the signature, the signer is the sender, and that record is admitted once in this
-  instance (`409 ERR_REPLAYED` after that). Anything else has no sender. The row's role decides who
+  door the subscribed row names. If the fact is a request record, the row's door proves its sender as
+  it would a request's (the default door: its signature part; once in this instance, `409
+  ERR_REPLAYED` after that), and the record is kept as delivered. Anything else has no sender. The row's role decides who
   gets in: with no sender, only a row whose role is `anyone`, which names at least one check. Then the
   row's checks run, and the request is admitted. A new subscription is handed the fact's latest
   version; after that, each change is delivered once, when it happens. Any answer from the kernel ends
@@ -249,7 +276,7 @@ Two kinds, one idea: a fact being stated starts a thread.
   that, it offers the same version again. A version already taken is then refused as not newer; a
   version that was refused meets the door and the row's checks again. Write checks and handlers so that
   seeing a delivery twice is harmless.
-<!-- kernel-zig/src/scheduler.zig:757-884 (doorOf, enterSub); gohost/follow/follow.go:1-55 (skein 7b884db) -->
+<!-- kernel-zig/src/scheduler.zig (openDoor, enterSub); gohost/follow/follow.go:1-55 -->
 
 ## The kernel is the instance's own app
 
