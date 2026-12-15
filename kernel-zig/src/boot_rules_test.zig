@@ -215,7 +215,7 @@ test "boot: the default image alone — its git tree, the six kernel rows, no ap
     try testing.expect(!logm.isGenesis(named.value())); // a genesis naming a domain is refused
 }
 
-test "boot: the overlay as it is today — after the chain app, its BEEF rows naming chain.beef; the chain app asks the chain service (R64, R67)" {
+test "boot: the overlay as it is today — after the chain app, its submit row naming chain.beef and its own door; the chain app asks the chain service (R64, R67)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -228,10 +228,10 @@ test "boot: the overlay as it is today — after the chain app, its BEEF rows na
     var img = try image(a, &mem, "{\"install\": [\"../chain\", \"../overlay\"]}");
     const p = try ok(try boot(a, &mem, img.items(), &.{ chain, overlay }));
     const keys = try keysOf(a, p);
-    try testing.expectEqual(@as(usize, 6 + 4 + 15), keys.len);
+    try testing.expectEqual(@as(usize, 6 + 4 + 10), keys.len);
     try testing.expectEqualStrings("path /chain/proof/ prefix", keys[6]);
     try testing.expectEqualStrings("path /overlay/submit", keys[6 + 4]);
-    try testing.expectEqualStrings("path /overlay/syncFrame", keys[keys.len - 1]);
+    try testing.expectEqualStrings("path /overlay/getDocumentationForLookupServiceProvider", keys[keys.len - 1]);
     const rec = try recordOf(a, p, p.genesis.get("heads").?.get("overlay/app").?.cid);
     try testing.expectEqual(@as(usize, 4), rec.get("programs").?.map.len);
     try expectNames(&.{ "chain", "overlay" }, p.apps);

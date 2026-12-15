@@ -4856,7 +4856,7 @@ test "K6b-1 the {image} call: the default image alone, and the overlay — boote
     try testing.expect(!try grants.hasRoot(a, k.store(), null));
     k.close();
 
-    // The overlay after the chain app (its BEEF rows name chain.beef; the chain app holds the
+    // The overlay after the chain app (its submit row names chain.beef; the chain app holds the
     // host's chain service), regtest.
     var d2 = Mem.init(testing.allocator);
     defer d2.deinit();
@@ -4869,7 +4869,7 @@ test "K6b-1 the {image} call: the default image alone, and the overlay — boote
     try testing.expectEqualStrings("overlay", x2.apps[1]);
     try expectWriterAt(a, &k, &d2, x2);
     const got2 = try routeKeys(a, &k);
-    try testing.expectEqual(@as(usize, 6 + 4 + 15), got2.len);
+    try testing.expectEqual(@as(usize, 6 + 4 + 10), got2.len);
     try testing.expectEqualStrings("request /chain/proof/", got2[6]);
     try testing.expectEqualStrings("request /overlay/submit", got2[6 + 4]);
     const rec_cid = (try heads.latest(a, k.store(), null, "overlay/app")).?;

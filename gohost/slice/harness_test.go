@@ -1,7 +1,7 @@
 // Package slice is the end-to-end proof of the host (step1-plan.md section C, wp/E1-plan.md; since
 // plan-chain-slice-go.md G5 on the host's chain service): the whole host as host.Start makes it (the
 // binary's own wiring), the real kernel, the apps (the chain slice's fixture app txstatus; messagebox
-// and onboard; the overlay's tests skipped until step 5 ports it: apptest.NotPorted), every request
+// and onboard; the overlay, its chain app installed first), every request
 // over real HTTP. Every transaction, BEEF, merkle path and header is made in the test with go-sdk, and
 // every answer is checked against what the test itself built. Test code only.
 package slice
@@ -25,7 +25,6 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
-	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/host"
@@ -246,9 +245,9 @@ func (e *env) setUp(h string) error {
 
 // serveTo: apptest's Send through h's Front.ServeRecord to the instance handle.
 func serveTo(h *host.Host, handle string) apptest.Send {
-	return func(path string, hs map[string]string, body []byte, sig dagcbor.Raw) (int, []byte, error) {
+	return func(path string, hs map[string]string, body []byte) (int, []byte, error) {
 		rw := httptest.NewRecorder()
-		h.Front().ServeRecord(context.Background(), rw, handle, 0, front.Record{Method: http.MethodPost, Path: path, Headers: hs, Body: body, Signature: sig})
+		h.Front().ServeRecord(context.Background(), rw, handle, 0, front.Record{Method: http.MethodPost, Path: path, Headers: hs, Body: body})
 		return rw.Code, rw.Body.Bytes(), nil
 	}
 }

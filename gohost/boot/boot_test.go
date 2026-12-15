@@ -14,7 +14,6 @@ import (
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
-	"github.com/shruggr/skein/gohost/testsupport/apptest"
 	"github.com/shruggr/skein/gohost/testsupport/fixture"
 )
 
@@ -69,7 +68,7 @@ func TestTxstatusAndOverlay(t *testing.T) {
 			if strings.Join(ov.Apps, ",") != "chain,kernel,overlay" {
 				t.Fatalf("%+v", ov)
 			}
-			if n := rows(t, p, "ov1"); n != 25 { // the default image's 6, the chain app's 4 and the overlay's 15
+			if n := rows(t, p, "ov1"); n != 20 { // the default image's 6, the chain app's 4 and the overlay's 10
 				t.Errorf("overlay: %d rows", n)
 			}
 			// made: its set's first step; nothing of the host's written
@@ -219,7 +218,7 @@ func TestExists(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if n := rows(t, p, "ov1"); n != 25 || in.Handle != "ov1" {
+	if n := rows(t, p, "ov1"); n != 20 || in.Handle != "ov1" {
 		t.Errorf("%d rows", n)
 	}
 }
@@ -370,9 +369,9 @@ func TestIdentity(t *testing.T) {
 	}
 }
 
-// The real overlay folder (a clean copy: etc/ and bin/), named by SKEIN_OVERLAY_DIR.
+// The real overlay folder (a clean copy: etc/ and bin/), named by SKEIN_OVERLAY_DIR, after the chain
+// app: the default image's 6 rows, the chain app's 4 and the overlay's 10.
 func TestRealFolders(t *testing.T) {
-	apptest.SkipNotPorted(t)
 	overlayDir := realDir(t, "SKEIN_OVERLAY_DIR")
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		s := newPebble(t)
@@ -382,7 +381,7 @@ func TestRealFolders(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if n := rows(t, p, "ov1"); n != 24 {
+		if n := rows(t, p, "ov1"); n != 20 {
 			t.Fatalf("overlay %d rows %v", n, ov.Apps)
 		}
 	})

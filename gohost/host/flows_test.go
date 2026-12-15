@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -238,20 +239,51 @@ func hold(t testing.TB, v *env, h string) func() {
 	return func() { once.Do(func() { close(out) }) }
 }
 
-// Submissions through the real overlay: the STEAK; a repeat (the same request: kernel-app stage 1,
-// one thread) gets the same STEAK, is not logged again and not broadcast again; the chain's broadcast reached the recorder; another spend of the same
-// output, neither proven, lands too (the chain refuses only a spend of an output whose spender is
-// proven), broadcast; a body that is not a BEEF the gate's
-// refusal; a root row unsigned the kernel's 401.
+// aloneBEEF: a BEEF holding tx's raw bytes only (its parents not carried).
+func aloneBEEF(t testing.TB, tx *transaction.Transaction) []byte {
+	t.Helper()
+	b := transaction.NewBeefV1()
+	if _, err := b.MergeRawTx(tx.Bytes(), nil); err != nil {
+		t.Fatal(err)
+	}
+	out, err := b.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// submitTo: POST body to h's /overlay/submit naming topics in x-topics ("" none).
+func (v *env) submitTo(h, topics string, body []byte) reply {
+	v.t.Helper()
+	hd := map[string]string{"content-type": "application/octet-stream"}
+	if topics != "" {
+		hd["x-topics"] = topics
+	}
+	r, err := v.do(context.Background(), "POST", "/@"+h+"/overlay/submit", body, hd)
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	return r
+}
+
+// Submissions through the real overlay (its chain app installed first): the STEAK, the subject
+// followed and broadcast once; a repeat (the same request: one thread) gets the same STEAK, is not
+// logged again and not broadcast again; another spend of the same output, neither proven, lands too
+// (the chain refuses only a spend of an output whose spender is proven), broadcast; nothing to do (no
+// hosted topic named, or nothing taken) is answered by the overlay's check, nothing logged, nothing
+// broadcast; a topic that cannot judge refuses (422 ERR_NOT_ADMITTED), nothing logged; an unhosted
+// named topic is passed over; a body that is not a BEEF is the BEEF type's 400 ERR_BEEF; a root row
+// unsigned the kernel's 401.
 func TestOverlaySubmit(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{})
 		v.overlay("ov")
-		f := v.chain.Fund(1)
+		f := v.chain.Fund(3)
 		v.headers(v.chain.Mine(f))
 		token := tokenOf(t, v, f, 0, 1)
-		r := v.post("/@ov/overlay/submit", token)
-		if r.status != 200 || r.header.Get("Content-Type") != "application/json" || !has(r.body, "tm_demo", `"outputsToAdmit":[0]`) {
+		r := v.submitTo("ov", "tm_demo", token)
+		if r.status != 200 || r.header.Get("Content-Type") != "application/json" || !has(r.body, `"tm_demo":{"outputsToAdmit":[0],"coinsToRetain":[],"coinsRemoved":[]}`) {
 			t.Fatalf("%s", r)
 		}
 		t.Logf("STEAK %s", r.body)
@@ -259,7 +291,7 @@ func TestOverlaySubmit(t *testing.T) {
 			t.Fatalf("broadcasts %d", v.recorded())
 		}
 		before := v.logOf("ov")
-		again := v.post("/@ov/overlay/submit", token)
+		again := v.submitTo("ov", "tm_demo", token)
 		if again.status != 200 || !bytes.Equal(again.body, r.body) {
 			t.Fatalf("repeat %s", again)
 		}
@@ -269,24 +301,54 @@ func TestOverlaySubmit(t *testing.T) {
 		if v.recorded() != 1 {
 			t.Fatalf("the repeat broadcast: %d", v.recorded())
 		}
+		// The same transaction named with another topic as well: tm_demo's entry from its admit fact.
+		both := v.submitTo("ov", "tm_elsewhere,tm_demo,tm_chain_demo", token)
+		if both.status != 200 || has(both.body, "tm_elsewhere") || !has(both.body, `"tm_demo":{"outputsToAdmit":[0]`, `"tm_chain_demo":{"outputsToAdmit":[0]`) {
+			t.Fatalf("named with another topic: %s", both)
+		}
 		other := tokenOf(t, v, f, 0, 2) // the same output, spent again, neither spend proven
-		if r := v.post("/@ov/overlay/submit", other); r.status != 200 {
+		if r := v.submitTo("ov", "tm_demo", other); r.status != 200 || !has(r.body, `"outputsToAdmit":[0]`) {
 			t.Fatalf("the unproven rival: %s", r)
 		}
 		if v.recorded() != 2 {
 			t.Fatalf("the rival's broadcast: %d", v.recorded())
 		}
-		r = v.post("/@ov/overlay/submit", []byte("not a beef"))
-		if r.status != 422 && r.status != 400 {
+		// Nothing to do: answered by the check, nothing logged, nothing broadcast.
+		before = v.logOf("ov")
+		plain := chaintest.BEEF(t, v.chain.Spend(f, 1, 900, nil))
+		if r := v.submitTo("ov", "", plain); r.status != 200 || string(r.body) != "{}" {
+			t.Fatalf("no topic named: %s", r)
+		}
+		if r := v.submitTo("ov", "tm_elsewhere", plain); r.status != 200 || string(r.body) != "{}" {
+			t.Fatalf("no hosted topic named: %s", r)
+		}
+		if r := v.submitTo("ov", "tm_demo", plain); r.status != 200 || string(r.body) != `{"tm_demo":{"outputsToAdmit":[],"coinsToRetain":[],"coinsRemoved":[]}}` {
+			t.Fatalf("nothing taken: %s", r)
+		}
+		if v.logOf("ov") != before || v.recorded() != 2 {
+			t.Fatalf("nothing to do was logged or broadcast (%d)", v.recorded())
+		}
+		// A topic that cannot judge: tm_chain_demo, a child whose parent it cannot read.
+		child := v.chain.Spend(f, 2, 900, nil)
+		grand := v.chain.Spend(child, 0, 800, nil)
+		r = v.submitTo("ov", "tm_chain_demo", aloneBEEF(t, grand))
+		wantErr(t, r, 422, "ERR_NOT_ADMITTED")
+		if _, _, d := hostErr(t, r); !strings.Contains(d, "Unknown: tm_chain_demo: MissingParents: "+child.TxID().String()) {
 			t.Fatalf("%s", r)
 		}
-		if _, c, _ := hostErr(t, r); c != "ERR_NOT_ADMITTED" {
-			t.Fatalf("%s", r)
+		if v.logOf("ov") != before || v.recorded() != 2 {
+			t.Fatal("a refusal was logged or broadcast")
 		}
+		wantErr(t, v.submitTo("ov", "tm_demo", []byte("not a beef")), 400, "ERR_BEEF")
 		wantErr(t, v.post("/@ov/overlay/register", nil), 401, "ERR_UNAUTHORIZED")
 		// a read row of the overlay
-		if r := v.get("/@ov/overlay/listTopicManagers"); r.status != 200 || !has(r.body, "tm_demo") {
+		if r := v.get("/@ov/overlay/listTopicManagers"); r.status != 200 || !has(r.body, "tm_demo", "tm_chain_demo") {
 			t.Fatalf("%s", r)
+		}
+		// the lookup: ls_demo's answer, each output's BEEF from the instance's chain/tx
+		lr, err := v.do(context.Background(), "POST", "/@ov/overlay/lookup", []byte(`{"service":"ls_demo","query":{"topic":"tm_demo"}}`), map[string]string{"content-type": "application/json"})
+		if err != nil || lr.status != 200 || !has(lr.body, `"type":"output-list"`, `"outputIndex":0`) {
+			t.Fatalf("lookup %s %v", lr, err)
 		}
 	})
 }
@@ -378,7 +440,7 @@ func TestConcurrentOverlay(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				r, err := v.do(context.Background(), "POST", "/@ov/overlay/submit", tok, nil)
+				r, err := v.do(context.Background(), "POST", "/@ov/overlay/submit", tok, map[string]string{"x-topics": "tm_demo"})
 				if err != nil || r.status != 200 || !has(r.body, `"outputsToAdmit":[0]`) {
 					errs <- r.String()
 				}

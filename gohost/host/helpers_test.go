@@ -294,27 +294,29 @@ func (v *env) stop() {
 	v.h = nil
 }
 
-// overlay: an overlay instance h made through the Maker and set up (setUpDemo).
+// overlay: an overlay instance h (the chain app installed first, then the overlay) made through the
+// Maker and set up (setUpDemo).
 func (v *env) overlay(h string) {
 	v.t.Helper()
-	if _, err := v.h.Maker().Create(context.Background(), h, image(v.t, apptest.Overlay(v.t))); err != nil {
+	if _, err := v.h.Maker().Create(context.Background(), h, image(v.t, appCopy(v.t, fixture.Chain(), "chain"), apptest.Overlay(v.t))); err != nil {
 		v.t.Fatal(err)
 	}
 	v.started = append(v.started, h)
 	setUpDemo(v.t, v.h, h)
 }
 
-// setUpDemo: the demo overlay instance h set up as a product's set-up does it (skein-overlay 0.29.0
-// serves only what root registered): claimed by a test key, its demo topics and lookup registered.
+// setUpDemo: the demo overlay instance h set up as a product's set-up does it (skein-overlay serves
+// only what root registered): claimed by a test key, its demo topics and lookup registered, each a
+// BRC-104 request handed in as the HTTP carrier hands it.
 func setUpDemo(t testing.TB, hst *Host, h string) {
 	t.Helper()
 	id, err := hst.Keys().Identity(h)
 	if err != nil {
 		t.Fatal(err)
 	}
-	send := func(path string, hs map[string]string, body []byte, sig dagcbor.Raw) (int, []byte, error) {
+	send := func(path string, hs map[string]string, body []byte) (int, []byte, error) {
 		rw := httptest.NewRecorder()
-		hst.Front().ServeRecord(context.Background(), rw, h, 0, front.Record{Method: http.MethodPost, Path: path, Headers: hs, Body: body, Signature: sig})
+		hst.Front().ServeRecord(context.Background(), rw, h, 0, front.Record{Method: http.MethodPost, Path: path, Headers: hs, Body: body})
 		return rw.Code, rw.Body.Bytes(), nil
 	}
 	if err := apptest.SetUpDemo(context.Background(), apptest.Root(t), id, send); err != nil {
