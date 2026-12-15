@@ -269,8 +269,9 @@ func (v *env) submitTo(h, topics string, body []byte) reply {
 
 // Submissions through the real overlay (its chain app installed first): the STEAK, the subject
 // followed and broadcast once; a repeat (the same request: one thread) gets the same STEAK, is not
-// logged again and not broadcast again; another spend of the same output, neither proven, lands too
-// (the chain refuses only a spend of an output whose spender is proven), broadcast; nothing to do (no
+// logged again and not broadcast again; another spend of the same funding output (not a coin of the
+// topic), neither proven, lands too, broadcast; an unproven spend of a coin the topic's live spender
+// holds is refused (409 ERR_SPENT), nothing logged, nothing broadcast; nothing to do (no
 // hosted topic named, or nothing taken) is answered by the overlay's check, nothing logged, nothing
 // broadcast; a topic that cannot judge refuses (422 ERR_NOT_ADMITTED), nothing logged; an unhosted
 // named topic is passed over; a body that is not a BEEF is the BEEF type's 400 ERR_BEEF; a root row
@@ -281,7 +282,8 @@ func TestOverlaySubmit(t *testing.T) {
 		v.overlay("ov")
 		f := v.chain.Fund(3)
 		v.headers(v.chain.Mine(f))
-		token := tokenOf(t, v, f, 0, 1)
+		tok := v.chain.Spend(f, 0, 1000, v.chain.DemoLock())
+		token := chaintest.BEEF(t, tok)
 		r := v.submitTo("ov", "tm_demo", token)
 		if r.status != 200 || r.header.Get("Content-Type") != "application/json" || !has(r.body, `"tm_demo":{"outputsToAdmit":[0],"coinsToRetain":[],"coinsRemoved":[]}`) {
 			t.Fatalf("%s", r)
@@ -306,12 +308,30 @@ func TestOverlaySubmit(t *testing.T) {
 		if both.status != 200 || has(both.body, "tm_elsewhere") || !has(both.body, `"tm_demo":{"outputsToAdmit":[0]`, `"tm_chain_demo":{"outputsToAdmit":[0]`) {
 			t.Fatalf("named with another topic: %s", both)
 		}
-		other := tokenOf(t, v, f, 0, 2) // the same output, spent again, neither spend proven
+		other := tokenOf(t, v, f, 0, 2) // the same funding output, spent again: not a coin of the topic
 		if r := v.submitTo("ov", "tm_demo", other); r.status != 200 || !has(r.body, `"outputsToAdmit":[0]`) {
-			t.Fatalf("the unproven rival: %s", r)
+			t.Fatalf("a spend outside the topic: %s", r)
 		}
 		if v.recorded() != 2 {
-			t.Fatalf("the rival's broadcast: %d", v.recorded())
+			t.Fatalf("its broadcast: %d", v.recorded())
+		}
+		// The token's coin spent (taken: coinsRemoved), then an unproven rival spend of it: refused.
+		spend := v.chain.Spend(tok, 0, 900, nil)
+		if r := v.submitTo("ov", "tm_demo", chaintest.BEEF(t, spend)); r.status != 200 || !has(r.body, `"coinsRemoved":[0]`) {
+			t.Fatalf("the coin's spend: %s", r)
+		}
+		if v.recorded() != 3 {
+			t.Fatalf("the spend's broadcast: %d", v.recorded())
+		}
+		before = v.logOf("ov")
+		rival := v.chain.Spend(tok, 0, 800, nil)
+		r = v.submitTo("ov", "tm_demo", chaintest.BEEF(t, rival))
+		wantErr(t, r, 409, "ERR_SPENT")
+		if _, _, d := hostErr(t, r); !strings.Contains(d, "InputSpent: input "+tok.TxID().String()+".0 is already spent by "+spend.TxID().String()) {
+			t.Fatalf("the unproven rival: %s", r)
+		}
+		if v.logOf("ov") != before || v.recorded() != 3 {
+			t.Fatalf("the unproven rival was logged or broadcast (%d)", v.recorded())
 		}
 		// Nothing to do: answered by the check, nothing logged, nothing broadcast.
 		before = v.logOf("ov")
@@ -325,7 +345,7 @@ func TestOverlaySubmit(t *testing.T) {
 		if r := v.submitTo("ov", "tm_demo", plain); r.status != 200 || string(r.body) != `{"tm_demo":{"outputsToAdmit":[],"coinsToRetain":[],"coinsRemoved":[]}}` {
 			t.Fatalf("nothing taken: %s", r)
 		}
-		if v.logOf("ov") != before || v.recorded() != 2 {
+		if v.logOf("ov") != before || v.recorded() != 3 {
 			t.Fatalf("nothing to do was logged or broadcast (%d)", v.recorded())
 		}
 		// A topic that cannot judge: tm_chain_demo, a child whose parent it cannot read.
@@ -336,7 +356,7 @@ func TestOverlaySubmit(t *testing.T) {
 		if _, _, d := hostErr(t, r); !strings.Contains(d, "Unknown: tm_chain_demo: MissingParents: "+child.TxID().String()) {
 			t.Fatalf("%s", r)
 		}
-		if v.logOf("ov") != before || v.recorded() != 2 {
+		if v.logOf("ov") != before || v.recorded() != 3 {
 			t.Fatal("a refusal was logged or broadcast")
 		}
 		wantErr(t, v.submitTo("ov", "tm_demo", []byte("not a beef")), 400, "ERR_BEEF")
