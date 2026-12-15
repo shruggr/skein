@@ -19,7 +19,10 @@
 //! As a call (input kind "call"), by `fn`:
 //!   admits     the rows' own check (the submit row's before `chain.beef`): {pass: null} when the
 //!              request's body is a type's object (the submit row's BEEF object) or bytes not empty;
-//!              else {refuse: {status: 400, code: "ERR_EMPTY", reason}}
+//!              else {refuse: {status: 400, code: "ERR_EMPTY", reason}} — every check's "{refuse:
+//!              {status, code, reason}}" here is answered as the standard error, {response: {status,
+//!              type: "application/json", headers: {}, body: {"status":"error","code","description"}}}
+//!              (reject; the SDK's .refuse)
 //!   read       the read row /txstatus/tx/<txid hex>: {status: 200, body: dag-cbor {txid, submitted:
 //!              bool, followed: <text | null>, heard: <text | null>}} from this instance's own facts
 //!              (latest): txstatus/tx/<txid> (submitted), the follow fact chain/tx/<txid> (followed:
@@ -110,13 +113,23 @@ fn lastError(a: std.mem.Allocator) []u8 {
     return a.dupe(u8, if (n > 0) errbuf[0..@min(@as(usize, @intCast(n)), errbuf.len)] else "") catch fail("oom");
 }
 
+/// A check's answer turning the request away with the standard error (the SDK's sk.Refuse.response,
+/// written here over the raw imports): {response: {status, type: "application/json", headers: {},
+/// body: {"status":"error","code","description"}}}.
 fn reject(a: std.mem.Allocator, status: i64, code: []const u8, reason: []const u8) void {
+    var w: std.Io.Writer.Allocating = .init(a);
+    w.writer.writeAll("{\"status\":\"error\",\"code\":") catch fail("oom");
+    std.json.Stringify.encodeJsonString(code, .{}, &w.writer) catch fail("oom");
+    w.writer.writeAll(",\"description\":") catch fail("oom");
+    std.json.Stringify.encodeJsonString(reason, .{}, &w.writer) catch fail("oom");
+    w.writer.writeByte('}') catch fail("oom");
     var r = cbor.MapBuilder.init(a);
     r.put("status", cbor.int(status)) catch fail("oom");
-    r.put("code", cbor.string(code)) catch fail("oom");
-    r.put("reason", cbor.string(reason)) catch fail("oom");
+    r.put("type", cbor.string("application/json")) catch fail("oom");
+    r.put("headers", .{ .map = &.{} }) catch fail("oom");
+    r.put("body", .{ .bytes = w.written() }) catch fail("oom");
     var m = cbor.MapBuilder.init(a);
-    m.put("refuse", r.value()) catch fail("oom");
+    m.put("response", r.value()) catch fail("oom");
     write(a, m.value());
 }
 
@@ -361,15 +374,7 @@ fn call(a: std.mem.Allocator, in: Value) u8 {
             var m = cbor.MapBuilder.init(a);
             m.put("pass", .null) catch fail("oom");
             write(a, m.value());
-        } else {
-            var r = cbor.MapBuilder.init(a);
-            r.put("status", cbor.int(400)) catch fail("oom");
-            r.put("code", cbor.string("ERR_EMPTY")) catch fail("oom");
-            r.put("reason", cbor.string("the body is the BEEF: it is empty")) catch fail("oom");
-            var m = cbor.MapBuilder.init(a);
-            m.put("refuse", r.value()) catch fail("oom");
-            write(a, m.value());
-        }
+        } else reject(a, 400, "ERR_EMPTY", "the body is the BEEF: it is empty");
         return 0;
     }
     if (std.mem.eql(u8, func, "peeks")) {

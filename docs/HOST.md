@@ -115,9 +115,10 @@ row names the door that reads it (MODEL.md, "Doors"):
   six `x-bsv-auth-*` headers (`400 ERR_AUTH_MALFORMED` when they are not all there), checks the session
   (`401 ERR_SESSION`), the nonce (`409 ERR_REPLAYED`) and the signature. The answer of a thread that
   handled the request is signed for the client: when a kernel answer carries a signature part, the
-  host renders it as the `x-bsv-auth-*` headers. Every refusal and a read row's answer are plain; a
-  BRC-104 client library takes a plain answer as an error (go-sdk: `server failed to authenticate`),
-  and on a plain `401` it shakes hands again and sends the request once more. A BRC-104 request at a
+  host renders it as the `x-bsv-auth-*` headers. Every refusal, a check's own answer and a read row's
+  answer are plain; a BRC-104 client library takes a plain answer as an error, even a `200` (go-sdk:
+  `server failed to authenticate`), and on a plain `401` it shakes hands again and sends the request
+  once more. A BRC-104 request at a
   row with another door has no sender (its headers are only headers): the row's role decides.
 - **Signed for the default door** (a row naming no door): a request record a host service hands in
   (not over HTTP, `Front.ServeRecord`) with a signature part `{sender, protocol, keyID, counterparty,
@@ -125,7 +126,8 @@ row names the door that reads it (MODEL.md, "Doors"):
   counterparty `anyone` or the instance's identity key, over the dag-cbor of the record's payload. The
   kernel checks it.
 
-The kernel's refusals and the host's own errors are JSON `{"status":"error","code","description"}`. The
+The kernel's refusals, the SDK's standard error a check answers, and the host's own errors are JSON
+`{"status":"error","code","description"}`; a check may answer any response of its own. The
 host's codes: `ERR_NO_INSTANCE` 404, `ERR_BAD_REQUEST` 400, `ERR_TOO_LARGE` 413, `ERR_BUSY` 503,
 `ERR_STOPPING` 503, `ERR_TIMEOUT` 504 (a set `-answer-wait` run out), `ERR_HOST` 500.
 <!-- gohost/front/front.go; record.go; signed.go rendered; reply.go writeAnswer -->

@@ -714,9 +714,10 @@ func TestHandshakeIsAStep(t *testing.T) {
 }
 
 // 7.3-7 EVERY REFUSAL UNSIGNED (through the host, go-sdk's own client): no session, a bad signature,
-// malformed headers, a role, no row, a check's refusal, a replay, a kernel operation's refusal — each
-// a plain answer (no x-bsv-auth-* header), nothing written; neither the signer nor the wallet was
-// asked for a signature by any of them.
+// malformed headers, a role, no row, a check's refusal, a check's own answer (200, its type, header and
+// body, written as the check gave them), a replay, a kernel operation's refusal — each a plain answer
+// (no x-bsv-auth-* header), nothing written; neither the signer nor the wallet was asked for a
+// signature by any of them.
 func TestBRC104RefusalsPlain(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		seen := newSignSeen()
@@ -727,6 +728,7 @@ func TestBRC104RefusalsPlain(t *testing.T) {
 			map[string]any{"kind": "request", "door": "kernel.brc104", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
 			map[string]any{"kind": "request", "door": "kernel.brc104", "path": "/admin", "role": "next.admin", "handler": "next.main.handle"},
 			map[string]any{"kind": "request", "door": "kernel.brc104", "path": "/refused", "role": "anyone", "checks": []any{"next.main.pass", "next.main.reject"}, "handler": "next.main.handle"},
+			map[string]any{"kind": "request", "door": "kernel.brc104", "path": "/answers", "role": "anyone", "checks": []any{"next.main.pass", "next.main.answers"}, "handler": "next.main.handle"},
 			map[string]any{"kind": "request", "door": "kernel.brc104", "path": "/kernel/route", "role": "root", "handler": "kernel.route"},
 		}, map[string][]string{"root": {hex.EncodeToString(k.PubKey().Compressed())}})
 		c := newClient(k, w, dialer(v.h.Addr().String()))
@@ -748,6 +750,11 @@ func TestBRC104RefusalsPlain(t *testing.T) {
 		plain("a role", c.fetch(t, "POST", v.at("sk", "/admin"), "application/octet-stream", []byte("a")), 403)
 		plain("no row", c.fetch(t, "POST", v.at("sk", "/nowhere"), "application/octet-stream", []byte("n")), 404)
 		plain("a check's refusal", c.fetch(t, "POST", v.at("sk", "/refused"), "application/octet-stream", []byte("r")), 418)
+		own := c.fetch(t, "POST", v.at("sk", "/answers"), "application/octet-stream", []byte("o"))
+		plain("a check's own answer", own, 200)
+		if ct, xc := own.header.Get("Content-Type"), own.header.Get("X-Check"); ct != "application/json" || xc != "1" || string(own.body) != `{"outputs":[]}` {
+			t.Fatalf("a check's own answer: content-type %q, x-check %q, body %s", ct, xc, own.body)
+		}
 		plain("a kernel operation's refusal", c.fetch(t, "POST", v.at("sk", "/kernel/route"), "application/cbor", dagcbor.MustEncode(map[string]any{"no": "row"})), 400)
 		ping := c.cap.last(t, "/ping")
 		plain("a replay", v.again(t, ping, nil), 409)

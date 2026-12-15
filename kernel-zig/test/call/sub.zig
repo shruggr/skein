@@ -23,7 +23,8 @@
 //!   viacheck a check: call("sub.via", <the body>: the dag-cbor above, or on a BEEF row {beefs:
 //!           [<the BEEF object>]}); passes the callee's answer
 //!   beef    a check on a row of the BEEF type (its body the BEEF object): submits {beef: <it>};
-//!           passes the chain's pass, or refuses with the chain's refusal as it is
+//!           passes the chain's pass, or answers the chain's refusal as the standard error
+//!           ({response}, as the SDK's .refuse)
 const std = @import("std");
 const cbor = @import("cbor");
 const Value = cbor.Value;
@@ -72,6 +73,28 @@ fn wrap(a: std.mem.Allocator, key: []const u8, v: Value) Value {
     var m = cbor.MapBuilder.init(a);
     m.put(key, v) catch fail("oom");
     return m.value();
+}
+
+/// A check's answer turning the request away with the standard error (the SDK's sk.Refuse.response,
+/// written here over the raw imports): `r` {status, code?, reason} as {response: {status, type:
+/// "application/json", headers: {}, body: {"status":"error","code"?,"description"}}}.
+fn refused(a: std.mem.Allocator, r: Value) Value {
+    var w: std.Io.Writer.Allocating = .init(a);
+    w.writer.writeAll("{\"status\":\"error\",") catch fail("oom");
+    if (Value.str(r.get("code"))) |c| {
+        w.writer.writeAll("\"code\":") catch fail("oom");
+        std.json.Stringify.encodeJsonString(c, .{}, &w.writer) catch fail("oom");
+        w.writer.writeByte(',') catch fail("oom");
+    }
+    w.writer.writeAll("\"description\":") catch fail("oom");
+    std.json.Stringify.encodeJsonString(Value.str(r.get("reason")) orelse "", .{}, &w.writer) catch fail("oom");
+    w.writer.writeByte('}') catch fail("oom");
+    var m = cbor.MapBuilder.init(a);
+    m.put("status", r.get("status") orelse fail("refused: no status")) catch fail("oom");
+    m.put("type", cbor.string("application/json")) catch fail("oom");
+    m.put("headers", .{ .map = &.{} }) catch fail("oom");
+    m.put("body", .{ .bytes = w.written() }) catch fail("oom");
+    return wrap(a, "response", m.value());
 }
 
 /// One submission to `submit` (its dag-cbor): the import's answer decoded, or {error}.
@@ -150,7 +173,7 @@ pub fn main() u8 {
             const object = arg.get("body") orelse fail("no body");
             const r = submitOne(a, wrap(a, "beef", object));
             if (r.get("refused")) |x| {
-                write(a, wrap(a, "refuse", x));
+                write(a, refused(a, x));
                 return 0;
             }
             write(a, wrap(a, "pass", r.get("pass") orelse fail(Value.str(r.get("error")) orelse "submit")));

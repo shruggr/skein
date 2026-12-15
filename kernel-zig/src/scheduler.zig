@@ -176,8 +176,8 @@ pub const Peers = struct {
     /// plan-ka-brc104: the brc104 answer's signer, `brc104.sign` (door.zig answerSignature): asked
     /// once per ENDING STEP of a brc104 request's thread, while the step is built, with the answer as
     /// stated and the client's initialNonce from the session fact; its part, or the host's failure
-    /// text (the answer then stands unsigned). No other answer is signed: a read's answer and every
-    /// refusal are plain. Absent: this host answers no brc104.sign.
+    /// text (the answer then stands unsigned). No other answer is signed: a read's answer, every
+    /// refusal and a check's response are plain. Absent: this host answers no brc104.sign.
     brc104: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!doorm.PeerAnswer = null,
 };
 
@@ -234,8 +234,8 @@ pub const Refusal = struct {
     code: ?[]const u8 = null,
     reason: []const u8,
 
-    /// The refusal as its client is answered (D-11: the kernel renders the body of every refusal it
-    /// answers): status, type application/json, no headers, body the JSON bytes
+    /// The refusal as its client is answered (the kernel renders the body of each refusal of its own;
+    /// a check's response is the check's): status, type application/json, no headers, body the JSON bytes
     /// {"status":"error","code":<code>,"description":<reason>} (`code` left out when there is none).
     pub fn response(x: Refusal, a: std.mem.Allocator) !Answer {
         const code = if (x.code) |c| try std.fmt.allocPrint(a, "\"code\":{s},", .{try json.quoted(a, c)}) else "";
@@ -712,7 +712,7 @@ pub const Runtime = struct {
                 return refused(a, refusal(400, "ERR_KERNEL_OP", why));
         }
         for (row.checks) |c| {
-            if (try rt.runCheck(a, store, g, rows, c.string, row, &pkg, rc, at)) |no| return refused(a, no);
+            if (try rt.runCheck(a, store, g, rows, c.string, row, &pkg, rc, at)) |t| return .{ .response = try t.answer(a) };
         }
         return rt.admit(a, null, row, &pkg, time);
     }
@@ -1057,39 +1057,60 @@ pub const Runtime = struct {
     /// package, then admitted.
     fn subChecked(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Self, rows: []const dispatch.Row, row: dispatch.Row, pkg: *Pkg, ec: []const u8, name: []const u8, time: syscalls.Stamp, at: i64) !EnterOut {
         for (row.checks) |c| {
-            if (try rt.runCheck(a, store, g, rows, c.string, row, pkg, ec, at)) |no| {
-                rt.say("enter: a delivery {s} refused by {s}: {s}", .{ name, c.string, no.reason });
-                return refused(a, no);
+            if (try rt.runCheck(a, store, g, rows, c.string, row, pkg, ec, at)) |t| {
+                switch (t) {
+                    .refused => |no| rt.say("enter: a delivery {s} refused by {s}: {s}", .{ name, c.string, no.reason }),
+                    .response => |r| rt.say("enter: a delivery {s} answered by {s}: {d}", .{ name, c.string, r.status }),
+                }
+                return .{ .response = try t.answer(a) };
             }
         }
         return rt.admit(a, name, row, pkg, time);
     }
 
+    /// What turned an arrival away at its checks: the kernel's own refusal (a check's fault), or the
+    /// check's response as it gave it.
+    const Turned = union(enum) {
+        refused: Refusal,
+        response: Answer,
+
+        /// The call's answer: the refusal as the kernel renders it (Refusal.response), the check's
+        /// response as it is.
+        fn answer(t: Turned, a: std.mem.Allocator) !Answer {
+            return switch (t) {
+                .refused => |x| x.response(a),
+                .response => |r| r,
+            };
+        }
+    };
+
     /// One check of the row over the package:
     /// a function of an app's program, run as a call in the deterministic profile — its clock the
-    /// arrival's time, its random seeded by the arrival record's CID, nothing written. It answers {refuse: {status, code?, reason}} or
-    /// {pass: <value> | null}, the value handed on to the handler (`passed`, in row order) as
-    /// opaque data. Null: passed on (`pkg` updated); else the refusal. A BEEF its `submit`s passed is
-    /// followed by the admitting step, typed with the row's type: on a row that names none, 500
-    /// ERR_CHECK.
-    fn runCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Self, rows: []const dispatch.Row, name: []const u8, row: dispatch.Row, pkg: *Pkg, seed: []const u8, at: i64) !?Refusal {
+    /// arrival's time, its random seeded by the arrival record's CID, nothing written. It answers
+    /// {pass: <value> | null}, the value handed on to the handler (`passed`, in row order) as opaque
+    /// data, or {response: {status, type?, headers?, body}}: the request's answer, written by the
+    /// check itself (the shape a handler's done value has, read as one is: Answer.ofValue), answered
+    /// as it is, nothing added and nothing committed. Null: passed on (`pkg` updated); else what
+    /// turned it away. A BEEF its `submit`s passed is followed by the admitting step, typed with the
+    /// row's type: on a row that names none, 500 ERR_CHECK.
+    fn runCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Self, rows: []const dispatch.Row, name: []const u8, row: dispatch.Row, pkg: *Pkg, seed: []const u8, at: i64) !?Turned {
         try pkg.ran.append(cbor.string(name));
         const what = "check";
-        const f = (try resolveFn(a, store, name)) orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s}: no such function (the app's record at <app>/app names no program for it)", .{ what, name }));
+        const f = (try resolveFn(a, store, name)) orelse return .{ .refused = refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s}: no such function (the app's record at <app>/app names no program for it)", .{ what, name })) };
         const arg = try checkArg(a, row, pkg);
         const res = try rt.callIn(a, store, g, f.program, f.func, try cbor.encode(a, arg), null, at, .{ .seed = seed, .routes = rows });
         try pkg.relied.appendSlice(a, res.relied);
         // A chain call that faulted (plan-ka-chain 8, M-17): the host's fault, the check's whatever
         // the app answered.
-        if (res.chain_fault) |t| return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: the chain: {s}", .{ name, t }));
-        if (!res.result.ok) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} failed: {s}", .{ what, name, res.result.err }));
-        const out = cbor.decode(a, res.result.result) catch return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} answered no dag-cbor", .{ what, name }));
-        if (out.get("refuse")) |x| {
-            if (x != .map) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s}: refuse is {{status, code?, reason}}", .{ what, name }));
-            return .{ .status = Value.intOf(x.get("status")) orelse 400, .code = Value.str(x.get("code")), .reason = Value.str(x.get("reason")) orelse "refused" };
+        if (res.chain_fault) |t| return .{ .refused = refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: the chain: {s}", .{ name, t })) };
+        if (!res.result.ok) return .{ .refused = refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} failed: {s}", .{ what, name, res.result.err })) };
+        const out = cbor.decode(a, res.result.result) catch return .{ .refused = refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} answered no dag-cbor", .{ what, name })) };
+        if (out.get("response")) |x| {
+            const r = Answer.ofValue(x) orelse return .{ .refused = refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s}: response is not {{status, type?, headers?, body}}", .{ what, name })) };
+            return .{ .response = r };
         }
-        const pass = out.get("pass") orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} answered neither refuse nor pass", .{ what, name }));
-        if (res.follows.len > 0 and pkg.type == null) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: the row names no type", .{name}));
+        const pass = out.get("pass") orelse return .{ .refused = refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} answered neither response nor pass", .{ what, name })) };
+        if (res.follows.len > 0 and pkg.type == null) return .{ .refused = refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: the row names no type", .{name})) };
         try pkg.passed.append(a, pass);
         try pkg.follow.appendSlice(a, res.follows);
         return null;

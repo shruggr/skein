@@ -16,7 +16,7 @@ A program is a plain `wasm32-wasi` module. It talks to the kernel only through t
 module `skein` (listed in the SDK's README) and the WASI clock and random functions. The kernel runs
 the program for each thing the app is asked to do:
 
-- a **check** on a request or a delivered fact: pass or refuse, writes nothing;
+- a **check** on a request or a delivered fact: pass, or answer the request itself; writes nothing;
 - a **step** of one of the app's threads: a method of one of its classes;
 - a **read**: answer a read row's request, writes nothing;
 - a **call**: a function another app calls in the same step.
@@ -298,8 +298,13 @@ instead of the request's fields; for an event row, `firing`. It answers:
 
 - `.{ .pass = value }`: the value (or null) is handed to the handler in `passed`, one entry per check in
   row order; or
-- `.{ .refuse = .{ .status, .code, .reason } }`: the request is refused. The client gets that status
-  and `{"status":"error","code":"…","description":"…"}`. Nothing is written.
+- `.{ .response = value }`: the check answers the request itself. `value` is `{status, type?,
+  headers?, body}`, the shape a handler's answer has; the client gets it as it is, the kernel adds
+  nothing. Nothing is written; the same request sent again meets the checks again; or
+- `.{ .refuse = .{ .status, .code, .reason } }`: the SDK's standard error, for a check with no shape of
+  its own (`sk.Refuse.response`): the client gets that status and
+  `{"status":"error","code":"…","description":"…"}` (`application/json`), the shape of the kernel's own
+  refusals. Nothing is written.
 
 A check runs before the request is admitted and may run more than once: if a fact it read changes before
 the admitting step is written, the checks run again. Keep checks free of anything but looking.
@@ -495,7 +500,7 @@ is:
    plus `passed` and `id`.
 
 A new subscription is handed the fact's latest version; after that, each change is delivered once,
-when it happens. Every answered refusal ends that delivery; the next change is delivered when it
+when it happens. Every answered refusal, and a check's own answer, ends that delivery; the next change is delivered when it
 happens. No order is promised: an older version arriving after a newer one was taken is refused `409`.
 A typed fact delivered to another instance is handed as its stored form, not hydrated.
 

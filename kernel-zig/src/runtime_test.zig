@@ -2304,19 +2304,118 @@ test "skein next: a refusal writes nothing — no step, no block the check put" 
     try testing.expectEqual(blocks, w.mem.blocks.count());
 }
 
-test "D-11: a refusal is answered with the body the kernel renders — {\"status\":\"error\",\"code\",\"description\"}, JSON, no code when it has none" {
+test "the kernel's own refusal is answered with the body the kernel renders — {\"status\":\"error\",\"code\",\"description\"}, JSON, no code when it has none" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    const out = (try scheduler.enterOutValue(a, (try w.host().pass(try w.arrival(try plain(a, "/refused", "x"), 0))).out)).?;
+    const out = (try scheduler.enterOutValue(a, (try w.host().pass(try w.arrival(try plain(a, "/nowhere", "x"), 0))).out)).?;
     const resp = out.get("response").?;
-    try testing.expectEqual(@as(i128, 418), Value.intOf(resp.get("status")).?);
+    try testing.expectEqual(@as(i128, 404), Value.intOf(resp.get("status")).?);
     try testing.expectEqualStrings("application/json", Value.str(resp.get("type")).?);
     try testing.expectEqual(@as(usize, 0), resp.get("headers").?.map.len);
     const body = Value.bytesOf(resp.get("body")).?;
-    try testing.expect(std.mem.startsWith(u8, body, "{\"status\":\"error\",\"code\":\"ERR_NO\",\"description\":"));
+    try testing.expectEqualStrings("{\"status\":\"error\",\"code\":\"ERR_NOT_FOUND\",\"description\":\"no row for this path\"}", body);
     const quoted = try (scheduler.Refusal{ .status = 404, .reason = "no \"row\"\n" }).response(a);
     try testing.expectEqualStrings("{\"status\":\"error\",\"description\":\"no \\\"row\\\"\\n\"}", quoted.body);
+}
+
+/// The start rows and the rows whose checks answer the request themselves (test/call/next.zig:
+/// answers, answersno, untilspent, badanswer, oldrefuse), one of them at the brc104 door.
+fn answerRows(a: std.mem.Allocator) ![]const Value {
+    var rs = std.array_list.Managed(Value).init(a);
+    try rs.appendSlice(try startRows(a));
+    for ([_][2][]const u8{ .{ "/answers", "next.main.answers" }, .{ "/answersno", "next.main.answersno" }, .{ "/untilspent", "next.main.untilspent" }, .{ "/badanswer", "next.main.badanswer" }, .{ "/oldrefuse", "next.main.oldrefuse" } }) |x|
+        try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S(x[0]) }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "next.main.pass", x[1] }) }, .{ "handler", S("next.main.handle") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/b/answers") }, .{ "role", S("anyone") }, .{ "door", S("kernel.brc104") }, .{ "checks", try strs(a, &.{ "next.main.pass", "next.main.answers" }) }, .{ "handler", S("next.main.handle") } }));
+    return rs.items;
+}
+
+fn answerWorld() !*World {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    return World.init(testing.allocator, try answerRows(arena.allocator()), true);
+}
+
+/// The call's answer to `rec`, as the kernel gives it to the host ({response: …}).
+fn responseOf(w: *World, rec: Value) !Value {
+    const a = w.a();
+    const out = (try scheduler.enterOutValue(a, (try w.host().pass(try w.arrival(rec, 0))).out)).?;
+    if (out.get("response") == null) std.debug.print("not a response: {any}\n", .{out});
+    return out.get("response").?;
+}
+
+test "check response: a check answers the request itself — 200, its own type, header and JSON body, answered exactly as given, nothing added (no signature part), nothing written" {
+    const w = try answerWorld();
+    defer w.deinit();
+    const a = w.a();
+    const tip = try w.tip();
+    const blocks = w.mem.blocks.count();
+    const resp = try responseOf(w, try plain(a, "/answers", "x"));
+    try testing.expectEqual(@as(usize, 4), resp.map.len); // status, type, headers, body: nothing more
+    try testing.expectEqual(@as(i128, 200), Value.intOf(resp.get("status")).?);
+    try testing.expectEqualStrings("application/json", Value.str(resp.get("type")).?);
+    try testing.expectEqual(@as(usize, 1), resp.get("headers").?.map.len);
+    try testing.expectEqualStrings("1", Value.str(resp.get("headers").?.get("x-check")).?);
+    try testing.expectEqualStrings("{\"outputs\":[]}", Value.bytesOf(resp.get("body")).?);
+    try testing.expect(resp.get("signature") == null);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqual(blocks, w.mem.blocks.count());
+    // Its own error shape: as given, no header, no refusal the kernel rendered.
+    const no = try w.check(try plain(a, "/answersno", "x"));
+    try testing.expect(no == .read);
+    try testing.expectEqual(@as(i128, 402), no.read.answer.status);
+    try testing.expectEqualStrings("text/plain", no.read.answer.type.?);
+    try testing.expect(no.read.answer.headers == null);
+    try testing.expectEqualStrings("pay first", no.read.answer.body);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqual(blocks, w.mem.blocks.count());
+}
+
+test "check response: the same on a kernel.brc104 row — answered as given and plain (no signature part, the signer never asked), nothing written, the signed request not admitted (no once-only fact)" {
+    const w = try answerWorld();
+    defer w.deinit();
+    const a = w.a();
+    const your = try w.sid(kk().admin, "answers");
+    const tip = try w.tip();
+    const asked = w.signs.items.len;
+    const rec = try brc104By(a, kk().admin, "/b/answers", your, true);
+    const resp = try responseOf(w, rec);
+    try testing.expectEqual(@as(i128, 200), Value.intOf(resp.get("status")).?);
+    try testing.expectEqualStrings("{\"outputs\":[]}", Value.bytesOf(resp.get("body")).?);
+    try testing.expectEqualStrings("1", Value.str(resp.get("headers").?.get("x-check")).?);
+    try testing.expect(resp.get("signature") == null);
+    try testing.expectEqual(asked, w.signs.items.len);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    // Nothing was admitted: the same signed request again meets the check again (no 409 replay).
+    const again = try responseOf(w, rec);
+    try testing.expectEqual(@as(i128, 200), Value.intOf(again.get("status")).?);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+}
+
+test "check response: the identical request sent again after a check's response runs the check again — no thread is found, the second answer is the check's again; once the state it reads changes, the same request is admitted" {
+    const w = try answerWorld();
+    defer w.deinit();
+    const a = w.a();
+    const rec = try plain(a, "/untilspent", "same");
+    for (0..2) |_| {
+        const c = try w.check(rec);
+        try testing.expect(c == .read);
+        try testing.expectEqual(@as(i128, 200), c.read.answer.status);
+        try testing.expectEqualStrings("not yet", c.read.answer.body);
+    }
+    _ = try w.arrive(try plain(a, "/spend", "s")); // its handler writes next/spent/v
+    const c = try w.enter(try w.arrival(rec, 0));
+    try testing.expect(c == .ready);
+}
+
+test "check response: a response that is no answer (no status) is the check's fault, 500 ERR_CHECK; {refuse} is no check answer any more (500 ERR_CHECK); nothing written" {
+    const w = try answerWorld();
+    defer w.deinit();
+    const a = w.a();
+    const tip = try w.tip();
+    try expectCheckFault(try w.check(try plain(a, "/badanswer", "x")), "check next.main.badanswer: response is not {status, type?, headers?, body}");
+    try expectCheckFault(try w.check(try plain(a, "/oldrefuse", "x")), "check next.main.oldrefuse answered neither response nor pass");
+    try testing.expectEqualSlices(u8, tip, try w.tip());
 }
 
 test "skein next: the role gate on the row — anyone, user, root and <app>.<role>, no root bypass" {
@@ -5544,6 +5643,7 @@ fn readRows(a: std.mem.Allocator) ![]const Value {
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/heard") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.event") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/heard2") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.event") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/heardno") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.reject"}) }, .{ "handler", S("next.main.event") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/heardans") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.answers"}) }, .{ "handler", S("next.main.event") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/heardu") }, .{ "role", S("user") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.event") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/hearda") }, .{ "role", S("next.admin") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.event") } }),
     });
@@ -5964,6 +6064,7 @@ fn submitRows(a: std.mem.Allocator) ![]const Value {
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/fake") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.fakepass"}) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/notype") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "sub.check", "next.main.pass" }) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/submitcounted") }, .{ "role", S("anyone") }, .{ "type", S(try beefType(a)) }, .{ "checks", try strs(a, &.{ "sub.beef", "next.main.pass" }) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/submitanswers") }, .{ "role", S("anyone") }, .{ "type", S(try beefType(a)) }, .{ "checks", try strs(a, &.{ "sub.beef", "next.main.answers" }) }, .{ "handler", S("next.main.handle") } }),
     });
     return rs.items;
 }
@@ -6095,6 +6196,23 @@ fn withField(a: std.mem.Allocator, m: Value, key: []const u8, v: ?Value) !Value 
     for (m.map) |e| if (!std.mem.eql(u8, e.key, key)) try b.put(e.key, e.value);
     if (v) |x| try b.put(key, x);
     return b.value();
+}
+
+test "check response: a BEEF row whose chain check passed and whose next check answers 200 (the overlay's empty STEAK) — answered as given; nothing written: no step, no follow fact, the chain's half not written" {
+    const w = try submitWorld(true);
+    defer w.deinit();
+    const a = w.a();
+    const tip = (try newestStep(a, &w.mem)).?;
+    const facts = try w.facts();
+    const asked = w.chain.asked.items.len;
+    const c = try w.check(try plain(a, "/submitanswers", try w.beef(0)));
+    try testing.expect(c == .read);
+    try testing.expectEqual(@as(i128, 200), c.read.answer.status);
+    try testing.expectEqualStrings("{\"outputs\":[]}", c.read.answer.body);
+    try testing.expect(w.chain.asked.items.len > asked); // the chain was asked, and passed
+    try testing.expectEqualSlices(u8, tip, (try newestStep(a, &w.mem)).?);
+    try testing.expectEqual(facts, try w.facts());
+    try testing.expectEqual(@as(usize, 0), w.mem.parts.items.len);
 }
 
 test "the chain stage: the chain's refusal is the check's refusal exactly (a BEEF row's check); every wiring fault is 500 ERR_CHECK with nothing kept or written — no grant, no chain, a failed read, malformed answers, a BEEF passed on a row that names no type" {
@@ -6603,6 +6721,22 @@ test "a delivery from another instance: the fact arrives whole — not subscribe
     _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "z", "dp4"));
     try land(w, try deliveryOf(w, r.peer, "/heard", "peer", "next/ping", null));
     try testing.expectEqualSlices(u8, (try handed(a, r.peer, "next/ping", null)).version, (try takenOf(a, w.store(), "peer", "next/ping", "/heard")).?.version);
+}
+
+test "check response: a delivered fact whose route's check answers a response — the response is the call's answer (the host's to note), nothing written, nothing taken" {
+    var r = try ReadWorld.init();
+    defer r.deinit();
+    const w = r.w;
+    const a = w.a();
+    _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "", "da1"));
+    try follow(w, "peer", "next/ping", "/heardans", "dfa1");
+    const tip = try w.tip();
+    const c = try w.enter(try deliveryOf(w, r.peer, "/heardans", "peer", "next/ping", null));
+    try testing.expect(c == .read);
+    try testing.expectEqual(@as(i128, 200), c.read.answer.status);
+    try testing.expectEqualStrings("{\"outputs\":[]}", c.read.answer.body);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expect((try takenOf(a, w.store(), "peer", "next/ping", "/heardans")) == null);
 }
 
 test "a delivery from another instance, two writers sharing no queue: v1 and v2 passed at one state — v2's write lands first, v1's write is refused on its read of kernel/taken/… and its rerun answers 409 (v1 never taken); v1 first, v2's rerun takes v2; the same version twice: one lands, the other's rerun 409; an ending statement landing between a delivery's pass and its write: the rerun answers 403" {
@@ -10643,6 +10777,36 @@ test "request types by hash: the type's own refusal from map is answered as give
     const no = try k.enter(try reqIn(a, try plain(a, "/typed/split", "a,no"), 0, try stamp(a, 2)));
     try testing.expectEqual(@as(i128, 403), no.refused.status);
     try testing.expectEqualStrings("ERR_NO", no.refused.code.?);
+    try testing.expectEqualSlices(u8, before, (try k.store().latestStep(a)).?.cid);
+}
+
+test "check response, through the SDK: a check's .refuse is the SDK's standard error, byte for byte the kernel's own (Refusal.response) — JSON.stringify's escaping, with and without a code; a check's .response answered as given; nothing written" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = try Kern.fresh();
+    var d = Mem.init(testing.allocator);
+    defer d.deinit();
+    try bootTyped(a, run, &d);
+    var k = try Kern.over(run, a, &d, .{ .ctx = &d }, false);
+    defer k.close();
+    const before = (try k.store().latestStep(a)).?.cid;
+    const reason = "no \"row\"\\\n\x01\x1fé\xff end";
+    for ([_]?[]const u8{ "ERR_\"Q\"", null }, 0..) |code, i| {
+        var rec = try plain(a, "/typed/standard", reason);
+        if (code) |c| rec = try withHeaders(a, rec, &.{.{ "x-code", c }});
+        const p = try k.host().pass(try reqIn(a, rec, 0, try stamp(a, @intCast(i + 1))));
+        try testing.expect(p.out == .response);
+        const want = try (scheduler.Refusal{ .status = 422, .code = code, .reason = reason }).response(a);
+        try testing.expectEqualStrings(want.body, p.out.response.body);
+        try testing.expectEqualSlices(u8, try cbor.encode(a, try want.value(a)), try cbor.encode(a, try p.out.response.value(a)));
+    }
+    const own = try k.host().pass(try reqIn(a, try plain(a, "/typed/own", "x"), 0, try stamp(a, 3)));
+    try testing.expect(own.out == .response);
+    try testing.expectEqual(@as(i128, 200), own.out.response.status);
+    try testing.expectEqualStrings("application/json", own.out.response.type.?);
+    try testing.expectEqualStrings("1", Value.str(own.out.response.headers.?.get("x-check")).?);
+    try testing.expectEqualStrings("{\"outputs\":[]}", own.out.response.body);
     try testing.expectEqualSlices(u8, before, (try k.store().latestStep(a)).?.cid);
 }
 

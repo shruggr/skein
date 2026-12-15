@@ -7,8 +7,19 @@
 //!   pass        a check: {pass: null}
 //!   passa/passb a check: {pass: "a"} / {pass: "b"} (handed on to the handler's `passed`)
 //!   rowpass     a check: {pass: <the row>} (a row's settings, for a handler: signvia's `purpose`)
-//!   reject      a check: {refuse: {status: 418, code: "ERR_NO", reason: "no"}} (after a `state` the
-//!               kernel refuses in a check: nothing is stated)
+//!   reject      a check turning the request away with the standard error (the SDK's .refuse, written
+//!               here: `refused`): {response: {status: 418, type: "application/json", headers: {},
+//!               body: {"status":"error","code":"ERR_NO","description":"no"}}} (after a `state` the
+//!               kernel refuses in a check: nothing is stated). Every "{refuse: …}" below is answered
+//!               so.
+//!   answers     a check answering the request itself: {response: {status: 200, type:
+//!               "application/json", headers: {x-check: "1"}, body: {"outputs":[]}}}
+//!   answersno   a check answering its own error: {response: {status: 402, type: "text/plain", body:
+//!               "pay first"}}
+//!   untilspent  a check: {response: {status: 200, type: "text/plain", body: "not yet"}} until the file
+//!               next/spent/v is there, then {pass: null}
+//!   badanswer   a check answering {response: {body}} (no status: not an answer)
+//!   oldrefuse   a check answering {refuse: {status: 418, reason}} (no answer on the wire)
 //!   unspent     a check: refuses ("already spent") when the file next/spent/v is there, else passes
 //!               (an early refusal that promises nothing: /spend's handler decides)
 //!   read        a read row's handler: {status: 200, body: dag-cbor {read: path}}
@@ -232,6 +243,38 @@ fn wrap(a: std.mem.Allocator, key: []const u8, v: Value) Value {
     return m.value();
 }
 
+/// A check's answer turning the request away with the standard error (the SDK's sk.Refuse.response,
+/// written here over the raw imports): `r` {status, code?, reason} as {response: {status, type:
+/// "application/json", headers: {}, body: {"status":"error","code"?,"description"}}}.
+fn refused(a: std.mem.Allocator, r: Value) Value {
+    var w: std.Io.Writer.Allocating = .init(a);
+    w.writer.writeAll("{\"status\":\"error\",") catch fail("oom");
+    if (Value.str(r.get("code"))) |c| {
+        w.writer.writeAll("\"code\":") catch fail("oom");
+        std.json.Stringify.encodeJsonString(c, .{}, &w.writer) catch fail("oom");
+        w.writer.writeByte(',') catch fail("oom");
+    }
+    w.writer.writeAll("\"description\":") catch fail("oom");
+    std.json.Stringify.encodeJsonString(Value.str(r.get("reason")) orelse "", .{}, &w.writer) catch fail("oom");
+    w.writer.writeByte('}') catch fail("oom");
+    var m = cbor.MapBuilder.init(a);
+    m.put("status", r.get("status") orelse fail("refused: no status")) catch fail("oom");
+    m.put("type", cbor.string("application/json")) catch fail("oom");
+    m.put("headers", .{ .map = &.{} }) catch fail("oom");
+    m.put("body", .{ .bytes = w.written() }) catch fail("oom");
+    return wrap(a, "response", m.value());
+}
+
+/// A check's own answer: {response: {status, type, headers?, body}}.
+fn ownAnswer(a: std.mem.Allocator, status: i64, ty: []const u8, header: ?[2][]const u8, body: []const u8) Value {
+    var m = cbor.MapBuilder.init(a);
+    m.put("status", cbor.int(status)) catch fail("oom");
+    m.put("type", cbor.string(ty)) catch fail("oom");
+    if (header) |h| m.put("headers", wrap(a, h[0], cbor.string(h[1]))) catch fail("oom");
+    m.put("body", .{ .bytes = body }) catch fail("oom");
+    return wrap(a, "response", m.value());
+}
+
 /// A handler's answer: {status: 200, type: "application/cbor", body: dag-cbor `body`}.
 fn answerOf(a: std.mem.Allocator, body: Value) Value {
     var m = cbor.MapBuilder.init(a);
@@ -366,7 +409,7 @@ fn refuse(a: std.mem.Allocator, code: []const u8, reason: []const u8) Value {
     r.put("status", cbor.int(418)) catch fail("oom");
     r.put("code", cbor.string(code)) catch fail("oom");
     r.put("reason", cbor.string(reason)) catch fail("oom");
-    return wrap(a, "refuse", r.value());
+    return refused(a, r.value());
 }
 
 fn seenText(a: std.mem.Allocator, x: Seen) []const u8 {
@@ -878,7 +921,7 @@ fn call(a: std.mem.Allocator, in: Value) u8 {
         r.put("status", cbor.int(418)) catch fail("oom");
         r.put("code", cbor.string("ERR_NO")) catch fail("oom");
         r.put("reason", cbor.string("no")) catch fail("oom");
-        write(a, wrap(a, "refuse", r.value()));
+        write(a, refused(a, r.value()));
     } else if (eql(u8, func, "beef")) {
         const b = cbor.encode(a, wrap(a, "beef", arg.get("body") orelse fail("beef: no body"))) catch fail("encode");
         const n = sk.submit(b.ptr, @intCast(b.len), &scratch, 0);
@@ -887,18 +930,31 @@ fn call(a: std.mem.Allocator, in: Value) u8 {
             r.put("status", cbor.int(500)) catch fail("oom");
             r.put("code", cbor.string("ERR_CHECK")) catch fail("oom");
             r.put("reason", cbor.string(a.dupe(u8, lastError()) catch fail("oom"))) catch fail("oom");
-            write(a, wrap(a, "refuse", r.value()));
+            write(a, refused(a, r.value()));
         } else {
             const v = cbor.decode(a, result(a, n, "submit")) catch fail("submit: not dag-cbor");
-            if (v.get("refused")) |x| write(a, wrap(a, "refuse", x)) else write(a, wrap(a, "pass", v.get("pass") orelse fail("submit: no pass")));
+            if (v.get("refused")) |x| write(a, refused(a, x)) else write(a, wrap(a, "pass", v.get("pass") orelse fail("submit: no pass")));
         }
+    } else if (eql(u8, func, "answers")) {
+        write(a, ownAnswer(a, 200, "application/json", .{ "x-check", "1" }, "{\"outputs\":[]}"));
+    } else if (eql(u8, func, "answersno")) {
+        write(a, ownAnswer(a, 402, "text/plain", null, "pay first"));
+    } else if (eql(u8, func, "untilspent")) {
+        if (readFile(a, "next/spent/v") != null) write(a, wrap(a, "pass", .null)) else write(a, ownAnswer(a, 200, "text/plain", null, "not yet"));
+    } else if (eql(u8, func, "badanswer")) {
+        write(a, wrap(a, "response", wrap(a, "body", .{ .bytes = "no status" })));
+    } else if (eql(u8, func, "oldrefuse")) {
+        var r = cbor.MapBuilder.init(a);
+        r.put("status", cbor.int(418)) catch fail("oom");
+        r.put("reason", cbor.string("the old key")) catch fail("oom");
+        write(a, wrap(a, "refuse", r.value()));
     } else if (eql(u8, func, "unspent")) {
         if (readFile(a, "next/spent/v") != null) {
             var r = cbor.MapBuilder.init(a);
             r.put("status", cbor.int(409)) catch fail("oom");
             r.put("code", cbor.string("ERR_SPENT")) catch fail("oom");
             r.put("reason", cbor.string("already spent")) catch fail("oom");
-            write(a, wrap(a, "refuse", r.value()));
+            write(a, refused(a, r.value()));
         } else write(a, wrap(a, "pass", .null));
     } else if (eql(u8, func, "srcevents")) {
         const seen = eventsWith(a, frameOf(arg));

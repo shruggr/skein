@@ -14,6 +14,10 @@
 //!   heard  each `typed/note` that lands after a `take` (a firing of a typed fact): states
 //!          `typed/heard` {record: <the firing's record, the type's object>, id: <the firing's id>}
 //!   plain  an untyped row's check and handler: the body as bytes; answers {body}
+//!   standard a check turning the request away with the SDK's standard error (`.refuse`): 422, the
+//!          body as the reason, the `x-code` header (if any) as the code
+//!   own    a check answering the request itself (`.response`): 200 application/json, x-check: 1,
+//!          {"outputs":[]}
 //!   keep   a door (doors): keeps of the request's headers only the one its row's `keep` names,
 //!          proves no sender
 //!   heads  a check and a handler that answer the headers they were handed ({headers: {name:
@@ -35,7 +39,7 @@ const split_text = "bafkreidt7o5f2mvygji4y5vxnrjmrpn6uf3uct4xaivrmkpqx2r7wali24"
 pub fn main() u8 {
     return sk.program(.{
         .classes = .{ .take = sk.Class(None, .{ .start = take }), .plain = sk.Class(None, .{ .start = plainTake }), .heard = sk.Class(None, .{ .start = heard }), .heads = sk.Class(None, .{ .start = headsTake }) },
-        .checks = .{ .sees = sees, .plain = plainSees, .heads = headsSees },
+        .checks = .{ .sees = sees, .plain = plainSees, .heads = headsSees, .standard = standard, .own = own },
         .reads = .{ .page = page },
         .doors = .{ .keep = keep },
     });
@@ -96,6 +100,25 @@ fn heard(_: *None, arr: sk.ArrivalOf(Value), s: *sk.Step) anyerror!sk.Next {
     try m.put("id", if (f.id) |*x| cbor.cidv(x.cid()) else .null);
     _ = try s.state(m.value());
     return s.done(Value.null);
+}
+
+/// The check `standard`: the SDK's standard error (`.refuse`), status 422, the request's body as the
+/// reason and its `x-code` header, if any, as the code.
+fn standard(_: *sk.Check, in: sk.CheckInput) anyerror!sk.Verdict {
+    return .{ .refuse = .{ .status = 422, .code = sk.header(in.headers, "x-code"), .reason = in.body } };
+}
+
+/// The check `own`: answers the request itself (`.response`): 200, application/json, the header
+/// x-check: 1, the body {"outputs":[]}.
+fn own(c: *sk.Check, _: sk.CheckInput) anyerror!sk.Verdict {
+    var h = cbor.MapBuilder.init(c.a);
+    try h.put("x-check", cbor.string("1"));
+    var m = cbor.MapBuilder.init(c.a);
+    try m.put("status", cbor.int(200));
+    try m.put("type", cbor.string("application/json"));
+    try m.put("headers", h.value());
+    try m.put("body", .{ .bytes = "{\"outputs\":[]}" });
+    return .{ .response = m.value() };
 }
 
 fn plainSees(_: *sk.Check, in: sk.CheckInput) anyerror!sk.Verdict {

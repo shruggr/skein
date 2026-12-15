@@ -11,6 +11,9 @@ A new design in place of the released line; it does not read the released stores
 - Apps are plain wasm32-wasi modules over 20 `skein` imports, written with skein-sdk's step model:
   classes, checks, reads and calls.
 - A request's handler runs as its thread's next step; a check's pass holds at the admitting step only.
+- A check answers pass or the request itself: `{response: {status, type?, headers?, body}}`, given to
+  the client as it is, nothing committed (`{refuse}` is gone). The SDK's `.refuse` renders the
+  standard error `{"status":"error","code","description"}`, the kernel's own refusals' shape.
 - Key work is a signing thread through the signer app; the chain is part of the host interface.
 - Subscriptions between instances deliver the fact itself; no instance reads another. The kernel
   passes a delivered fact in as a request to the subscriber's request row and it meets that row's

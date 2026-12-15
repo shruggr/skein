@@ -95,7 +95,8 @@ thing that arrives. One call is one **arrival** and builds **at most one step**.
 The call returns one of two things:
 
 - a **commit**: the one step the call built, for the host to write; or
-- a **response** `{status, headers, body}` with nothing to write: a read row's answer, or a refusal.
+- a **response** `{status, headers, body}` with nothing to write: a read row's answer, a check's own
+  answer, or a refusal.
 
 The kernel keeps nothing between calls. During a call it asks the host questions that change nothing:
 read a fact, ask the wallet, ask the chain, run an app's code.
@@ -138,8 +139,11 @@ When a request arrives, the kernel:
    declares and root grants);
 3. if the row names a **type** (below), maps the request's body with it;
 4. runs the row's **checks**, in order. A check is a function of an app: it reads the instance and
-   answers **pass** (optionally handing a value on to the handler) or **refuse** (`{status, code?,
-   reason}`). A check writes nothing.
+   answers **pass** (optionally handing a value on to the handler) or answers the request itself: a
+   **response** `{status, type?, headers?, body}`, the shape a handler's answer has, given to the
+   client as it is, the kernel adding nothing (the SDK's standard error, for a check with no shape of
+   its own, is `{"status":"error","code","description"}`). A check writes nothing, and a response
+   commits nothing.
 5. If every check passes, the call's step is the request's **admitting step**. The handler is the next
    step.
 
@@ -191,9 +195,11 @@ The handler runs at a later step. By then the state may have changed again. So `
 check saw, not a promise that it still holds. **A handler decides over the state it reads itself.** A
 check is an early refusal that saves work; the handler's own reads are what the commit protects.
 
-A **refusal** is a response the kernel renders: `{"status":"error","code":"…","description":"…"}` with
-its HTTP status. A refusal writes nothing, and it ends that arrival, just as a web request that gets a
-4xx is finished. A refusal is never signed, nor is a read row's answer. A host fault (no answer at
+A **refusal** is a response the kernel renders for its own reasons (no row, the door, the role, a
+body its type does not fit, a check that faults): `{"status":"error","code":"…","description":"…"}`
+with its HTTP status. A check's response is the check's own. Either writes nothing, and it ends that
+arrival, just as a web request that gets an answer is finished. Neither is signed, nor is a read
+row's answer. A host fault (no answer at
 all: a crash, a store error) is not a refusal; the host tries again.
 
 **BRC-104 sessions are the instance's facts.** The handshake is a request row of the instance's own,
