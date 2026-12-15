@@ -32,11 +32,18 @@ type Registration struct {
 }
 
 // DemoRegistrations: the demo app's topics and lookup service as root registers them
-// (skein-overlay's programs topic-demo, topic-chain-demo, lookup-demo).
+// (skein-overlay's programs topic-demo, topic-chain-demo, lookup-demo, each named <app>.<program>).
 var DemoRegistrations = []Registration{
-	{"/overlay/register", map[string]any{"topic": "tm_demo", "program": "topic-demo"}},
-	{"/overlay/register", map[string]any{"topic": "tm_chain_demo", "program": "topic-chain-demo"}},
-	{"/overlay/registerLookup", map[string]any{"service": "ls_demo", "program": "lookup-demo"}},
+	{"/overlay/register", map[string]any{"topic": "tm_demo", "program": "overlay.topic-demo"}},
+	{"/overlay/register", map[string]any{"topic": "tm_chain_demo", "program": "overlay.topic-chain-demo"}},
+	{"/overlay/registerLookup", map[string]any{"service": "ls_demo", "program": "overlay.lookup-demo"}},
+}
+
+// GuestRegistrations: the test app guest's topic and lookup service (skein-overlay test/guest, an app
+// other than the overlay) as root registers them with the overlay.
+var GuestRegistrations = []Registration{
+	{"/overlay/register", map[string]any{"topic": "tm_guest", "program": "guest.topic"}},
+	{"/overlay/registerLookup", map[string]any{"service": "ls_guest", "program": "guest.lookup"}},
 }
 
 // OpnsRegistrations: skein-opns' topic and lookup service as root registers them (its programs

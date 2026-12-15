@@ -373,6 +373,46 @@ func TestOverlaySubmit(t *testing.T) {
 	})
 }
 
+// A topic manager and a lookup service of ANOTHER installed app: the test app guest (skein-overlay
+// test/guest, its own manifest and name, its programs built on the overlay's modules topic and
+// lookup) installed beside the unchanged overlay app and registered by root as guest.topic and
+// guest.lookup. A submission naming tm_guest is judged by guest.topic and admitted; guest.lookup is
+// told, and its fact lands under ITS app's name (guest/seen/…); /overlay/lookup asks it and answers
+// the output.
+func TestOverlayGuestApp(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		v := newEnv(t, b, opt{})
+		v.overlayGuest("ov")
+		f := v.chain.Fund(1)
+		v.headers(v.chain.Mine(f))
+		tx := v.chain.Spend(f, 0, 900, nil)
+		r := v.submitTo("ov", "tm_guest", chaintest.BEEF(t, tx))
+		if r.status != 200 || !has(r.body, `"tm_guest":{"outputsToAdmit":[0],"coinsToRetain":[],"coinsRemoved":[]}`) {
+			t.Fatalf("the STEAK: %s", r)
+		}
+		if reg, ok := v.latestRecord("ov", "overlay/topic/registered/tm_guest"); !ok || reg["program"] != "guest.topic" {
+			t.Fatalf("the registration: %v", reg)
+		}
+		if _, ok := v.latestRecord("ov", "overlay/admit/tm_guest/"+tx.TxID().String()); !ok {
+			t.Fatal("no admit fact")
+		}
+		seen := "guest/seen/tm_guest/" + tx.TxID().String() + ".0000000000"
+		if rec, ok := v.latestRecord("ov", seen); !ok || rec["state"] != "admitted" {
+			t.Fatalf("guest's fact %s: %v %v", seen, rec, ok)
+		}
+		if _, ok := v.latestRecord("ov", "overlay/seen/tm_guest/"+tx.TxID().String()+".0000000000"); ok {
+			t.Fatal("guest's fact landed under the overlay's name")
+		}
+		lr, err := v.do(context.Background(), "POST", "/@ov/overlay/lookup", []byte(`{"service":"ls_guest","query":{"topic":"tm_guest"}}`), map[string]string{"content-type": "application/json"})
+		if err != nil || lr.status != 200 || !has(lr.body, `"type":"output-list"`, `"outputIndex":0`) {
+			t.Fatalf("lookup %s %v", lr, err)
+		}
+		if r := v.get("/@ov/overlay/listTopicManagers"); r.status != 200 || !has(r.body, "tm_guest", "tm_demo") {
+			t.Fatalf("%s", r)
+		}
+	})
+}
+
 // Many requests at once (-race): reads of one instance overlapping its commits; commits of one
 // instance one at a time; submissions to many instances of the fixture app txstatus, each written,
 // each pinged by the follower.

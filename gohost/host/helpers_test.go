@@ -305,10 +305,44 @@ func (v *env) overlay(h string) {
 	setUpDemo(v.t, v.h, h)
 }
 
+// overlayGuest: as overlay, with the test app guest (apptest.OverlayGuest) installed beside the
+// overlay app, and root's registrations of the demo's and of guest's topic and lookup service.
+func (v *env) overlayGuest(h string) {
+	v.t.Helper()
+	if _, err := v.h.Maker().Create(context.Background(), h, image(v.t, appCopy(v.t, fixture.Chain(), "chain"), apptest.Overlay(v.t), apptest.OverlayGuest(v.t))); err != nil {
+		v.t.Fatal(err)
+	}
+	v.started = append(v.started, h)
+	setUp(v.t, v.h, h, append(append([]apptest.Registration{}, apptest.DemoRegistrations...), apptest.GuestRegistrations...))
+}
+
+// latestRecord: the record of h's latest fact `name` (false: none).
+func (v *env) latestRecord(h, name string) (map[string]any, bool) {
+	v.t.Helper()
+	var out map[string]any
+	if err := v.h.Pool().View(context.Background(), h, func(s store.View) error {
+		f, ok, err := store.Latest(s, name)
+		if err != nil || !ok {
+			return err
+		}
+		out = getMap(v.t, s, f.Record)
+		return nil
+	}); err != nil {
+		v.t.Fatal(err)
+	}
+	return out, out != nil
+}
+
 // setUpDemo: the demo overlay instance h set up as a product's set-up does it (skein-overlay serves
 // only what root registered): claimed by a test key, its demo topics and lookup registered, each a
 // BRC-104 request handed in as the HTTP carrier hands it.
 func setUpDemo(t testing.TB, hst *Host, h string) {
+	t.Helper()
+	setUp(t, hst, h, apptest.DemoRegistrations)
+}
+
+// setUp: the overlay instance h claimed by a test key and regs registered (setUpDemo).
+func setUp(t testing.TB, hst *Host, h string, regs []apptest.Registration) {
 	t.Helper()
 	id, err := hst.Keys().Identity(h)
 	if err != nil {
@@ -319,7 +353,7 @@ func setUpDemo(t testing.TB, hst *Host, h string) {
 		hst.Front().ServeRecord(context.Background(), rw, h, 0, front.Record{Method: http.MethodPost, Path: path, Headers: hs, Body: body})
 		return rw.Code, rw.Body.Bytes(), nil
 	}
-	if err := apptest.SetUpDemo(context.Background(), apptest.Root(t), id, send); err != nil {
+	if err := apptest.SetUp(context.Background(), apptest.Root(t), id, send, regs); err != nil {
 		t.Fatal(err)
 	}
 }

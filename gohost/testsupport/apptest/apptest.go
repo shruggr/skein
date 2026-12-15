@@ -26,10 +26,17 @@ func SkipNotPorted(t testing.TB) {
 // folder must hold, relative to it (etc/app.json always).
 func App(t testing.TB, env string, want ...string) string {
 	t.Helper()
+	return appIn(t, env, "", want...)
+}
+
+// appIn: as App, of the folder `in` inside the one env names ("" the folder itself).
+func appIn(t testing.TB, env, in string, want ...string) string {
+	t.Helper()
 	dir := os.Getenv(env)
 	if dir == "" {
 		t.Skipf("%s is not set: set it to an app folder (etc/app.json, bin/) to run this test", env)
 	}
+	dir = filepath.Join(dir, in)
 	for _, f := range append([]string{"etc/app.json"}, want...) {
 		if info, err := os.Stat(filepath.Join(dir, f)); err != nil || !info.Mode().IsRegular() {
 			t.Fatalf("%s=%s: %s is not a file there (%v)", env, dir, f, err)
@@ -84,6 +91,14 @@ const OverlayEnv = "SKEIN_OVERLAY_DIR"
 func Overlay(t testing.TB) string {
 	t.Helper()
 	return App(t, OverlayEnv, "bin/overlay.wasm", "bin/beef.wasm")
+}
+
+// OverlayGuest: a clean copy of the test app guest in the overlay folder (SKEIN_OVERLAY_DIR's
+// test/guest: a topic manager and a lookup service of an app other than the overlay, built on its
+// modules topic and lookup), installed beside the overlay app.
+func OverlayGuest(t testing.TB) string {
+	t.Helper()
+	return appIn(t, OverlayEnv, "test/guest", "bin/topic.wasm", "bin/lookup.wasm")
 }
 
 // OpnsEnv: the variable naming a skein-opns folder (its etc/app.json and its built bin/*.wasm; its
