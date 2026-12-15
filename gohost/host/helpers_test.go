@@ -316,6 +316,17 @@ func (v *env) overlayGuest(h string) {
 	setUp(v.t, v.h, h, append(append([]apptest.Registration{}, apptest.DemoRegistrations...), apptest.GuestRegistrations...))
 }
 
+// overlayOpns: an OpNS instance h: the chain app, the overlay app and the OpNS app (apptest.OpNS)
+// installed, and root's registrations of tm_opns and ls_opns (apptest.OpnsRegistrations).
+func (v *env) overlayOpns(h string) {
+	v.t.Helper()
+	if _, err := v.h.Maker().Create(context.Background(), h, image(v.t, appCopy(v.t, fixture.Chain(), "chain"), apptest.Overlay(v.t), apptest.OpNS(v.t))); err != nil {
+		v.t.Fatal(err)
+	}
+	v.started = append(v.started, h)
+	setUp(v.t, v.h, h, apptest.OpnsRegistrations)
+}
+
 // latestRecord: the record of h's latest fact `name` (false: none).
 func (v *env) latestRecord(h, name string) (map[string]any, bool) {
 	v.t.Helper()

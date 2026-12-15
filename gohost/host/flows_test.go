@@ -19,6 +19,7 @@ import (
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
+	"github.com/shruggr/skein/gohost/testsupport/apptest"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
@@ -408,6 +409,69 @@ func TestOverlayGuestApp(t *testing.T) {
 			t.Fatalf("lookup %s %v", lr, err)
 		}
 		if r := v.get("/@ov/overlay/listTopicManagers"); r.status != 200 || !has(r.body, "tm_guest", "tm_demo") {
+			t.Fatalf("%s", r)
+		}
+	})
+}
+
+// OpNS (skein-opns, the app `opns`) beside the unchanged overlay app and the chain app, its topic and
+// lookup registered by root as opns.topic and opns.lookup. Mainnet transactions with test headers:
+// the genesis and the first mint's funding proven by test blocks; the genesis admitted (output 0);
+// the first mint (935e2a47, the root to `s`) submitted unproven, its scripts (the covenant and its
+// proof of work) run by the chain's check against its two proven parents, and admitted (outputs 0, 1,
+// 2, the mine retained). The lookup's facts land under opns/ and /overlay/lookup answers both reads.
+func TestOverlayOpNS(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		v := newEnv(t, b, opt{})
+		v.overlayOpns("opns")
+		g := apptest.OpnsTx(t, "58b7558ea379f24266c7e2f5fe321992ad9a724fd7a87423ba412677179ccb25")
+		f := apptest.OpnsTx(t, "0be75a1ccf2ac13375bc0fdbb0512dd2c283c9996ea74cb905fac4e6d03b8b1b")
+		m := apptest.OpnsTx(t, "935e2a477bda8709874c548fda2d504d490891ccfa5f8443705a8b6a3f403fda")
+		v.headers(v.chain.Mine(g), v.chain.Mine(f))
+		if r := v.submitTo("opns", "tm_opns", chaintest.BEEF(t, g)); r.status != 200 || string(r.body) != `{"tm_opns":{"outputsToAdmit":[0],"coinsToRetain":[],"coinsRemoved":[]}}` {
+			t.Fatalf("the genesis: %s", r)
+		}
+		m.Inputs[0].SourceTransaction = g
+		m.Inputs[1].SourceTransaction = f
+		if r := v.submitTo("opns", "tm_opns", chaintest.BEEF(t, m)); r.status != 200 || string(r.body) != `{"tm_opns":{"outputsToAdmit":[0,1,2],"coinsToRetain":[0],"coinsRemoved":[]}}` {
+			t.Fatalf("the mint: %s", r)
+		}
+		if v.recorded() != 1 {
+			t.Fatalf("the mint's broadcast: %d", v.recorded())
+		}
+		if rec, ok := v.latestRecord("opns", "overlay/topic/registered/tm_opns"); !ok || rec["program"] != "opns.topic" {
+			t.Fatalf("the registration: %v", rec)
+		}
+		mid := m.TxID()
+		for _, w := range []struct {
+			name string
+			txid []byte
+			vout uint64
+		}{
+			{"opns/name/s", mid.CloneBytes(), 2},
+			{"opns/mine/s", mid.CloneBytes(), 1},
+			{"opns/mine", mid.CloneBytes(), 0},
+		} {
+			rec, ok := v.latestRecord("opns", w.name)
+			if !ok || len(rec) != 2 || !bytes.Equal(rec["txid"].([]byte), w.txid) || fmt.Sprint(rec["vout"]) != fmt.Sprint(w.vout) {
+				t.Fatalf("%s: %v %v", w.name, rec, ok)
+			}
+			if _, ok := v.latestRecord("opns", "overlay/"+strings.TrimPrefix(w.name, "opns/")); ok {
+				t.Fatalf("%s landed under the overlay's name", w.name)
+			}
+		}
+		for _, q := range []struct{ query, want string }{
+			{`{"type":"name","name":"s"}`, `"outputIndex":2`},
+			{`{"type":"mine","name":"sx"}`, `"outputIndex":1,"context":[115]`},
+			{`{"type":"mine","name":"s"}`, `"outputIndex":2`},
+			{`{"type":"mine","name":"b"}`, `"outputIndex":0,"context":[]`},
+		} {
+			lr, err := v.do(context.Background(), "POST", "/@opns/overlay/lookup", []byte(`{"service":"ls_opns","query":`+q.query+`}`), map[string]string{"content-type": "application/json"})
+			if err != nil || lr.status != 200 || !has(lr.body, `"type":"output-list"`, q.want) {
+				t.Fatalf("lookup %s: %s %v", q.query, lr, err)
+			}
+		}
+		if r := v.get("/@opns/overlay/listTopicManagers"); r.status != 200 || !has(r.body, "tm_opns") {
 			t.Fatalf("%s", r)
 		}
 	})

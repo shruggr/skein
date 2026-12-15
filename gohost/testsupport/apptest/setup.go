@@ -46,11 +46,11 @@ var GuestRegistrations = []Registration{
 	{"/overlay/registerLookup", map[string]any{"service": "ls_guest", "program": "guest.lookup"}},
 }
 
-// OpnsRegistrations: skein-opns' topic and lookup service as root registers them (its programs
-// opns-topic and opns-lookup, under its app name `opns`; skein-opns 0.2.0 configures nothing).
+// OpnsRegistrations: the OpNS app's topic and lookup service (skein-opns, the app `opns` beside the
+// overlay app) as root registers them with the overlay.
 var OpnsRegistrations = []Registration{
-	{"/opns/register", map[string]any{"topic": "tm_opns", "program": "opns-topic"}},
-	{"/opns/registerLookup", map[string]any{"service": "ls_opns", "program": "opns-lookup", "topics": []any{"tm_opns"}}},
+	{"/overlay/register", map[string]any{"topic": "tm_opns", "program": "opns.topic"}},
+	{"/overlay/registerLookup", map[string]any{"service": "ls_opns", "program": "opns.lookup"}},
 }
 
 // Root: a fresh key a test claims its instances with, as a go-sdk wallet.

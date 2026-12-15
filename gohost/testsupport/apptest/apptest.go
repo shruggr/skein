@@ -8,19 +8,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/bsv-blockchain/go-sdk/transaction"
 )
-
-// NotPorted: the ONE reason a test of an app that uses the chain is skipped on the chain slice: the
-// chain is the host's service now (gohost/chain; plans/skein-next/design-agreed-2026-12-05.md), and the
-// app (OpNS, the AMM, 1Color) is not ported to it yet — step 5 of that design.
-const NotPorted = "step 5 (design-agreed-2026-12-05): this app is not ported to the host's chain service yet"
-
-// SkipNotPorted: t skipped for NotPorted.
-func SkipNotPorted(t testing.TB) {
-	t.Helper()
-	t.Skip(NotPorted)
-}
 
 // App: a clean copy (etc/ and bin/) of the app folder named by env, in a temp dir; want: files the
 // folder must hold, relative to it (etc/app.json always).
@@ -105,10 +97,29 @@ func OverlayGuest(t testing.TB) string {
 // src/fixtures/opns holds the mainnet transactions the OpNS tests use).
 const OpnsEnv = "SKEIN_OPNS_DIR"
 
-// OpNS: a clean copy of the OpNS app named by SKEIN_OPNS_DIR. Not ported yet: the test is skipped
-// (NotPorted).
+// OpNS: a clean copy of the OpNS app `opns` named by SKEIN_OPNS_DIR (its topic manager tm_opns and
+// lookup service ls_opns, built on the overlay's modules topic and lookup), installed beside the
+// overlay app.
 func OpNS(t testing.TB) string {
 	t.Helper()
-	SkipNotPorted(t)
-	return App(t, OpnsEnv, "bin/overlay.wasm", "bin/opns-topic.wasm", "bin/opns-lookup.wasm")
+	return App(t, OpnsEnv, "bin/topic.wasm", "bin/lookup.wasm")
+}
+
+// OpnsTx: the mainnet transaction txid (display hex) from SKEIN_OPNS_DIR's src/fixtures/opns. Unset:
+// SKIPPED naming the variable; no such fixture, or not a transaction: FAILED.
+func OpnsTx(t testing.TB, txid string) *transaction.Transaction {
+	t.Helper()
+	dir := os.Getenv(OpnsEnv)
+	if dir == "" {
+		t.Skipf("%s is not set: set it to a skein-opns folder (etc/app.json, bin/, src/fixtures/opns) to run this test", OpnsEnv)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "src", "fixtures", "opns", txid+".hex"))
+	if err != nil {
+		t.Fatalf("%s=%s: the fixture %s: %v", OpnsEnv, dir, txid, err)
+	}
+	tx, err := transaction.NewTransactionFromHex(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatalf("%s=%s: the fixture %s: %v", OpnsEnv, dir, txid, err)
+	}
+	return tx
 }
