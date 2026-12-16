@@ -68,7 +68,7 @@ pub const spec = .{
         .instances = sk.Class(None, .{ .start = listOf(instances) }),
         .roots = sk.Class(None, .{ .start = listOf(roots) }),
     },
-    .checks = .{
+    .functions = .{
         .creatable = checkOf(.create),
         .stoppable = checkOf(.stop),
         .startable = checkOf(.start),
@@ -408,6 +408,6 @@ test "the manifest names the six rows and every function" {
     const text = @import("app_json").text;
     for ([_][]const u8{ "/host/create", "/host/stop", "/host/start", "/host/remove", "/host/instances", "/host/roots/" }) |p|
         try testing.expect(std.mem.indexOf(u8, text, p) != null);
-    inline for (.{ spec.classes, spec.checks }) |group|
+    inline for (.{ spec.classes, spec.functions }) |group|
         inline for (@typeInfo(@TypeOf(group)).@"struct".fields) |f| try testing.expect(std.mem.indexOf(u8, text, "\"host." ++ f.name ++ "\"") != null);
 }

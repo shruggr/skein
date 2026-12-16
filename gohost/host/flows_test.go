@@ -7,17 +7,21 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/signed"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/apptest"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
@@ -410,6 +414,98 @@ func TestOverlayGuestApp(t *testing.T) {
 		}
 		if r := v.get("/@ov/overlay/listTopicManagers"); r.status != 200 || !has(r.body, "tm_guest", "tm_demo") {
 			t.Fatalf("%s", r)
+		}
+	})
+}
+
+// One table of functions: a STEP of another app calls the overlay's check `admits` by its name (the
+// test app guest's probe, skein-overlay test/guest/src/probe.zig: its signed typed BEEF row
+// /guest/admits hands it the request's x-topics and BEEF object, as /overlay/submit hands them to
+// that check) and gets the verdict the route's check gives. Before any submission: the pass the
+// submission's handler then acts on ({judges, took}: tm_guest takes output 0), and nothing of the
+// overlay's nor of the chain's lands from the probe's step (no admit fact, no follow, no broadcast).
+// After the submission: the check's own answer, the STEAK, byte for byte the repeated submission's.
+// With no topic named: the check's answer "{}", the same as /overlay/submit's.
+func TestOverlayGuestCallsCheck(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		v := newEnv(t, b, opt{})
+		v.overlayGuest("ov")
+		f := v.chain.Fund(2)
+		v.headers(v.chain.Mine(f))
+		tx := v.chain.Spend(f, 0, 900, nil)
+		beef := chaintest.BEEF(t, tx)
+		probe := func(topics string, body []byte) map[string]any {
+			t.Helper()
+			k, err := ec.NewPrivateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			w, err := wallet.NewCompletedProtoWallet(k)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hs := map[string]string{"content-type": "application/octet-stream"}
+			if topics != "" {
+				hs["x-topics"] = topics
+			}
+			rec := front.Record{Method: http.MethodPost, Path: "/guest/admits", Headers: hs, Body: body}
+			if rec.Signature, err = signed.Signature(context.Background(), w, v.identity("ov"), rec.Payload()); err != nil {
+				t.Fatal(err)
+			}
+			rw := httptest.NewRecorder()
+			v.h.Front().ServeRecord(context.Background(), rw, "ov", 0, rec)
+			r := reply{rw.Code, rw.Header(), rw.Body.Bytes()}
+			if r.status != 200 {
+				t.Fatalf("the probe: %s", r)
+			}
+			m, err := dagcbor.Map(r.body)
+			if err != nil {
+				t.Fatalf("the probe's verdict: %v %s", err, r)
+			}
+			return m
+		}
+		before := v.recorded()
+		p := probe("tm_guest", beef)
+		pass, ok := p["pass"].(map[string]any)
+		if !ok || len(p) != 1 || fmt.Sprint(pass["judges"]) != "[tm_guest]" {
+			t.Fatalf("the pass: %v", p)
+		}
+		took, _ := pass["took"].(map[string]any)
+		tg, _ := took["tm_guest"].(map[string]any)
+		if len(took) != 1 || fmt.Sprint(tg["outputsToAdmit"]) != "[0]" || fmt.Sprint(tg["coinsToRetain"]) != "[]" || fmt.Sprint(tg["previousCoins"]) != "[]" {
+			t.Fatalf("the pass's took: %v", pass)
+		}
+		if _, ok := v.latestRecord("ov", "overlay/admit/tm_guest/"+tx.TxID().String()); ok {
+			t.Fatal("the probe's call of the check landed an admit fact")
+		}
+		if _, ok := v.latestRecord("ov", "chain/tx/"+tx.TxID().String()); ok {
+			t.Fatal("the probe's call of the check followed the transaction")
+		}
+		if v.recorded() != before {
+			t.Fatalf("the probe's call of the check broadcast: %d", v.recorded()-before)
+		}
+		// The submission: the handler acts on that pass.
+		r := v.submitTo("ov", "tm_guest", beef)
+		if r.status != 200 || string(r.body) != `{"tm_guest":{"outputsToAdmit":[0],"coinsToRetain":[],"coinsRemoved":[]}}` {
+			t.Fatalf("the STEAK: %s", r)
+		}
+		// Taken now: the check answers the STEAK itself, the same bytes the repeated submission gets.
+		again := v.submitTo("ov", "tm_guest", beef)
+		resp, ok := probe("tm_guest", beef)["response"].(map[string]any)
+		if !ok || fmt.Sprint(resp["status"]) != "200" || resp["type"] != "application/json" {
+			t.Fatalf("the check's own answer: %v", resp)
+		}
+		if body, _ := resp["body"].([]byte); !bytes.Equal(body, again.body) {
+			t.Fatalf("the check's own answer %q, the repeated submission's %q", body, again.body)
+		}
+		// No topic named: the check's answer "{}", as /overlay/submit's.
+		plain := chaintest.BEEF(t, v.chain.Spend(f, 1, 900, nil))
+		none, ok := probe("", plain)["response"].(map[string]any)
+		if body, _ := none["body"].([]byte); !ok || fmt.Sprint(none["status"]) != "200" || string(body) != "{}" {
+			t.Fatalf("no topic named: %v", none)
+		}
+		if r := v.submitTo("ov", "", plain); r.status != 200 || string(r.body) != "{}" {
+			t.Fatalf("no topic named, submitted: %s", r)
 		}
 	})
 }

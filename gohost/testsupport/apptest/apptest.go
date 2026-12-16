@@ -87,10 +87,11 @@ func Overlay(t testing.TB) string {
 
 // OverlayGuest: a clean copy of the test app guest in the overlay folder (SKEIN_OVERLAY_DIR's
 // test/guest: a topic manager and a lookup service of an app other than the overlay, built on its
-// modules topic and lookup), installed beside the overlay app.
+// modules topic and lookup, and its probe, a step that calls the overlay's check admits, with the
+// BEEF type its probe row names), installed beside the overlay app.
 func OverlayGuest(t testing.TB) string {
 	t.Helper()
-	return appIn(t, OverlayEnv, "test/guest", "bin/topic.wasm", "bin/lookup.wasm")
+	return appIn(t, OverlayEnv, "test/guest", "bin/topic.wasm", "bin/lookup.wasm", "bin/probe.wasm", "bin/beef.wasm")
 }
 
 // OpnsEnv: the variable naming a skein-opns folder (its etc/app.json and its built bin/*.wasm; its

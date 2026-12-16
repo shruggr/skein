@@ -11,6 +11,11 @@ A new design in place of the released line; it does not read the released stores
 - Apps are plain wasm32-wasi modules over 20 `skein` imports, written with skein-sdk's step model:
   classes, checks, reads and calls.
 - A request's handler runs as its thread's next step; a check's pass holds at the admitting step only.
+- One table of functions: a program's spec lists its classes and its functions (`.functions`:
+  checks, doors, reads and called functions together, each told by its own signature); a function is
+  found by its name however it is called (a row's check, door or read, or another app's call) and may
+  write only as its caller may (the kernel refuses a write in a check, a door, a read and their calls).
+  `.checks`, `.doors`, `.reads`, `.calls` are gone.
 - A check answers pass or the request itself: `{response: {status, type?, headers?, body}}`, given to
   the client as it is, nothing committed (`{refuse}` is gone). The SDK's `.refuse` renders the
   standard error `{"status":"error","code","description"}`, the kernel's own refusals' shape.

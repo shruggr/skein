@@ -120,15 +120,14 @@ other fields as settings of its own; the handler is handed the row. These keys r
 ## 3. The program, with the SDK
 
 The SDK's `sk.program` reads what the kernel hands the program, finds the function, runs it and writes
-the answer. The program lists its classes, checks, reads and calls:
+the answer. The program lists its classes, and its functions in ONE table:
 
 ```zig
 pub fn main() u8 {
     return sk.program(.{
         .classes = .{ .claim = sk.Class(None, .{ .start = claim }) },
-        .checks = .{ .free = free },
-        .reads = .{ .lookup = lookup },
-        // .calls = .{ .resolve = resolve },   functions other apps call (§8)
+        .functions = .{ .free = free, .lookup = lookup },
+        // a function other apps call (§8) goes in the same table: .resolve = resolve
     });
 }
 ```
@@ -139,8 +138,14 @@ The signatures:
 class method:  fn (*F, sk.Arrival, *sk.Step) anyerror!sk.Next      F: the class's fields
 check:         fn (*sk.Check, sk.CheckInput) anyerror!sk.Verdict
 read:          fn (*sk.Read, sk.Request) anyerror!sk.Value
+door:          fn (*sk.Door, sk.DoorInput) anyerror!sk.DoorAnswer
 call:          fn (*sk.Call, sk.Value) anyerror!sk.Value
 ```
+
+A function is found by its name however it is called: as a row's check, door or read handler, or by
+another app (§8). It is handed the context and the input its own signature asks for. What it may write
+is decided by how it was called, not by its kind: in a check, a door, a read and the calls made from
+them the kernel refuses every write (§8).
 <!-- skein-sdk lib/thread.zig:17-29 -->
 
 Each function gets a **context** whose methods are the kernel calls it may make. A `Step` and a `Call`
@@ -190,8 +195,7 @@ const None = struct {};
 pub fn main() u8 {
     return sk.program(.{
         .classes = .{ .claim = sk.Class(None, .{ .start = claim }) },
-        .checks = .{ .free = free },
-        .reads = .{ .lookup = lookup },
+        .functions = .{ .free = free, .lookup = lookup },
     });
 }
 
@@ -340,7 +344,7 @@ is stored and who sent it, before the role, the type and the checks.
   counterparty `401`, a malformed part `400`. No part: no sender.
 - `kernel.brc104`: the request's `x-bsv-auth-*` headers read by the kernel; the request stored with
   its signed headers only; the session and signature checked (HOST.md); the answer signed.
-- `<app>.<fn>`: a door function of the app's program (`.doors` in `sk.program`, signature
+- `<app>.<fn>`: a door function of the app's program (in `sk.program`'s `.functions`, signature
   `fn (d: *sk.Door, in: sk.DoorInput) anyerror!sk.DoorAnswer`). It runs as a check runs
   (deterministic, writes nothing, no wallet), is handed `{request, signature?, row}` (the request as it
   arrived) and answers `.{ .admit = .{ .request, .identity } }` (the request to store, and the sender
@@ -563,9 +567,12 @@ it, and the thread goes on (HOST.md).
 
 ## 8. Calling other apps
 
-`c.call("<app>.<fn>", arg)` runs another app's call function inside this step and answers its value.
-What the callee states and writes lands with the caller's step, under the callee's own name. A call made
-from a check or a read cannot write either.
+`c.call("<app>.<fn>", arg)` runs another app's function inside this step and answers its value. Any
+function of its table may be called, a check, a door or a read included: it is handed `arg` as its
+own type takes it (a check's input, a door's, a read's request, or the value) and answers what its
+type answers (a verdict, a door's answer, a value). What the callee states and writes lands with the
+caller's step, under the callee's own name. A call made from a check, a door or a read cannot write
+either.
 
 `c.callAs("<app>.<fn>", name, arg)` makes the call under a **name**: the kernel runs it only if root
 granted this app the right to call that app under that name (or under `*`). The callee sees the checked

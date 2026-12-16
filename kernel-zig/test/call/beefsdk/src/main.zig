@@ -25,7 +25,7 @@ const None = struct {};
 pub fn main() u8 {
     return sk.program(.{
         .classes = .{ .take = sk.Class(None, .{ .start = take }) },
-        .checks = .{ .sees = sees },
+        .functions = .{ .sees = sees },
     });
 }
 

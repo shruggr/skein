@@ -39,9 +39,7 @@ const split_text = "bafkreidt7o5f2mvygji4y5vxnrjmrpn6uf3uct4xaivrmkpqx2r7wali24"
 pub fn main() u8 {
     return sk.program(.{
         .classes = .{ .take = sk.Class(None, .{ .start = take }), .plain = sk.Class(None, .{ .start = plainTake }), .heard = sk.Class(None, .{ .start = heard }), .heads = sk.Class(None, .{ .start = headsTake }) },
-        .checks = .{ .sees = sees, .plain = plainSees, .heads = headsSees, .standard = standard, .own = own },
-        .reads = .{ .page = page },
-        .doors = .{ .keep = keep },
+        .functions = .{ .sees = sees, .plain = plainSees, .heads = headsSees, .standard = standard, .own = own, .page = page, .keep = keep },
     });
 }
 
