@@ -453,11 +453,12 @@ pub fn main() u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.wasm_allocator);
     const a = arena.allocator();
     const in = cbor.decode(a, result(a, sk.input(&scratch, 0), "input")) catch fail("input");
-    if (in.get("op") != null) {
+    const kind = Value.str(in.get("kind")) orelse {
+        // As a type module (its input {op, …}): a request, refused (a type module is pure).
+        if (in.get("op") == null) fail("no kind");
         _ = askOne(a, provenPayload(a));
         fail("type: request");
-    }
-    const kind = Value.str(in.get("kind")) orelse fail("no kind");
+    };
     if (eql(u8, kind, "call")) return call(a, in);
     if (!eql(u8, kind, "step")) fail("no such kind");
     const class = Value.str(in.get("class")) orelse fail("no class");
