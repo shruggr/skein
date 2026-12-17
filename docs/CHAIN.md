@@ -117,11 +117,13 @@ not read:
 | `POST /chain/proof/<txid>[/<v>]` | anyone, BUMP type, `chain.proof` → `chain.proven` | `chain/proof/<txid>` = the BUMP; `chain/tx/<txid>` again over zeros; `chain/root/<root>` and `chain/height/<n>` |
 | `POST /chain/header/<n>[/<v>]` | anyone, header type, `chain.header` → `chain.headed` | the check passes only our best chain's header, `{height}`. At that height: `chain/height/<n>` = its root; the proofs under the height's other roots zeroed, with the spends naming those transactions; the proofs under its root stated again. The tip's header (our best chain has no header at `n` now): each proof under the height asked of the chain again, a refused one zeroed with its spends |
 | `POST /chain/spend/<txid>.<vout>[/<v>]` | anyone, BEEF type, `chain.spend` → `chain.spent` | `chain/spend/<txid>.<vout>` = the spender's ID, and the spender's `chain/root/<root>` and `chain/height/<n>` (the check refuses `422` a subject that does not spend that output) |
-| `POST /chain/rejected/<txid>` | `chain.status`, no check → `chain.rejected` | `chain/tx/<txid>` = zeros, unless it is zeros already or the instance holds its proof |
+| `POST /chain/rejected/<txid>` | `chain.status`, `chain.rejection` → `chain.rejected` | `chain/tx/<txid>` = zeros, unless it is zeros already or the instance holds its proof |
 
 Each check submits to the chain itself (the proof, the header, the spender's proof), so nothing the
-host says is trusted. A message for a transaction the instance does not hold states nothing; the
-request still lands as a step. A later proof restores a zeroed `chain/tx`.
+host says is trusted. A message that changes nothing for the instance (a transaction it does not
+hold, a proof, spend, header or rejection it has already stated, under any `/<v>`) commits nothing:
+its check answers 200 with no body, from the same code its handler states by. A later proof restores
+a zeroed `chain/tx`.
 
 A header message is the only reorg news: the chain-status service sends one when a
 `chain/header/height/<n>` of the chain is replaced, to every instance holding a root at that height

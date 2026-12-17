@@ -1001,7 +1001,7 @@ func TestShorterHeavierBranchHeader(t *testing.T) {
 		w.waitVersions("s", spendName(*f.TxID(), 0), 1)
 		w.quiet()
 
-		// Still on the active chain: a header message (the tip's) states nothing.
+		// Still on the active chain: a header message (the tip's) states nothing, so it commits nothing.
 		tip, err := w.svc.HeaderAt(w.svc.Tip().Height)
 		if err != nil || tip == nil {
 			t.Fatalf("%v %v", tip, err)
@@ -1011,7 +1011,7 @@ func TestShorterHeavierBranchHeader(t *testing.T) {
 			t.Fatalf("a header message over a proof on the active chain: %q", code)
 		}
 		w.quiet()
-		if ps := w.proofs("a", *tx.TxID()); len(ps) != 1 || chain.IsZero(ps[0]) || w.steps("a") != steps+2 {
+		if ps := w.proofs("a", *tx.TxID()); len(ps) != 1 || chain.IsZero(ps[0]) || w.steps("a") != steps {
 			t.Fatalf("a proof on the active chain: %v", ps)
 		}
 
@@ -1423,7 +1423,7 @@ func TestSharedBlocksTwoWriters(t *testing.T) {
 // one signed statement, chain/rejected/<txid>; the service delivers it AS IS to each follower once:
 // taken (role chain.status: the `chain` instance's key), each chain/tx restated as the zero hash.
 // The same statement again is refused (409 ERR_REPLAYED), nothing written; every save told again
-// writes nothing. An instance that begins following the transaction after it is rejected is handed
+// writes nothing; another statement of it (another reason) is taken and commits nothing. An instance that begins following the transaction after it is rejected is handed
 // the statement by the catch-up. The transaction mined after all: the proof message shows the
 // rejection wrong, and chain/tx is stated again (the transaction's block) with chain/proof.
 func TestRejection(t *testing.T) {
@@ -1496,6 +1496,27 @@ func TestRejection(t *testing.T) {
 			if got := w.chainFacts(h); got != was {
 				t.Fatalf("%s: a repeat stated: %d chain facts, were %d (%+v)", h, got, was, w.got[n:])
 			}
+		}
+		// Another rejection of it (another reason: another statement, another request): it changes
+		// nothing at a and b, so it is taken and commits nothing.
+		steps = w.steps("a")
+		stepsB := w.steps("b")
+		n = len(w.got)
+		w.reject(bk, *tx.TxID(), "INVALID")
+		w.waitVersions(ChainInstance, path, 2)
+		w.quiet()
+		var again int
+		for _, d := range w.got[n:] {
+			if d.path != path || d.err != nil || d.code != "" {
+				t.Fatalf("the second statement: %+v, want it taken", d)
+			}
+			again++
+		}
+		if again != 2 {
+			t.Fatalf("the second statement: %+v, want it taken at a and b", w.got[n:])
+		}
+		if w.steps("a") != steps || w.steps("b") != stepsB || len(w.follows("a", *tx.TxID())) != 2 {
+			t.Fatal("a rejection that changes nothing wrote")
 		}
 		// A follower from now on: the catch-up hands it the statement.
 		w.boot("c")
@@ -1594,6 +1615,104 @@ func TestCatchUpOnFirstFollow(t *testing.T) {
 		}
 		if ds := w.deliveries("ts", ""); len(ds) != 2 {
 			t.Fatalf("%+v, want the proof and the spend only", ds)
+		}
+	})
+}
+
+// A MESSAGE THAT CHANGES NOTHING COMMITS NOTHING: "ts" follows a, "s" its parent f; a mined, each
+// takes its message (a real step: the proof, the spend). Every save told again from the start: the
+// HEADER message of a's height reaches ts and s (now holding chain/height/<n>) and changes nothing
+// there; each message is taken (200) and neither instance's latest step moves. The same PROOF, SPEND
+// and HEADER under another version (what a later save that finds a proven sends: a new request),
+// handed directly: taken, no step. A follower for whom the PROOF changes something ("ts2", following a from now on:
+// the catch-up's PROOF, the same path ts had) takes it with a step, as before.
+func TestNothingToStateCommitsNothing(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		f := w.funded(1)
+		w.boot("s")
+		w.submit("s", f)
+		w.boot("ts")
+		a := w.c.Spend(f, 0, 900, nil)
+		w.submit("ts", a)
+		w.quiet()
+		w.mine(a)
+		w.waitVersions("ts", proofName(*a.TxID()), 1)
+		w.waitVersions("s", spendName(*f.TxID(), 0), 1)
+		w.quiet()
+		n := uint32(w.c.Height())
+		pf, err := w.svc.Latest(chain.ProofTxName(*a.TxID()))
+		if err != nil || pf == nil {
+			t.Fatalf("%v %v", pf, err)
+		}
+		first := fmt.Sprintf("%s%d", proofPath(*a.TxID()), pf.Version)
+		if ds := w.deliveries("ts", proofPath(*a.TxID())); len(ds) != 1 || ds[0].path != first || taken(ds) != 1 {
+			t.Fatalf("%+v, want one taken %s", ds, first)
+		}
+		steps := map[string]int{"ts": w.steps("ts"), "s": w.steps("s")}
+		unchanged := func(what string) {
+			t.Helper()
+			for h, was := range steps {
+				if got := w.steps(h); got != was {
+					t.Fatalf("%s: %s wrote %d steps", what, h, got-was)
+				}
+			}
+		}
+
+		at := len(w.got)
+		w.tellAgain()
+		var headerAgain bool
+		for _, d := range w.got[at:] {
+			if d.err != nil || d.code != "" {
+				t.Fatalf("told again: %+v, want each taken", d)
+			}
+			headerAgain = headerAgain || (d.handle == "ts" && strings.HasPrefix(d.path, headerPath(n)))
+		}
+		if !headerAgain {
+			t.Fatalf("told again: %+v, want the HEADER of a's height", w.got[at:])
+		}
+		unchanged("every save told again")
+
+		bump, err := w.svc.Bump(w.ctx, *a.TxID())
+		if err != nil || bump == nil {
+			t.Fatalf("%v %v", bump, err)
+		}
+		beef, err := w.svc.SpendBeef(w.ctx, *f.TxID(), 0)
+		if err != nil || beef == nil {
+			t.Fatalf("%v %v", beef, err)
+		}
+		hb, err := w.svc.HeaderAt(n)
+		if err != nil || hb == nil {
+			t.Fatalf("%v %v", hb, err)
+		}
+		for _, m := range []struct {
+			h, path string
+			body    []byte
+		}{
+			{"ts", proofPath(*a.TxID()) + "999999", bump},
+			{"s", spendPath(*f.TxID(), 0) + "999999", beef},
+			{"ts", headerPath(n) + "999999", hb},
+			{"s", headerPath(n) + "999999", hb},
+		} {
+			if code := w.deliver(m.h, message(m.path, m.body)); code != "" {
+				t.Fatalf("%s %s: %q", m.h, m.path, code)
+			}
+		}
+		unchanged("the same messages under another version")
+		if ps := w.proofs("ts", *a.TxID()); len(ps) != 1 {
+			t.Fatalf("ts's proof: %v", ps)
+		}
+
+		w.boot("ts2")
+		was := w.steps("ts2")
+		w.submit("ts2", a)
+		w.waitVersions("ts2", proofName(*a.TxID()), 1)
+		w.quiet()
+		if ds := w.deliveries("ts2", proofPath(*a.TxID())); len(ds) != 1 || ds[0].path != first || taken(ds) != 1 {
+			t.Fatalf("ts2: %+v, want one taken %s", ds, first)
+		}
+		if w.steps("ts2") <= was+1 {
+			t.Fatalf("ts2: %d steps after its submit and the proof, were %d", w.steps("ts2"), was)
 		}
 	})
 }
