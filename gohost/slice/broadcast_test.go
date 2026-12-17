@@ -241,6 +241,7 @@ func (e *env) follows(tx *transaction.Transaction) []store.FactAt {
 // What ts's record of a transaction is, for waitRecorded.
 const (
 	followed      = "followed"       // chain/tx the transaction its submit recorded, no proof, nothing heard
+	madeHeard     = "made, heard"    // chain/tx the transaction a step recorded, no proof, heard "tx": that step's own `on` hears its own statement
 	proven        = "proven"         // chain/tx the transaction, chain/proof a BUMP record (the chain app's)
 	unprovenAgain = "unproven again" // chain/tx the transaction, chain/proof zeros (a header replaced its root)
 	zeroed        = "zeroed"         // chain/tx restated by the chain app with the zero hash (a rejection), heard
@@ -253,6 +254,8 @@ func (e *env) recordedAs(tx *transaction.Transaction) string {
 	switch {
 	case m["followed"] == "tx" && m["proof"] == nil && m["heard"] == nil:
 		return followed
+	case m["followed"] == "tx" && m["proof"] == nil && m["heard"] == "tx":
+		return madeHeard
 	case m["followed"] == "zero" && m["heard"] == "zero":
 		return zeroed
 	case m["followed"] == "tx" && m["proof"] == "bump":
@@ -406,9 +409,12 @@ func TestBroadcastMined(t *testing.T) {
 
 // A STEP'S SUBMIT IS BROADCAST AND HEARS ITS UPDATES (Ruling 1, the bare case): /txstatus/make's
 // handler hands the BEEF object to chain.beef from its step; the pass records chain/tx/<txid> = the
-// transaction's block in that step, so the broadcaster is told it and posts it; MINED: the chain
-// proves it and the chain-status service delivers the proof, which the instance's chain app states
-// (chain/proof a BUMP record).
+// transaction's block in that step, so the broadcaster is told it and posts it. The same step `on`s
+// chain/tx/<txid>, and a step's subscription hears that step's own statements (the kernel's
+// withMarkers): its class `status` runs once on the transaction and ts's record settles at "made,
+// heard" (never "followed", which a submit's later handler step keeps: its `on` comes after the
+// admitting step's statement). MINED: the chain proves it and the chain-status service delivers the
+// proof, which the instance's chain app states (chain/proof a BUMP record).
 func TestBroadcastStepSubmit(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := tsEnv(t, b)
@@ -423,7 +429,10 @@ func TestBroadcastStepSubmit(t *testing.T) {
 		if m, err := dagcbor.Map(r.body); r.status != 200 || err != nil || m["txid"] != hexID(tk) {
 			t.Fatalf("make: %s", r)
 		}
-		e.waitRecorded(tk, followed) // the handler's step, after the answer
+		e.waitRecorded(tk, madeHeard) // the handler's step, then its own `on`'s
+		if n := len(e.follows(tk)); n != 1 {
+			t.Fatalf("chain/tx of tk: %d versions, want the step's one", n)
+		}
 		eventually(t, time.Minute, "posted", func() bool { return len(postsOf(a, tk)) == 1 })
 		e.headers(e.mine(tk)) // height 2
 		a.Mined(hexID(tk), tk.MerklePath.Bytes(), 2, "")
