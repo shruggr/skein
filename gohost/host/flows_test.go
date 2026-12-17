@@ -273,7 +273,9 @@ func (v *env) submitTo(h, topics string, body []byte) reply {
 }
 
 // Submissions through the real overlay (its chain app installed first): the STEAK, the subject
-// followed and broadcast once; a repeat (the same request: one thread) gets the same STEAK, is not
+// followed and broadcast once; what the first submit causes after its answer lands before the log is
+// read (its parent, mined, recorded proven: the chain-status service's proof message and the steps it
+// makes, settled); a repeat (the same request: one thread) gets the same STEAK, is not
 // logged again and not broadcast again; another spend of the same funding output (not a coin of the
 // topic), neither proven, lands too, broadcast; an unproven spend of a coin the topic's live spender
 // holds is refused (409 ERR_SPENT), nothing logged, nothing broadcast; nothing to do (no
@@ -297,6 +299,8 @@ func TestOverlaySubmit(t *testing.T) {
 		if v.recorded() != 1 {
 			t.Fatalf("broadcasts %d", v.recorded())
 		}
+		v.waitProof("ov", *f.TxID())
+		v.settled()
 		before := v.logOf("ov")
 		again := v.submitTo("ov", "tm_demo", token)
 		if again.status != 200 || !bytes.Equal(again.body, r.body) {
@@ -328,6 +332,7 @@ func TestOverlaySubmit(t *testing.T) {
 		if v.recorded() != 3 {
 			t.Fatalf("the spend's broadcast: %d", v.recorded())
 		}
+		v.settled()
 		before = v.logOf("ov")
 		rival := v.chain.Spend(tok, 0, 800, nil)
 		r = v.submitTo("ov", "tm_demo", chaintest.BEEF(t, rival))
@@ -339,6 +344,7 @@ func TestOverlaySubmit(t *testing.T) {
 			t.Fatalf("the unproven rival was logged or broadcast (%d)", v.recorded())
 		}
 		// Nothing to do: answered by the check, nothing logged, nothing broadcast.
+		v.settled()
 		before = v.logOf("ov")
 		plain := chaintest.BEEF(t, v.chain.Spend(f, 1, 900, nil))
 		if r := v.submitTo("ov", "", plain); r.status != 200 || string(r.body) != "{}" {

@@ -23,8 +23,11 @@ import (
 	mh "github.com/multiformats/go-multihash"
 
 	"github.com/shruggr/skein/gohost/chain"
+	chainstatus "github.com/shruggr/skein/gohost/chain/status"
 	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/due"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/follow"
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/tell"
@@ -192,6 +195,25 @@ func (r *recorder) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.got)
+}
+
+// settled: every save made so far, and every save those caused, handled by the services that act on
+// an instance's saves — the chain-status service (its messages entered and written), the due
+// service (the handler steps they made due) and the delivery service: their progress at the store's
+// Low() as it is when they are read, so a save one of them made meanwhile is waited for too.
+func (v *env) settled() {
+	v.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		low := v.h.Store().Low()
+		if v.h.Tool().Progress(chainstatus.Name) >= low && v.h.Tool().Progress(due.Name) >= low && v.h.Tool().Progress(follow.Name) >= low && v.h.Store().Low() == low {
+			return
+		}
+		if time.Now().After(deadline) {
+			v.t.Fatalf("not settled: Low %d, chain-status %d, due %d, follow %d", low, v.h.Tool().Progress(chainstatus.Name), v.h.Tool().Progress(due.Name), v.h.Tool().Progress(follow.Name))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // recorded: what the recorder kept once it handled every save made so far (its progress at the
