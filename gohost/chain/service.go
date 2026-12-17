@@ -349,12 +349,11 @@ func (s *Service) takeLocked(ctx context.Context, v map[string]any) (HeadersResu
 	}
 	// Only the module's header method writes header facts and the tip, and only under mu: a refusal
 	// means memory and the store are apart, and any error leaves the outcome unknown; either way
-	// memory is reloaded from the store before the next header write (fresh).
-	if err := s.st.ChainCommit(cp); err != nil {
-		s.mem.stale = true
+	// memory is reloaded from the store before the next header write (fresh). Readers wait from the
+	// commit until memory is applied or marked stale (memory.write).
+	if err := s.mem.write(func() error { return s.st.ChainCommit(cp) }, a); err != nil {
 		return a.result, err
 	}
-	s.mem.apply(a)
 	if key == nil {
 		return a.result, nil
 	}

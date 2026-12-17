@@ -124,12 +124,12 @@ type hooked struct {
 	// answer, nothing written.
 	onChained func(set string) error
 	// The n-th ChainCommit from now first runs before; then, with err, returns it instead of writing
-	// (land: after writing); then, when it wrote and succeeded, runs after.
-	n             int
-	before, after func()
-	err           error
-	land          bool
-	chainCommits  int
+	// (land: after writing).
+	n            int
+	before       func()
+	err          error
+	land         bool
+	chainCommits int
 	// counting: the chain views count their reads of header facts, the tip and header blocks.
 	counting bool
 	reads    []string
@@ -139,12 +139,11 @@ var errHooked = errors.New("hooked: the write failed")
 
 func (h *hooked) at(n int, before func(), err error) {
 	h.mu.Lock()
-	h.n, h.before, h.after, h.err, h.land = n, before, nil, err, false
+	h.n, h.before, h.err, h.land = n, before, err, false
 	h.mu.Unlock()
 }
 
-func (h *hooked) setAfter(f func()) { h.mu.Lock(); h.after = f; h.mu.Unlock() }
-func (h *hooked) setLand()          { h.mu.Lock(); h.land = true; h.mu.Unlock() }
+func (h *hooked) setLand() { h.mu.Lock(); h.land = true; h.mu.Unlock() }
 
 func (h *hooked) setSave(f func(set string) error) { h.mu.Lock(); h.onSave = f; h.mu.Unlock() }
 
@@ -183,7 +182,7 @@ func (h *hooked) ChainCommit(p store.ChainPart) error {
 		h.n--
 		fire = h.n == 0
 	}
-	before, after, err, land := h.before, h.after, h.err, h.land
+	before, err, land := h.before, h.err, h.land
 	h.mu.Unlock()
 	if !fire {
 		return h.Engine.ChainCommit(p)
@@ -197,13 +196,7 @@ func (h *hooked) ChainCommit(p store.ChainPart) error {
 	if e := h.Engine.ChainCommit(p); e != nil {
 		return e
 	}
-	if err != nil {
-		return err
-	}
-	if after != nil {
-		after()
-	}
-	return nil
+	return err
 }
 
 func (h *hooked) Writer(set string) (store.Writer, error) {

@@ -192,9 +192,11 @@ func TestHeaderPathReadsNoHeaderFacts(t *testing.T) {
 	})
 }
 
-// A part made while memory lags the store (a header write has landed; memory not yet moved) relies on
-// the header version memory held: its save is refused — and made again while memory still lags,
-// refused again, until the bound (pool.ErrContended); nothing of it written.
+// A part made while memory lags the store — a header write landed whose outcome was unknown (the
+// engine said it failed): memory stale, not moved, until the next header write reloads it — relies on
+// the header version memory held: its save is refused, and made again while memory still lags,
+// refused again, until the bound (pool.ErrContended); nothing of it written. (A header write that
+// succeeds leaves no such moment: memory is held from its commit until it is applied.)
 func TestPartWhileMemoryLagsRefused(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(1)
@@ -203,21 +205,22 @@ func TestPartWhileMemoryLagsRefused(t *testing.T) {
 		e.headers(base+1, e.c.Mine(g))
 		e.boot("a")
 		n := e.logLen("a")
-		var err error
-		ran := false
-		e.st.at(1, nil, nil)
-		e.st.setAfter(func() { // the header write has landed; memory has not moved
-			ran = true
-			_, err = e.commit("a", beefOf(t, g))
-		})
+		e.st.at(1, nil, errHooked)
+		e.st.setLand()
 		e.c.Fork(base)
-		e.headers(base+1, e.c.Empty(), e.c.Empty())
-		if !ran || !errors.Is(err, pool.ErrContended) {
-			t.Fatalf("a part made while memory lagged: ran %v, %v", ran, err)
+		if _, err := e.s.TakeHeaders(e.ctx, base+1, [][]byte{e.c.Empty(), e.c.Empty()}); !errors.Is(err, errHooked) {
+			t.Fatalf("the reorg: %v", err)
+		}
+		if !chain.Stale(e.s) || e.s.Tip().Height != base+1 {
+			t.Fatalf("memory: stale %v, tip %+v", chain.Stale(e.s), e.s.Tip())
+		}
+		if _, err := e.commit("a", beefOf(t, g)); !errors.Is(err, pool.ErrContended) {
+			t.Fatalf("a part made while memory lagged: %v", err)
 		}
 		if e.holds(g) || e.proven(g) || len(e.follows("a", g)) != 0 || e.logLen("a") != n {
 			t.Fatal("written")
 		}
+		e.headers(base+3, e.c.Empty())
 		memEqualsStore(t, e)
 	})
 }

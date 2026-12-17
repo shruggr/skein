@@ -17,7 +17,8 @@ import (
 // The verified chain, held in memory while the host runs (HANDOFF-2026-11-30 item 162 step 2; plan-
 // chain-module.md section 1 point 2: the running chain knows the chain without reading disk). Loaded
 // from the store at start (load); every header write is written to the store first and only then
-// applied here (Service.headerWrite), so memory never runs ahead of the store. The module's `header`,
+// applied here, memory held for writing throughout (memory.write), so memory never runs ahead of the
+// store and no reader finds it behind a write that has landed. The module's `header`,
 // `height` and `tip` reads are answered from here, each with its fact's version and value CID (a
 // reliance names them); so are its `latest` reads of the by-hash and by-root header facts
 // (chain/header/hash/<hash>, chain/header/root/<root>: every one the chain holds, on our best chain or
@@ -105,11 +106,25 @@ func (m *memory) tipNow() (Tip, uint64, []byte) {
 	return Tip{Height: m.tip, Hash: m.tipH}, m.tipV, m.tipC
 }
 
-// apply: a header write that has landed, into memory: each header fact it wrote at the version the
-// write gave it (its base + 1), the headers it took, and the tip.
-func (m *memory) apply(a *headersAnswer) {
+// write: a header write (commit) and its apply as one to every reader: memory is held for writing from
+// before the commit until the write is applied — or, the commit failed, marked stale — so a reader
+// never finds the store with the write landed and memory without it (the store reports the save
+// before commit returns, and a reader told of it may ask at once: it waits). commit must not read
+// memory; the store's report never blocks (it only queues), so nothing it runs waits on memory here.
+func (m *memory) write(commit func() error, a *headersAnswer) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := commit(); err != nil {
+		m.stale = true
+		return err
+	}
+	m.apply(a)
+	return nil
+}
+
+// apply: a header write that has landed, into memory: each header fact it wrote at the version the
+// write gave it (its base + 1), the headers it took, and the tip. With mu held for writing.
+func (m *memory) apply(a *headersAnswer) {
 	taken := map[uint32]takenHeader{}
 	for _, h := range a.headers {
 		taken[h.height] = h

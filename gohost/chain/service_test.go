@@ -598,6 +598,52 @@ func TestOfferProof(t *testing.T) {
 	})
 }
 
+// A header write's save is reported with memory moved: s's proof recorded under its root first, the
+// header's write states chain/proof/tx/<s>; the store reports that save on the committing goroutine,
+// before the write returns. At that moment memory either holds the header or is held for the write
+// (a reader waits), never readable without it; and the BUMP a reader told of the save asks for then
+// (the chain-status service's proof message) is s's.
+func TestHeaderSaveReportedWithMemoryMoved(t *testing.T) {
+	eachEnv(t, func(t *testing.T, e *env) {
+		f := e.funded(1)
+		s := e.c.Spend(f, 0, 900, nil)
+		e.mustCommit("a", beefOf(t, s), s)
+		raw := e.c.Mine(s) // not taken yet
+		height := e.c.Height()
+		if err := e.s.OfferProof(e.ctx, *s.TxID(), s.MerklePath.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		e.wantUnproven(s)
+		name := chain.ProofTxName(*s.TxID())
+		bumped := make(chan []byte, 1)
+		var once sync.Once
+		e.base.OnSave(func(sv store.Save) {
+			for _, fa := range sv.Facts {
+				if !fa.Chain || fa.Name != name {
+					continue
+				}
+				once.Do(func() {
+					if header, readable := chain.HeaderNow(e.s, height); readable && !header {
+						t.Errorf("the save of %s reported with memory readable and no header at %d", name, height)
+					}
+					go func() {
+						b, err := e.s.Bump(e.ctx, *s.TxID())
+						if err != nil {
+							t.Error(err)
+						}
+						bumped <- b
+					}()
+				})
+			}
+		})
+		e.headers(height, raw)
+		if b := <-bumped; !bytes.Equal(b, s.MerklePath.Bytes()) {
+			t.Fatalf("the BUMP asked for at the save's report: %x", b)
+		}
+		e.wantProven(s, height)
+	})
+}
+
 // A double spend is proven: a transaction mined elsewhere arrives proven by its BEEF, spending what
 // a held unproven one spends: never refused; it is proven and names the output's spender; the
 // unproven one stays held, unproven; a new spend of that output now is the chain's refusal.
@@ -870,15 +916,16 @@ func TestOwedFollowOnIsWritten(t *testing.T) {
 				forkRaw := e.c.Mine(k)
 				e.wantProven(g, base+1)
 				e.wantUnproven(k)
-				e.st.at(1, func() {
+				ctx := chain.AfterOp(e.ctx, "headers", func() {
 					// between the header method's reads and its write: k's proof, under the fork's root
-					// at base+1 (not ours yet: recorded under it only); then the follow-on's write fails
+					// at base+1 (not ours yet: recorded under it only); then, after the header write,
+					// the follow-on's write fails
 					if err := e.s.OfferProof(e.ctx, *k.TxID(), k.MerklePath.Bytes()); err != nil {
 						t.Error(err)
 					}
-					e.st.at(1, nil, errHooked)
-				}, nil)
-				if _, err := e.s.TakeHeaders(e.ctx, base+1, [][]byte{forkRaw, e.c.Empty()}); !errors.Is(err, errHooked) {
+					e.st.at(2, nil, errHooked)
+				})
+				if _, err := e.s.TakeHeaders(ctx, base+1, [][]byte{forkRaw, e.c.Empty()}); !errors.Is(err, errHooked) {
 					t.Fatalf("the reorg: %v", err)
 				}
 				if tp := e.s.Tip(); tp.Height != base+2 {
