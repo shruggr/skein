@@ -102,6 +102,21 @@
 //                                  input and the variables as handed, the thread and the instance;
 //                                  in an in-VM call from a step {thread, self}; in a check or a read
 //                                  (and their in-VM calls) {self}. No time: the clock gives it
+//   request(rec, len, out, cap) → n   a request to a route of this instance, made by a step:
+//                                  dag-cbor {method, path, query, headers: {name: text}, body} (the
+//                                  path the route, no handle prefix; `body` the stored form on a
+//                                  row that names a type, else bytes) → the ID of the request's own
+//                                  thread, which the kernel opens when the step ends: its opening
+//                                  {kind: "thread", program?, class?, arrival: {request: <the
+//                                  stored record's hash>}, cause: {thread, step?, place}} (the
+//                                  stored record {kind: "request", payload}, no signature part: no
+//                                  sender). No check runs in the step: the thread's first step
+//                                  admits it (`kernel.commit`: the row, its role with no sender,
+//                                  the body read back by the row's type, the checks), its handler
+//                                  runs next, and the step names it in its wait to have the
+//                                  outcome — the handler's done value, or the answer that turned
+//                                  it away. Every link in it must have been handed to this step (as
+//                                  `stateId`'s), else -1. A step and its in-VM callees only
 // No import opens a block by its hash (runtime stage B): `get`, `put`, `putblock`, `head`,
 // `advance`, `emit` and `events` are gone. A module importing any of them still links (wasi.zig
 // `bind`: an unknown name) and a call answers 52 — as for the earlier `chain`, `facts`-as-was,
@@ -173,6 +188,10 @@ pub const Host = struct {
     /// from a step {thread, self}; in a check or a read (and their calls) {self}. No time: the clock
     /// gives it.
     context: *const fn (imp: *Imports) Err![]const u8,
+    /// `request(rec)`: a request to a route of this instance, made by a step (dag-cbor {method,
+    /// path, query, headers, body}) → its own thread's ID; the thread admits it as its first step.
+    /// Bound in a step and its in-VM callees only.
+    request: *const fn (imp: *Imports, rec: []const u8) Err![]const u8,
 };
 
 pub const EVENTS_WANT = "facts: want {name: <a name> | prefix: <a name prefix>, after?: {tick, i}, limit?: <n > 0>, latest?: bool, source?: \"chain\"} (with the source, after: <a version: bytes>)";
@@ -496,6 +515,7 @@ pub const Imports = struct {
                 return imp.out(p, try h.stateTyped(imp, name, ty, bytes), a[6], a[7]);
             },
             .submit => return imp.out(p, try h.submit(imp, try imp.alloc.dupe(u8, p.slice(a[0], a[1]) catch return error.OutOfMemory)), a[2], a[3]),
+            .request => return imp.out(p, try h.request(imp, try imp.alloc.dupe(u8, p.slice(a[0], a[1]) catch return error.OutOfMemory)), a[2], a[3]),
             .srv => {
                 const service = try imp.alloc.dupe(u8, try imp.strAt(p, a[0], a[1]));
                 const path = try imp.alloc.dupe(u8, try imp.strAt(p, a[2], a[3]));

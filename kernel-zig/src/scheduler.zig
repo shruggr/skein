@@ -72,11 +72,21 @@
 // signature or key it can verify against the instance's key), or failed (the wallet's error, an
 // answer that is no result of the call, or one that does not verify).
 //
+// A step's request (`request(rec)`, hRequest): a step hands a request to a route of its own instance,
+// built as stored (no door runs, no type maps; no sender). Its thread is its own, opened as a launch
+// is — {kind: "thread", program?, class?, arrival: {request: <the stored record's hash>}, cause: {thread,
+// step?, place}} — so no request from outside and no other step's shares it. Its first step, by its own
+// due call, is its ADMITTING STEP (`kernel.commit`, admitThread): the row, its role with no sender, the
+// body read back by the row's type, the checks, then admitted as from outside; turned away (or a read
+// row's answer), the step is written and the thread ends done with the answer. Its handler runs next.
+// The step that made it names it in its wait: the outcome comes back through the state.
+//
 // The kernel's tables: objects (the store); the heads (heads.zig: `kernel/head/<name>`), the grants
 // (grants.zig, stage S4) and the route table (dispatch.zig, stage S5) are facts kernel steps state. No
 // program import reaches a table or states a head, a grant or a route: a step's file write moves a
-// head only in its write scope (an app's `<app>/…`, the kernel stating it for the app), and
-// everything else is a request at a kernel row, taken by the kernel itself.
+// head only in its write scope (an app's `<app>/…`, the kernel stating it for the app), a step's
+// `request` reads the route table only to name the handler its thread will run, and everything else
+// is a request at a kernel row, taken by the kernel itself.
 const std = @import("std");
 const chainlib = @import("chain");
 const cbor = @import("cbor");
@@ -414,7 +424,7 @@ pub const Runtime = struct {
     fn imageOpening(a: std.mem.Allocator, store: Store, gc: []const u8) !Value {
         var arr = cbor.MapBuilder.init(a);
         try arr.put("image", cbor.cidv(gc));
-        return openingFor(a, store, null, arr.value());
+        return openingFor(a, store, null, arr.value(), null);
     }
 
     /// Free the runtime (the host closes an instance).
@@ -712,9 +722,9 @@ pub const Runtime = struct {
                 return refused(a, refusal(400, "ERR_KERNEL_OP", why));
         }
         for (row.checks) |c| {
-            if (try rt.runCheck(a, store, g, rows, c.string, row, &pkg, rc, at)) |t| return .{ .response = try t.answer(a) };
+            if (try rt.runCheck(a, store, g, rows, c.string, row, &pkg, rc, at, false)) |t| return .{ .response = try t.answer(a) };
         }
-        return rt.admit(a, null, row, &pkg, time);
+        return rt.admit(a, null, row, &pkg, time, null);
     }
 
     /// REQUEST TYPES BY HASH, at entry: the row names a type (`type: "<CID text>"`, its module's
@@ -1057,7 +1067,7 @@ pub const Runtime = struct {
     /// package, then admitted.
     fn subChecked(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Self, rows: []const dispatch.Row, row: dispatch.Row, pkg: *Pkg, ec: []const u8, name: []const u8, time: syscalls.Stamp, at: i64) !EnterOut {
         for (row.checks) |c| {
-            if (try rt.runCheck(a, store, g, rows, c.string, row, pkg, ec, at)) |t| {
+            if (try rt.runCheck(a, store, g, rows, c.string, row, pkg, ec, at, false)) |t| {
                 switch (t) {
                     .refused => |no| rt.say("enter: a delivery {s} refused by {s}: {s}", .{ name, c.string, no.reason }),
                     .response => |r| rt.say("enter: a delivery {s} answered by {s}: {d}", .{ name, c.string, r.status }),
@@ -1065,7 +1075,7 @@ pub const Runtime = struct {
                 return .{ .response = try t.answer(a) };
             }
         }
-        return rt.admit(a, name, row, pkg, time);
+        return rt.admit(a, name, row, pkg, time, null);
     }
 
     /// What turned an arrival away at its checks: the kernel's own refusal (a check's fault), or the
@@ -1092,8 +1102,11 @@ pub const Runtime = struct {
     /// check itself (the shape a handler's done value has, read as one is: Answer.ofValue), answered
     /// as it is, nothing added and nothing committed. Null: passed on (`pkg` updated); else what
     /// turned it away. A BEEF its `submit`s passed is followed by the admitting step, typed with the
-    /// row's type: on a row that names none, 500 ERR_CHECK.
-    fn runCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Self, rows: []const dispatch.Row, name: []const u8, row: dispatch.Row, pkg: *Pkg, seed: []const u8, at: i64) !?Turned {
+    /// row's type: on a row that names none, 500 ERR_CHECK. A chain call that faulted is the host's
+    /// fault: the admitting call's 500 ERR_CHECK (nothing is written either way), or, with
+    /// `host_faults` (a step's request admitted in its own thread's step, admitThread),
+    /// error.ChainFault, as in any step: nothing written, the thread stays due.
+    fn runCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Self, rows: []const dispatch.Row, name: []const u8, row: dispatch.Row, pkg: *Pkg, seed: []const u8, at: i64, host_faults: bool) !?Turned {
         try pkg.ran.append(cbor.string(name));
         const what = "check";
         const f = (try resolveFn(a, store, name)) orelse return .{ .refused = refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s}: no such function (the app's record at <app>/app names no program for it)", .{ what, name })) };
@@ -1102,7 +1115,13 @@ pub const Runtime = struct {
         try pkg.relied.appendSlice(a, res.relied);
         // A chain call that faulted (plan-ka-chain 8, M-17): the host's fault, the check's whatever
         // the app answered.
-        if (res.chain_fault) |t| return .{ .refused = refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: the chain: {s}", .{ name, t })) };
+        if (res.chain_fault) |t| {
+            if (host_faults) {
+                rt.say("check {s}: the chain: {s} (the host's fault: nothing is written)", .{ name, t });
+                return error.ChainFault;
+            }
+            return .{ .refused = refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: the chain: {s}", .{ name, t })) };
+        }
         if (!res.result.ok) return .{ .refused = refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} failed: {s}", .{ what, name, res.result.err })) };
         const out = cbor.decode(a, res.result.result) catch return .{ .refused = refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} answered no dag-cbor", .{ what, name })) };
         if (out.get("response")) |x| {
@@ -1263,11 +1282,119 @@ pub const Runtime = struct {
     /// (a block), the transaction it names, the admitting step (commitStep). Nothing is written here:
     /// the host writes the call's buffer and its step, held to what the call read (a changed read
     /// refuses the write; the host calls again). The admitting step leaves its thread due: the
-    /// handler's step is its own call (`{due}`).
-    fn admit(rt: *Runtime, a: std.mem.Allocator, name: ?[]const u8, row: dispatch.Row, pkg: *Pkg, time: syscalls.Stamp) !EnterOut {
+    /// handler's step is its own call (`{due}`). `thread`: the thread a step's request opened
+    /// (admitThread), its opening held already; null: the admitting step opens its thread.
+    fn admit(rt: *Runtime, a: std.mem.Allocator, name: ?[]const u8, row: dispatch.Row, pkg: *Pkg, time: syscalls.Stamp, thread: ?[]const u8) !EnterOut {
         const is_request = name == null;
         const store = rt.store;
         const rec = pkg.record;
+        // The stored record. A delivery's package links the fact's record (`cid`: a block of its
+        // own, door.blocks), so the record is not kept inline as well (deliveredRecord reads it back).
+        const named = try store.put(a, if (is_request) rec else try packageKept(a, rec));
+        const d = try rt.doorOf(a, row, pkg);
+        const stored_body: Value = if (rec.get("payload")) |pl| pl.get("body") orelse .null else .null;
+        const t = try rt.commitStep(a, .{
+            .time = time,
+            .thread = thread,
+            .request = if (is_request) named else null,
+            .event = if (is_request) null else named,
+            .name = name,
+            .door = d.link,
+            .door_value = d.value,
+            .follow = pkg.follow.items,
+            .body = stored_body,
+            .type = pkg.type,
+        });
+        return .{ .commit = .{ .thread = t } };
+    }
+
+    /// THE ADMITTING STEP OF A STEP'S REQUEST (`kernel.commit` of a thread a step's `request` opened,
+    /// hRequest; its first step, run by its own due call): the request the step built (its stored
+    /// record, the opening's `arrival.request`) admitted as a request from outside is, except that no
+    /// door runs and no type maps — the row (404), its role with no sender (gateRow: `anyone` only,
+    /// else 401), a read row's answer (readRow), the row's type reading the stored body back
+    /// (readBack), a kernel operation's own problem, the checks (runCheck; a chain fault the host's,
+    /// as in any step) — then admitted on this thread (admit: the door block, the admitting step,
+    /// its end "continue now"; the handler runs next). Turned away, the step is written all the same
+    /// and ends the thread done with the answer (requestEnded), which its waiter is woken with.
+    fn admitThread(rt: *Runtime, a: std.mem.Allocator, t: []const u8, time: syscalls.Stamp) !void {
+        const at = time.ms();
+        const store = rt.store;
+        rt.chain_called = false;
+        const g = (try selfOf(a, store, null)) orelse return error.NoFirstStep;
+        const o = try rt.getOrNotFound(a, t);
+        const rc = Value.bytesOf((o.get("arrival") orelse return error.BadEntry).get("request")) orelse return error.BadEntry;
+        const rec = try rt.getOrNotFound(a, rc);
+        const payload = rec.get("payload") orelse return error.BadEntry;
+        const path = Value.str(payload.get("path")) orelse return error.BadEntry;
+        var pkg = Pkg{ .record = rec, .ran = .init(a) };
+        const rows = try dispatch.current(a, store, null);
+        const row = dispatch.forPath(rows, path) orelse
+            return rt.requestEnded(a, t, rc, null, &pkg, time, try refusal(404, "ERR_NOT_FOUND", "no row for this path").response(a));
+        if (try gateRow(a, store, row, null)) |x| return rt.requestEnded(a, t, rc, row, &pkg, time, try x.response(a));
+        if (row.isRead()) return rt.requestEnded(a, t, rc, row, &pkg, time, try rt.readRow(a, store, g, row, rec, rc, null, null, 0, at));
+        if (row.type) |tv| if (try rt.readBack(a, tv, &pkg)) |x| return rt.requestEnded(a, t, rc, row, &pkg, time, try x.response(a));
+        if (row.op) |op| {
+            if (std.mem.eql(u8, op, "session")) {
+                if (try sessionProblem(a, payload)) |x| return rt.requestEnded(a, t, rc, row, &pkg, time, try x.response(a));
+            } else if (try kernelOpProblem(a, store, op, payload, null)) |why|
+                return rt.requestEnded(a, t, rc, row, &pkg, time, try refusal(400, "ERR_KERNEL_OP", why).response(a));
+        }
+        for (row.checks) |c| {
+            if (try rt.runCheck(a, store, g, rows, c.string, row, &pkg, rc, at, true)) |turned|
+                return rt.requestEnded(a, t, rc, row, &pkg, time, try turned.answer(a));
+        }
+        _ = try rt.admit(a, null, row, &pkg, time, t);
+    }
+
+    /// A step's request read back by its row's type (`tv`, the module's CID text): the stored body
+    /// it was built with hydrated (typesm.hydrateOver) — `pkg.type`, `pkg.object`, `pkg.ids` as typedAdmit sets
+    /// them after its map; nothing mapped, no block carried (each the request names was handed to the
+    /// step that made it, so held). The module's fault: 500 ERR_CHECK, as typedAdmit's.
+    fn readBack(rt: *Runtime, a: std.mem.Allocator, tv: Value, pkg: *Pkg) !?Refusal {
+        const text = Value.str(tv) orelse return refusal(500, "ERR_CHECK", "the row's type is not a CID's text");
+        const ty = cidm.parse(a, text) catch return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "type {s}: not a CID", .{text}));
+        const body = (pkg.record.get("payload") orelse @as(Value, .null)).get("body") orelse @as(Value, .null);
+        // The module's fault is the type's about this form even when a deeper link is not held (a
+        // BUMP's sibling hash never is): every link the request names was handed to the step that
+        // built it, so held; the fault and `missing` are not turned into BlockNotHeld here
+        // (typesm.hydrate's rule, kept for every other hand-out).
+        const c = (try typeCtxIn(a, rt.store, rt.runner, null)) orelse
+            return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "type {s}: {s}", .{ typesm.nameOf(a, ty), NO_FUEL_COMPILER }));
+        var missing = false;
+        const h = switch (try typesm.hydrateOver(c, a, ty, body, null, &missing)) {
+            .fault => |f| return refusal(500, "ERR_CHECK", f),
+            .ok => |x| x,
+        };
+        pkg.type = ty;
+        pkg.object = h.object;
+        pkg.ids = h.ids;
+        return null;
+    }
+
+    /// A step's request turned away (or a read row's answer): its admitting step written all the
+    /// same — arrival the stored record, method `kernel.commit`, its door block when a row was found
+    /// (the checks run, what passed), nothing stated, the thread ended done with `ans`; what the
+    /// checks' `submit`s would have recorded is dropped (the chain's half rides no admission).
+    fn requestEnded(rt: *Runtime, a: std.mem.Allocator, t: []const u8, rc: []const u8, row: ?dispatch.Row, pkg: *Pkg, time: syscalls.Stamp, ans: Answer) !void {
+        if (rt.chain_called) {
+            const drop = rt.peers.chain_drop orelse return error.ChainFault;
+            try drop(rt.peers.ctx);
+        }
+        const door: ?[]const u8 = if (row) |r| (try rt.doorOf(a, r, pkg)).link else null;
+        const end = try rt.doneEnd(a, try ans.value(a));
+        const rec = try kernelPart(a, .{ .door = door, .method = "kernel.commit", .end = end });
+        try rt.putStep(a, t, rec, try rt.withMarkers(a, t, null, &.{}, &.{}, end), .{ .at = time.ms(), .arrival = try arrivalLink(a, "request", rc) }, null);
+        rt.say("{s} kernel.commit → {d} (not admitted)", .{ short(a, t), ans.status });
+    }
+
+    /// THE DOOR BLOCK of an admitting step (kernel-app stage 4), from the package (`pkg`) and the row
+    /// as matched: {principal?, scheme, base?, row, checks, passed, blocks?, type?, read?, relied?,
+    /// unique?} — put, a block of its own, linked by the admitting step's kernel part (`door`); the
+    /// thread's later steps read it there (carriedOf). The blocks the checks named are put with it
+    /// (carried ones; the others the store held already).
+    fn doorOf(rt: *Runtime, a: std.mem.Allocator, row: dispatch.Row, pkg: *Pkg) !struct { link: []const u8, value: Value } {
+        const store = rt.store;
         // WP-K12: a proven request record's replay key (its door's: keyed on what its signature
         // covers), written as the door's `unique`.
         const unique: ?[]const u8 = pkg.unique;
@@ -1278,9 +1405,6 @@ pub const Runtime = struct {
             if (e.value_ptr.*) |bytes| if (!(try store.has(e.key_ptr.*))) try store.putBlock(e.key_ptr.*, bytes);
             try blocks.append(cbor.cidv(e.key_ptr.*));
         }
-        // The stored record. A delivery's package links the fact's record (`cid`: a block of its
-        // own, door.blocks), so the record is not kept inline as well (deliveredRecord reads it back).
-        const named = try store.put(a, if (is_request) rec else try packageKept(a, rec));
         var d = cbor.MapBuilder.init(a);
         if (pkg.principal) |p| try d.put("principal", .{ .bytes = p });
         try d.put("scheme", cbor.optStr(pkg.scheme));
@@ -1297,22 +1421,7 @@ pub const Runtime = struct {
         if (pkg.read) |r| try d.put("read", cbor.cidv(try store.put(a, try readValue(a, r))));
         if (pkg.relied.items.len > 0) try d.put("relied", try reliedValue(a, pkg.relied.items));
         if (unique) |uk| try d.put("unique", cbor.cidv(uk));
-        // Kernel-app stage 4: the door is a block of its own, linked by the admitting step's kernel
-        // part (`door`); the thread's later steps read it there (carriedOf).
-        const door_link = try store.put(a, d.value());
-        const stored_body: Value = if (rec.get("payload")) |pl| pl.get("body") orelse .null else .null;
-        const t = try rt.commitStep(a, .{
-            .time = time,
-            .request = if (is_request) named else null,
-            .event = if (is_request) null else named,
-            .name = name,
-            .door = door_link,
-            .door_value = d.value(),
-            .follow = pkg.follow.items,
-            .body = stored_body,
-            .type = pkg.type,
-        });
-        return .{ .commit = .{ .thread = t } };
+        return .{ .link = try store.put(a, d.value()), .value = d.value() };
     }
 
     /// What the store answers when it already holds an instance (`{image}` on a made one).
@@ -1441,6 +1550,9 @@ pub const Runtime = struct {
     /// door it was admitted by (its block's link and the value).
     const Admit = struct {
         time: syscalls.Stamp,
+        /// The thread a step's request opened (admitThread): its opening is held already, nothing
+        /// put. Null: the admitting step opens the thread (openingFor).
+        thread: ?[]const u8 = null,
         request: ?[]const u8 = null,
         event: ?[]const u8 = null,
         name: ?[]const u8 = null,
@@ -1480,7 +1592,7 @@ pub const Runtime = struct {
             const name = adm.name orelse return error.BadEntry;
             try arr.put("firing", try firingLink(a, name, ev, Value.cidOf(door.get("read")) orelse return error.BadEntry));
         } else return error.BadEntry;
-        const thread = try rt.store.put(a, try openingFor(a, rt.store, row, arr.value()));
+        const thread = adm.thread orelse try rt.store.put(a, try openingFor(a, rt.store, row, arr.value(), null));
         var c = cbor.MapBuilder.init(a);
         try c.put("wait", .{ .array = &.{} });
         try c.put("method", cbor.string(method));
@@ -1528,10 +1640,11 @@ pub const Runtime = struct {
         if (said.facts.items.len > n) try types.append(a, .{ .i = @intCast(said.facts.items.len), .type = ty });
     }
 
-    /// A thread's opening (kernel-app stage 1): {kind: "thread", program?, class?, arrival} — the
-    /// program and class of the row's handler when it names one of its app now (a kernel
-    /// command's, or a handler naming none: neither), and what caused it (`arrival`).
-    fn openingFor(a: std.mem.Allocator, store: Store, row: ?dispatch.Row, arrival: Value) !Value {
+    /// A thread's opening (kernel-app stage 1): {kind: "thread", program?, class?, arrival, cause?}
+    /// — the program and class of the row's handler when it names one of its app now (a kernel
+    /// command's, or a handler naming none: neither), and what caused it (`arrival`); a step's
+    /// request (hRequest) also names the step that made it (`cause`, as a launch's).
+    fn openingFor(a: std.mem.Allocator, store: Store, row: ?dispatch.Row, arrival: Value, cause: ?Value) !Value {
         var o = cbor.MapBuilder.init(a);
         try o.put("kind", cbor.string("thread"));
         if (row) |r| if (r.op == null) if (try resolveFn(a, store, r.handler)) |f| {
@@ -1539,6 +1652,7 @@ pub const Runtime = struct {
             try o.put("class", cbor.string(f.func));
         };
         try o.put("arrival", arrival);
+        if (cause) |c| try o.put("cause", c);
         return o.value();
     }
 
@@ -1550,7 +1664,7 @@ pub const Runtime = struct {
     fn requestThread(a: std.mem.Allocator, store: Store, rc: []const u8, row: dispatch.Row) ![]const u8 {
         var arr = cbor.MapBuilder.init(a);
         try arr.put("request", .{ .bytes = rc });
-        return cbor.cidOfValue(a, try openingFor(a, store, row, arr.value()));
+        return cbor.cidOfValue(a, try openingFor(a, store, row, arr.value(), null));
     }
 
     /// The replay key a proven request record is admitted once by (`door.unique`, the CID of what its
@@ -1727,7 +1841,11 @@ pub const Runtime = struct {
     /// Whether `t` is a request thread (its opening's arrival is a request): its ending step names
     /// its client's answer. A signing thread is not one.
     fn isRequestThread(rt: *Runtime, a: std.mem.Allocator, t: []const u8) !bool {
-        const o = try rt.getOrNotFound(a, t);
+        return isRequestOpening(try rt.getOrNotFound(a, t));
+    }
+
+    /// Whether an opening's arrival is a request (from outside, or a step's: hRequest).
+    fn isRequestOpening(o: Value) bool {
         const arr = o.get("arrival") orelse return false;
         return arr.get("request") != null;
     }
@@ -2871,13 +2989,21 @@ pub const Runtime = struct {
     /// What the thread `t`'s later steps read from its first step: the first row of
     /// `kernel/thread/<t>`. At place 0 it is the thread's admitting step — its arrival's `request`
     /// (the stored request record; a delivery's is a `firing`: none) and its kernel part's `door`; at
-    /// a place > 0 it is the marker of a launch, a subscription's firing or a signing request: such a
-    /// thread has neither. Nothing for the thread's first step itself (`prev` null). The read is a
+    /// a place > 0 it is the marker of a launch, a subscription's firing, a signing request — such a
+    /// thread has neither — or a step's request, whose admitting step is the row after it. Nothing for the thread's first step itself (`prev` null). The read is a
     /// name's first row: rows only come after it, and no fact of an instance is deleted.
     fn carriedOf(rt: *Runtime, a: std.mem.Allocator, t: []const u8, prev: ?Step) !Carried {
         if (prev == null) return .{};
-        const rows = try rt.store.events(a, .{ .name = try logm.threadFactName(a, t), .limit = 1 });
-        if (rows.len == 0 or rows[0].version.i != 0) return .{};
+        const name = try logm.threadFactName(a, t);
+        var rows = try rt.store.events(a, .{ .name = name, .limit = 1 });
+        if (rows.len == 0) return .{};
+        // A step's request (hRequest): the first row is the marker of the step that made it, and its
+        // admitting step the next (nothing else names the thread before its first step).
+        if (rows[0].version.i != 0) {
+            if (!isRequestOpening(try rt.getOrNotFound(a, t))) return .{};
+            rows = try rt.store.events(a, .{ .name = name, .after = rows[0].version, .limit = 1 });
+            if (rows.len == 0 or rows[0].version.i != 0) return .{};
+        }
         const first = try logm.stepParts(a, rt.store, rows[0].record);
         const d = Value.cidOf(first.kernel.get("door"));
         return .{
@@ -2887,11 +3013,17 @@ pub const Runtime = struct {
     }
 
     /// The method a thread's next step runs: its first — `start` (a program's), `kernel.sign` (a
-    /// signing thread's) — or the one its latest end names: continue now, or, waiting for threads,
-    /// on the continuation `cont`. Null: it does not step now (ended, waiting without its
-    /// continuation).
+    /// signing thread's), `kernel.commit` (a step's request's: its admitting step, admitThread; a
+    /// request from outside has its admitting step written with its opening) — or the one its
+    /// latest end names: continue now, or, waiting for threads, on the continuation `cont`. Null: it
+    /// does not step now (ended, waiting without its continuation).
     fn nextMethod(rt: *Runtime, a: std.mem.Allocator, t: []const u8, prev: ?Step, cont: ?Value) !?[]const u8 {
-        const p = prev orelse return if (logm.isSignOrigin(try rt.getOrNotFound(a, t))) "kernel.sign" else "start";
+        const p = prev orelse {
+            const o = try rt.getOrNotFound(a, t);
+            if (logm.isSignOrigin(o)) return "kernel.sign";
+            if (isRequestOpening(o)) return "kernel.commit";
+            return "start";
+        };
         return switch (endKind(p.rec)) {
             .now => endMethod(p.rec),
             .wait => if (cont != null) endMethod(p.rec) else null,
@@ -2908,6 +3040,8 @@ pub const Runtime = struct {
     fn step(rt: *Runtime, a: std.mem.Allocator, t: []const u8, time: syscalls.Stamp, cont: ?Value) anyerror!void {
         const prev = try rt.lastStepOf(a, t);
         const method = (try rt.nextMethod(a, t, prev, cont)) orelse return;
+        // A step's request: its thread's first step admits it (it builds its one step itself).
+        if (prev == null and std.mem.eql(u8, method, "kernel.commit")) return rt.admitThread(a, t, time);
         // The instance's self (its first step's facts); none only for the first step itself.
         const self = try selfOf(a, rt.store, null);
         var meter = engine.Meter.init(fuelPerStep(if (self) |x| x.defaults else null));
@@ -3117,6 +3251,7 @@ pub const Runtime = struct {
             .on = hOn,
             .off = hOff,
             .context = hContext,
+            .request = hRequest,
         };
         var rs = wasi.RunState{ .meter = meter };
         var svc = wasi.Services{ .ctx = &st, .state = &rs, .clock = stClock, .random = stRandom };
@@ -3291,6 +3426,64 @@ pub const Runtime = struct {
         try st.launched.append(c);
         return c;
     }
+    /// The `request` import: a request to a route of this instance, made by a step — dag-cbor
+    /// {method, path, query, headers: {name: text}, body} (the path the route; `body` the stored form
+    /// on a row that names a type, else bytes). Only its shape is checked (logm.isRequest's, the body
+    /// any value), and that every link in it was handed to this step (StepState.handed, as
+    /// `stateId`'s: no call opens an ID). The stored record {kind: "request", payload} and the
+    /// thread's opening — openingFor over the row now matched, its arrival {request: <the record's
+    /// hash>}, its `cause` this step and the place among what it launches (causeValue, as `launch`'s:
+    /// two alike in one step are two threads, and no request from outside is one of them) — are put
+    /// when the step ends without error, the thread's marker stated (withMarkers). → the thread's
+    /// ID. No check runs here: the thread's first step admits it (admitThread); the step names it in
+    /// its wait to have the outcome. In an in-VM callee as in the thread's own program.
+    fn hRequest(imp: *program.Imports, arg: []const u8) program.Err![]const u8 {
+        const st = stepOf(imp);
+        const a = st.a;
+        const p = cbor.decode(a, arg) catch return imp.failWith("request: the request is not dag-cbor");
+        if (outgoingProblem(p)) |why| return imp.failFmt("request: {s}", .{why});
+        if (unhanded(&st.handed, p)) |c| return imp.failFmt("request: the ID {s} was not handed to this step (an ID is taken when this step was handed it: its thread's opening arrival, a `facts` row's id, what it stated)", .{fmtCid(a, c)});
+        var r = cbor.MapBuilder.init(a);
+        try r.put("kind", cbor.string("request"));
+        try r.put("payload", p);
+        const rc = cbor.cidOfValue(a, r.value()) catch return imp.failWith("request: the request is not IPLD");
+        const rows = dispatch.current(a, st.rt.store, st.said.pending()) catch return imp.failWith("store error");
+        const row = dispatch.forPath(rows, Value.str(p.get("path")).?);
+        var arr = cbor.MapBuilder.init(a);
+        try arr.put("request", .{ .bytes = rc });
+        const opening = openingFor(a, st.rt.store, row, arr.value(), try causeValue(a, st.origin, st.before, st.launched.items.len)) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failWith("store error");
+        const c = cbor.cidOfValue(a, opening) catch return imp.failWith("request: the request is not IPLD");
+        try st.children.append(r.value());
+        try st.children.append(opening);
+        try st.launched.append(c);
+        return c;
+    }
+
+    /// A step's request's shape (logm.isRequest's payload, its body any value): null when it fits.
+    fn outgoingProblem(p: Value) ?[]const u8 {
+        const want = "want {method, path, query, headers: {name: text}, body}";
+        if (p != .map) return want;
+        for ([_][]const u8{ "method", "path", "query" }) |k| if (Value.str(p.get(k)) == null) return want;
+        if ((Value.str(p.get("method")).?).len == 0) return "the method is empty";
+        if (!std.mem.startsWith(u8, Value.str(p.get("path")).?, "/")) return "the path does not begin with /";
+        const h = p.get("headers") orelse return want;
+        if (h != .map) return want;
+        for (h.map) |e| if (e.value != .string) return "a header's value is not text";
+        if (p.get("body") == null) return want;
+        return null;
+    }
+
+    /// The first link in `v` that is not in `handed`, or null: none.
+    fn unhanded(handed: *const std.StringHashMap(void), v: Value) ?[]const u8 {
+        switch (v) {
+            .cid => |c| return if (handed.contains(c) or program.isZeroId(c)) null else c,
+            .array => |xs| for (xs) |x| if (unhanded(handed, x)) |c| return c,
+            .map => |es| for (es) |e| if (unhanded(handed, e.value)) |c| return c,
+            else => {},
+        }
+        return null;
+    }
+
     // -------------------------------------------------- files by path (runtime stage B)
 
     /// A head's value as the step sees it: its own statements first (a callee's write is read by its
@@ -4094,6 +4287,7 @@ pub const Runtime = struct {
         .on = cOn,
         .off = cOff,
         .context = cContext,
+        .request = cRequest,
     };
 
     fn callOf(imp: *program.Imports) *CallState {
@@ -4122,6 +4316,10 @@ pub const Runtime = struct {
     }
     fn cLaunch(imp: *program.Imports, _: []const u8, _: []const u8) program.Err![]const u8 {
         return readOnly(imp, "launch");
+    }
+    /// A request to a route is made by a step: its thread is opened when the step ends.
+    fn cRequest(imp: *program.Imports, _: []const u8) program.Err![]const u8 {
+        return readOnly(imp, "request");
     }
     /// A kernel call writes no file: a step (or its in-VM callee) does.
     fn cWrite(imp: *program.Imports, _: []const u8, _: []const u8) program.Err!void {
@@ -4166,6 +4364,9 @@ pub const Runtime = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return imp.failWith("store error"),
         };
+        // What the chain would record rides the admitting step's write: a step's request that its
+        // checks then turn away is written, so admitThread drops this half (chain_called).
+        cs.rt.chain_called = true;
         switch (r) {
             .fault => |t| {
                 cs.chain_fault = t;

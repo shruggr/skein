@@ -8,7 +8,7 @@ A new design in place of the released line; it does not read the released stores
 - An instance's state is facts; it changes only by steps, and the step count is its clock.
 - The kernel is a wasm module with one call per arrival; it writes nothing, and the host writes each
   step held to every read its call made.
-- Apps are plain wasm32-wasi modules over 20 `skein` imports, written with skein-sdk's step model:
+- Apps are plain wasm32-wasi modules over 21 `skein` imports, written with skein-sdk's step model:
   classes, checks, reads and calls.
 - A request's handler runs as its thread's next step; a check's pass holds at the admitting step only.
 - One table of functions: a program's spec lists its classes and its functions (`.functions`:
@@ -37,6 +37,14 @@ A new design in place of the released line; it does not read the released stores
   step are handed the type's object and its `ids`. `stateTyped` states a typed fact the same way. A
   type's refusal is answered as given. The SDK has the `types` module and the BRC-33 type.
 - Store format 38. A home made at an earlier format is not read; it is made again.
+- A step's request. A step, or an in-VM call it makes, may make a request to a route of
+  its own instance (the import `request`, the SDK's `s.request` with `sk.Outgoing`): the request as
+  stored, every link in it an ID handed to the step. It is its own thread, opened as a launch is (a
+  request opening with the step as its `cause`); that thread's first step, `kernel.commit`, admits it
+  as a request from outside, with no door and no sender (a typed row reads the body back with its
+  type), and the handler runs next. An answer that turns it away is the thread's done end. The step
+  waits on the thread and gets its outcome. The SDK adds `sk.threadQueryAfter` for the walk and
+  `chain.record.subjectEnvelope` for a BEEF handed on about one of its transactions.
 - The doors (format 38). A row names its door (`door`): `kernel.brc104` (the kernel reads a wallet's
   x-bsv-auth-* headers, its session and signature; the stored request keeps the signed headers only),
   `kernel.full`, the default (the request whole; an optional signature part `{sender, protocol,

@@ -130,6 +130,22 @@
 //!               events) and `state`: answers {<name>: <what it returned>} (52: unknown)
 //!   callref     an in-VM call of the function the body names ("<app>.<fn>") with arg null: answers
 //!               {out: <its stdout>} or {error}
+//!   ask         a step's request: the body dag-cbor {requests: [<payload {method, path, query,
+//!               headers, body}>, …]} — each handed to request() in order (path …-incall: through an
+//!               in-VM call of `askin`); refused: answers {error}; path …-nowait answers {threads};
+//!               else waits on them all, method `all`: answers {outcomes}; path /asktyped (a row of
+//!               the BEEF type: its body the BEEF object, with `ids`): one request to /submit (path
+//!               /asktyped-rejected: to /submitrejected) whose body is the stored form rebuilt from
+//!               the object and ids[0] — {form, beef: ids[0], txid, subject?, vout?} — then waits;
+//!               path /asktyped-subject: the Subject envelope {form: "subject", beef: ids[0], txid,
+//!               subject: <the last id>} instead; path /ask-fail: the requests made, the step fails
+//! As a call, also:
+//!   askin       request(<arg's request, else {POST /proven "x"}>) from an in-VM call — from a step,
+//!               stdout the request's thread; from a check or a door, {refuse: {status: 418, code:
+//!               "ERR_ASK", reason: <the import's error>}}; from a read, {status: 200, body: dag-cbor
+//!               {error}}
+//! As a type module (input {op, …}): request({POST /proven "x"}), then fails with the import's
+//! error (a type module is pure).
 const std = @import("std");
 const cbor = @import("cbor");
 const Value = cbor.Value;
@@ -163,6 +179,7 @@ const sk = struct {
     extern "skein" fn emit(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn events(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn submit(input: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn request(rec: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
 };
 
 const eql = std.mem.eql;
@@ -436,6 +453,10 @@ pub fn main() u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.wasm_allocator);
     const a = arena.allocator();
     const in = cbor.decode(a, result(a, sk.input(&scratch, 0), "input")) catch fail("input");
+    if (in.get("op") != null) {
+        _ = askOne(a, provenPayload(a));
+        fail("type: request");
+    }
     const kind = Value.str(in.get("kind")) orelse fail("no kind");
     if (eql(u8, kind, "call")) return call(a, in);
     if (!eql(u8, kind, "step")) fail("no such kind");
@@ -840,6 +861,44 @@ fn start(a: std.mem.Allocator, class: []const u8, arr: Value, req: Value, path: 
         m.put("state", cbor.int(sk.state(b.ptr, @intCast(b.len), &scratch, 0))) catch fail("oom");
         return answer(a, m.value());
     }
+    if (eql(u8, class, "ask") and std.mem.startsWith(u8, path, "/asktyped")) {
+        const o = req.get("body") orelse fail("asktyped: no body");
+        const ids = req.get("ids") orelse fail("asktyped: no ids");
+        var e = cbor.MapBuilder.init(a);
+        const subject_form = std.mem.endsWith(u8, path, "-subject");
+        e.put("form", if (subject_form) cbor.string("subject") else o.get("form") orelse fail("asktyped: no form")) catch fail("oom");
+        e.put("beef", ids.array[0]) catch fail("oom");
+        e.put("txid", o.get("txid") orelse fail("asktyped: no txid")) catch fail("oom");
+        if (subject_form) {
+            e.put("subject", ids.array[ids.array.len - 1]) catch fail("oom");
+        } else if (o.get("subject")) |x| e.put("subject", x) catch fail("oom");
+        if (o.get("vout")) |x| e.put("vout", x) catch fail("oom");
+        var m = cbor.MapBuilder.init(a);
+        m.put("method", cbor.string("POST")) catch fail("oom");
+        m.put("path", cbor.string(if (std.mem.endsWith(u8, path, "-rejected")) "/submitrejected" else "/submit")) catch fail("oom");
+        m.put("query", cbor.string("")) catch fail("oom");
+        m.put("headers", .{ .map = &.{} }) catch fail("oom");
+        m.put("body", e.value()) catch fail("oom");
+        const t = askOne(a, m.value()) orelse return answer(a, wrap(a, "error", cbor.string(a.dupe(u8, lastError()) catch fail("oom"))));
+        return waitOn(a, "", &.{t}, "all");
+    }
+    if (eql(u8, class, "ask")) {
+        const q = cbor.decode(a, body orelse fail("ask: no body")) catch fail("ask: the body is not dag-cbor");
+        const rs = q.get("requests") orelse fail("ask: no requests");
+        if (rs != .array) fail("ask: requests is not a list");
+        const ts = a.alloc([]const u8, rs.array.len) catch fail("oom");
+        for (rs.array, ts) |r, *t| {
+            t.* = (if (std.mem.endsWith(u8, path, "-incall")) callRef(a, "next.askin", wrap(a, "request", r)) else askOne(a, r)) orelse
+                return answer(a, wrap(a, "error", cbor.string(a.dupe(u8, lastError()) catch fail("oom"))));
+        }
+        if (std.mem.endsWith(u8, path, "-fail")) fail("ask: failing after its requests");
+        if (std.mem.endsWith(u8, path, "-nowait")) {
+            const vs = a.alloc(Value, ts.len) catch fail("oom");
+            for (ts, vs) |t, *v| v.* = cbor.cidv(t);
+            return answer(a, wrap(a, "threads", .{ .array = vs }));
+        }
+        return waitOn(a, "", ts, "all");
+    }
     if (eql(u8, class, "callref")) {
         const ref = body orelse fail("callref: no body");
         const out = callRef(a, ref, .null) orelse return answer(a, wrap(a, "error", cbor.string(lastError())));
@@ -891,6 +950,25 @@ fn files(a: std.mem.Allocator, path: []const u8, body: ?[]const u8) u8 {
         return answer(a, wrap(a, "removed", .{ .bool = true }));
     }
     fail("files: no such path");
+}
+
+/// {POST /proven, body "x"}: a request's payload.
+fn provenPayload(a: std.mem.Allocator) Value {
+    var m = cbor.MapBuilder.init(a);
+    m.put("method", cbor.string("POST")) catch fail("oom");
+    m.put("path", cbor.string("/proven")) catch fail("oom");
+    m.put("query", cbor.string("")) catch fail("oom");
+    m.put("headers", .{ .map = &.{} }) catch fail("oom");
+    m.put("body", .{ .bytes = "x" }) catch fail("oom");
+    return m.value();
+}
+
+/// request(<the payload `p`>): the request's thread; null: refused (lastError says why).
+fn askOne(a: std.mem.Allocator, p: Value) ?[]u8 {
+    const b = cbor.encode(a, p) catch fail("encode");
+    const n = sk.request(b.ptr, @intCast(b.len), &scratch, 0);
+    if (n < 0) return null;
+    return result(a, n, "request");
 }
 
 /// sign(<the request's body>) — path …-incall: through an in-VM call of `signin` — the signing
@@ -976,6 +1054,27 @@ fn call(a: std.mem.Allocator, in: Value) u8 {
         const why = a.dupe(u8, lastError()) catch fail("oom");
         if (in.get("check") != null) {
             write(a, refuse(a, "ERR_SIGN", why));
+        } else {
+            var m = cbor.MapBuilder.init(a);
+            m.put("status", cbor.int(200)) catch fail("oom");
+            m.put("body", .{ .bytes = cbor.encode(a, wrap(a, "error", cbor.string(why))) catch fail("encode") }) catch fail("oom");
+            write(a, m.value());
+        }
+    } else if (eql(u8, func, "askin")) {
+        const p = arg.get("request") orelse provenPayload(a);
+        if (askOne(a, p)) |t| {
+            std.Io.File.stdout().writeStreamingAll(io(), t) catch {};
+            return 0;
+        }
+        const why = a.dupe(u8, lastError()) catch fail("oom");
+        if (in.get("door") != null) {
+            var r = cbor.MapBuilder.init(a);
+            r.put("status", cbor.int(418)) catch fail("oom");
+            r.put("code", cbor.string("ERR_ASK")) catch fail("oom");
+            r.put("reason", cbor.string(why)) catch fail("oom");
+            write(a, wrap(a, "refuse", r.value()));
+        } else if (in.get("check") != null) {
+            write(a, refuse(a, "ERR_ASK", why));
         } else {
             var m = cbor.MapBuilder.init(a);
             m.put("status", cbor.int(200)) catch fail("oom");

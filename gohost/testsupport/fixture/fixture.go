@@ -29,6 +29,11 @@ func Root() string {
 // handlers call chain.follow: an image installs the chain app (Chain) before it.
 func Txstatus() string { return filepath.Join(Root(), "kernel-zig", "test", "call", "txstatus") }
 
+// Inside: the fixture app inside's folder (kernel-zig/test/call/inside): a row of the BEEF type naming
+// chain.beef whose handler hands each transaction on to a route of the instance (a step's request):
+// an image installs the chain app (Chain) before it.
+func Inside() string { return filepath.Join(Root(), "kernel-zig", "test", "call", "inside") }
+
 // ChainEnv: the variable naming a skein-chain folder (etc/app.json, bin/*.wasm).
 const ChainEnv = "SKEIN_CHAIN_DIR"
 

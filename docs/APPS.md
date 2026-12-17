@@ -12,7 +12,7 @@ An app is a folder: a manifest, `etc/app.json`, and one or more WebAssembly prog
 instance installs apps from its image when it is made. Once installed, the app's files live in the
 instance under the head `<app>/app`, and its routes are rows of the instance's route table.
 
-A program is a plain `wasm32-wasi` module. It talks to the kernel only through the 20 imports of the
+A program is a plain `wasm32-wasi` module. It talks to the kernel only through the 21 imports of the
 module `skein` (listed in the SDK's README) and the WASI clock and random functions. The kernel runs
 the program for each thing the app is asked to do:
 
@@ -448,7 +448,8 @@ hands the whole step in its `record` (`sk.stepRecordOf` decodes it into an `sk.S
 
 What the door's checks passed and the kernel's own bookkeeping are not in it. A `kernel/thread/<T>` row
 at a place above 0 is the step that opened T (or woke it); its record is T's opening (`sk.openingOf`:
-its `firing` or `launched` value).
+its `firing` or `launched` value, or, for a step's request (§7), the opening alone: its `arrival` names
+the request's stored record and its `cause` the step that made it).
 
 The walk from any fact to the request that caused it, in a step, a check or a read:
 
@@ -463,6 +464,10 @@ const req = made.arrival.request;                             // req.sender, req
 
 `sk.stepQuery(a, tick)` is `{name: "kernel/step", after: {tick, i: -1}, limit: 1}`: the step at that
 tick. `sk.threadQuery(a, t)` is `{name: "kernel/thread/<t>", limit: 1}`: the thread's first row.
+A step's request thread (§7) starts with the marker its maker stated (a row at a place above 0, the
+opening); its admitting step is the row after it: `sk.threadQueryAfter(a, t, first.get("version").?)`
+is `{name: "kernel/thread/<t>", after: <that version>, limit: 1}`, and that step's `arrival.request`
+is the request as its handler was handed it, with no `sender`.
 `sender` is the key the row's door proved (a BRC-104 request's identity key, a signature part's
 sender, an app door's identity); an unsigned request has none. A step exists only because the kernel admitted what arrived,
 so what the walk finds is what the kernel checked.
@@ -561,6 +566,27 @@ integers, byte slices, arrays, optionals, structs, enums, tagged unions, `sk.Thr
 They start zeroed.
 <!-- skein-sdk lib/thread.zig:157-177, 259-291; lib/fields.zig:1-17 -->
 
+**A step's request.** A step may also make a request to a route of its own instance, and wait for it
+as for a launched thread:
+
+```zig
+const t = try s.request(.{ .path = "/overlay/submit", .headers = &.{.{ .name = "x-topics", .value = "[\"tm_demo\"]" }}, .body = body });
+return s.wait(&.{t}, "submitted");
+```
+
+`sk.Outgoing` is the request as it is stored: `method` (`POST`), `path`, `query`, `headers` and
+`body`. On a row that names a type, `body` is the type's stored form (for a BEEF, §10's
+`subjectEnvelope`); else `.{ .bytes = … }`. No door runs, so the request has no sender: only a row of
+role `anyone` (or a role it does not need a sender for) admits it; `user` and `root` rows answer `401`.
+Every link in it must be an ID the step was handed (as for `stateId`); else `request` fails.
+
+The request is its own thread, the step's own (two alike are two threads). Its first step admits it
+as a request from outside is admitted: the row, the role, the body read back by the row's type, the
+checks; the row's handler runs next. The outcome the waiting step gets is the handler's done value
+(its answer), or the answer that turned the request away (`{status, type, headers, body}`: the
+kernel's refusal, or a check's response as it is), recorded as the thread's end. A check, a read and
+a door cannot make a request.
+
 A request thread may wait too: its client gets the answer when the thread is done. Skein's host holds
 the client until then by default; a host started with `-answer-wait` set answers `504 ERR_TIMEOUT` past
 it, and the thread goes on (HOST.md).
@@ -572,7 +598,7 @@ function of its table may be called, a check, a door or a read included: it is h
 own type takes it (a check's input, a door's, a read's request, or the value) and answers what its
 type answers (a verdict, a door's answer, a value). What the callee states and writes lands with the
 caller's step, under the callee's own name. A call made from a check, a door or a read cannot write
-either.
+either. A call made from a step may make a request (`c.request`, §7) as the step does.
 
 `c.callAs("<app>.<fn>", name, arg)` makes the call under a **name**: the kernel runs it only if root
 granted this app the right to call that app under that name (or under `*`). The callee sees the checked
@@ -644,6 +670,14 @@ skein-sdk lib/thread.zig Passed.of, chain/src/record.zig Object -->
   is rejected; and states
   `chain/spend/<txid hex>.<vout>` when a spend of an output is proven.
   `sk.on("chain/tx/<txid hex>", "<class>")` starts a thread on each version.
+
+To hand a BEEF a row of the BEEF type took on to a route of the same instance (§7), the request's body
+is a stored form, not the BEEF's bytes: `obj.subjectEnvelope(a, ids[0], txid)` (`chain.record`), the
+envelope `{form: "subject", beef: <the pointer record>, txid, subject}` over the same pointer record
+(`ids[0]`, handed with the object) about one transaction the BEEF carries. The route's type reads it
+back to that transaction's BEEF, so its checks (`chain.beef` among them) see one transaction. A step
+handed the BEEF later (a `facts` read of `chain/tx/<txid>`) has its `ids` the same way. Over a BEEF
+the type stored as V1, there is no Subject BEEF: the route's read back fails (`500 ERR_CHECK`).
 
 [CHAIN.md](CHAIN.md) has the details.
 

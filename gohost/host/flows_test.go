@@ -378,6 +378,209 @@ func TestOverlaySubmit(t *testing.T) {
 	})
 }
 
+// beefV2: tx's BEEF, version 2 (its unproven ancestors carried, each proven one with its BUMP).
+func beefV2(t testing.TB, tx *transaction.Transaction) []byte {
+	t.Helper()
+	b, err := transaction.NewBeefFromTransaction(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := b.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// inside: POST body to h's /inside/take (the fixture app inside) with query q and x-topics topics.
+func (v *env) inside(h, q, topics string, body []byte) reply {
+	v.t.Helper()
+	hd := map[string]string{"content-type": "application/octet-stream"}
+	if topics != "" {
+		hd["x-topics"] = topics
+	}
+	path := "/@" + h + "/inside/take"
+	if q != "" {
+		path += "?" + q
+	}
+	r, err := v.do(context.Background(), "POST", path, body, hd)
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	return r
+}
+
+// outcome: one request's outcome as inside answers it: its done value's status and body.
+type outcome struct {
+	status int64
+	body   []byte
+}
+
+// outcomesOf: inside's answer (200 dag-cbor {outcomes: [{value: {status, body, …}}]}), each a done
+// value (a failed one fails the test).
+func outcomesOf(t testing.TB, r reply) []outcome {
+	t.Helper()
+	if r.status != 200 {
+		t.Fatalf("inside: %s", r)
+	}
+	m, err := dagcbor.Map(r.body)
+	if err != nil {
+		t.Fatalf("inside's answer: %v", err)
+	}
+	var out []outcome
+	for _, o := range m["outcomes"].([]any) {
+		om := o.(map[string]any)
+		val, ok := om["value"].(map[string]any)
+		if !ok {
+			t.Fatalf("an outcome not a done value: %v", om)
+		}
+		b, _ := val["body"].([]byte)
+		out = append(out, outcome{status: val["status"].(int64), body: b})
+	}
+	return out
+}
+
+// latestUnder: h's latest facts under prefix, name → content ID.
+func (v *env) latestUnder(h, prefix string) map[string]string {
+	v.t.Helper()
+	out := map[string]string{}
+	if err := v.h.Pool().View(context.Background(), h, func(s store.View) error {
+		fs, err := store.LatestUnder(s, prefix)
+		for _, f := range fs {
+			out[f.Name] = f.Record.String()
+		}
+		return err
+	}); err != nil {
+		v.t.Fatal(err)
+	}
+	return out
+}
+
+// sameOverlayFacts: the admit and spent facts of tm_demo in a and b, names and content IDs alike (an
+// admit fact among them).
+func (v *env) sameOverlayFacts(a, b string) {
+	v.t.Helper()
+	for _, p := range []string{"overlay/admit/tm_demo/", "overlay/spent/tm_demo/"} {
+		x, y := v.latestUnder(a, p), v.latestUnder(b, p)
+		if (p == "overlay/admit/tm_demo/" && len(x) == 0) || fmt.Sprint(x) != fmt.Sprint(y) {
+			v.t.Fatalf("%s: %s %v, %s %v", p, a, x, b, y)
+		}
+	}
+}
+
+// A step's request, end to end: the fixture app inside (installed beside the chain and overlay
+// apps) takes a BEEF on its own row (chain.beef) and hands each transaction it carries on to
+// /overlay/submit from a step, one per step, the body the Subject envelope over the same pointer
+// record, waiting on each. Each answer is what a client posting the same transaction to an instance
+// of the overlay alone (ref) gets: the STEAK, the same admit and spent facts; a check's own answer
+// and a refusal as they are; a root row 401; over a V1 BEEF, 500 ERR_CHECK (no Subject BEEF of one).
+func TestOverlaySubmitFromAStep(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		v := newEnv(t, b, opt{})
+		v.overlay("ref")
+		v.overlayInside("ov")
+		f := v.chain.Fund(6)
+		v.headers(v.chain.Mine(f))
+		// One transaction.
+		tok := v.chain.Spend(f, 0, 1000, v.chain.DemoLock())
+		token := beefV2(t, tok)
+		r := v.submitTo("ref", "tm_demo", token)
+		if r.status != 200 || !has(r.body, `"tm_demo":{"outputsToAdmit":[0]`) {
+			t.Fatalf("ref: %s", r)
+		}
+		// Every transaction the BEEF carries with its bytes, in wire order: the funding transaction
+		// (proven; nothing for the topic: the empty STEAK, as ref answers it), then the token.
+		got := outcomesOf(t, v.inside("ov", "", "tm_demo", token))
+		if fr := v.submitTo("ref", "tm_demo", beefV2(t, f)); len(got) != 2 || got[0].status != 200 || !bytes.Equal(got[0].body, fr.body) {
+			t.Fatalf("ov: %v, ref (the funding transaction): %s", got, fr)
+		}
+		got = got[1:]
+		if len(got) != 1 || got[0].status != 200 || !bytes.Equal(got[0].body, r.body) {
+			t.Fatalf("ov: %v, ref: %s", got, r)
+		}
+		v.sameOverlayFacts("ref", "ov")
+		for _, h := range []string{"ref", "ov"} {
+			if rec, ok := v.latestRecord(h, "chain/tx/"+tok.TxID().String()); !ok || rec["txid"] != tok.TxID().String() {
+				t.Fatalf("%s: chain/tx: %v", h, rec)
+			}
+		}
+		if v.recorded() != 1 {
+			t.Fatalf("broadcasts %d", v.recorded())
+		}
+		// Two transfers in one BEEF (a token and its spend): handed on in order, each answered as ref
+		// answers the two posted one by one.
+		tok2 := v.chain.Spend(f, 1, 1000, v.chain.DemoLock())
+		sp2 := v.chain.Spend(tok2, 0, 900, nil)
+		r1 := v.submitTo("ref", "tm_demo", beefV2(t, tok2))
+		r2 := v.submitTo("ref", "tm_demo", beefV2(t, sp2))
+		if r1.status != 200 || r2.status != 200 || !has(r2.body, `"coinsRemoved":[0]`) {
+			t.Fatalf("ref: %s / %s", r1, r2)
+		}
+		got = outcomesOf(t, v.inside("ov", "txids="+tok2.TxID().String()+","+sp2.TxID().String(), "tm_demo", beefV2(t, sp2)))
+		if len(got) != 2 || got[0].status != 200 || !bytes.Equal(got[0].body, r1.body) || got[1].status != 200 || !bytes.Equal(got[1].body, r2.body) {
+			t.Fatalf("ov: %v, ref: %s / %s", got, r1, r2)
+		}
+		v.sameOverlayFacts("ref", "ov")
+		// The first transfer is followed by its own admission: the Subject envelope.
+		if rec, ok := v.latestRecord("ov", "chain/tx/"+tok2.TxID().String()); !ok || rec["form"] != "subject" || rec["txid"] != tok2.TxID().String() {
+			t.Fatalf("ov: chain/tx of the first transfer: %v", rec)
+		}
+		// Nothing taken: the overlay's check answers itself, as it does ref.
+		ptx := v.chain.Spend(f, 2, 900, nil)
+		plain := beefV2(t, ptx)
+		rr := v.submitTo("ref", "tm_demo", plain)
+		got = outcomesOf(t, v.inside("ov", "txids="+ptx.TxID().String(), "tm_demo", plain))
+		if len(got) != 1 || got[0].status != int64(rr.status) || !bytes.Equal(got[0].body, rr.body) {
+			t.Fatalf("ov: %v, ref: %s", got, rr)
+		}
+		// A transaction the BEEF does not carry: its link was not handed to the step, so the request
+		// is not made (the import fails; inside's step fails with it).
+		if r := v.inside("ov", "txids="+tok.TxID().String(), "tm_demo", plain); r.status != 500 || !has(r.body, "request: the ID ", "was not handed to this step") {
+			t.Fatalf("a txid not carried: %s", r)
+		}
+		// The token's coin spent (coinsRemoved), as ref answers it; then an unproven rival spend of it:
+		// inside's own row takes it (chain.beef follows it there), and the overlay's check refuses the
+		// step's request as it refuses ref's (409 ERR_SPENT, the same body): the request's thread ends
+		// with that answer; no overlay fact of the rival in ov.
+		sp := v.chain.Spend(tok, 0, 900, nil)
+		rs := v.submitTo("ref", "tm_demo", beefV2(t, sp))
+		got = outcomesOf(t, v.inside("ov", "txids="+sp.TxID().String(), "tm_demo", beefV2(t, sp)))
+		if rs.status != 200 || !has(rs.body, `"coinsRemoved":[0]`) || len(got) != 1 || !bytes.Equal(got[0].body, rs.body) {
+			t.Fatalf("the coin's spend: ov %v, ref %s", got, rs)
+		}
+		v.sameOverlayFacts("ref", "ov")
+		rtx := v.chain.Spend(tok, 0, 800, nil)
+		rival := beefV2(t, rtx)
+		rr = v.submitTo("ref", "tm_demo", rival)
+		wantErr(t, rr, 409, "ERR_SPENT")
+		got = outcomesOf(t, v.inside("ov", "txids="+rtx.TxID().String(), "tm_demo", rival))
+		if len(got) != 1 || got[0].status != 409 || !bytes.Equal(got[0].body, rr.body) {
+			t.Fatalf("the rival: ov %v, ref %s", got, rr)
+		}
+		if _, ok := v.latestRecord("ov", "overlay/admit/tm_demo/"+rtx.TxID().String()); ok {
+			t.Fatal("the rival was admitted in ov")
+		}
+		v.sameOverlayFacts("ref", "ov")
+		// A root row: the kernel's 401, recorded as the request's end.
+		got = outcomesOf(t, v.inside("ov", "to=/overlay/register", "tm_demo", beefV2(t, v.chain.Spend(f, 3, 900, nil))))
+		for _, o := range got {
+			if o.status != 401 || !has(o.body, `"ERR_UNAUTHORIZED"`) {
+				t.Fatalf("a root row: %v", got)
+			}
+		}
+		// A V1 BEEF: no Subject BEEF over it; the route's read back fails, for each transaction.
+		got = outcomesOf(t, v.inside("ov", "", "tm_demo", chaintest.BEEF(t, v.chain.Spend(f, 4, 900, v.chain.DemoLock()))))
+		for _, o := range got {
+			if o.status != 500 || !has(o.body, `"ERR_CHECK"`) {
+				t.Fatalf("a V1 BEEF: %v", got)
+			}
+		}
+		if len(got) == 0 {
+			t.Fatal("a V1 BEEF: no outcome")
+		}
+	})
+}
+
 // A topic manager and a lookup service of ANOTHER installed app: the test app guest (skein-overlay
 // test/guest, its own manifest and name, its programs built on the overlay's modules topic and
 // lookup) installed beside the unchanged overlay app and registered by root as guest.topic and

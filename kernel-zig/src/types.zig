@@ -121,8 +121,9 @@ pub fn hydrate(c: Ctx, a: std.mem.Allocator, type_cid: []const u8, stored: Value
 
 /// The module's hydrate of a stored form: the blocks it links that are there — and theirs, through
 /// every dag-cbor block — read from `local` first, then the store, handed with it in the order first
-/// linked. `missing`: set when a link names no block held.
-fn hydrateOver(c: Ctx, a: std.mem.Allocator, type_cid: []const u8, stored: Value, local: ?*const Blocks, missing: *bool) !Hydrated {
+/// linked. `missing`: set when a link names no block held. A step's request's admitting step reads
+/// its fault as the type's whatever `missing` says (scheduler.zig readBack).
+pub fn hydrateOver(c: Ctx, a: std.mem.Allocator, type_cid: []const u8, stored: Value, local: ?*const Blocks, missing: *bool) !Hydrated {
     var got: Blocks = .empty;
     try gather(c.store, a, stored, local, &got, missing);
     const bs = try a.alloc(Value, got.count());
@@ -280,6 +281,9 @@ fn pOff(imp: *program.Imports, _: []const u8, _: []const u8) program.Err!void {
 fn pContext(imp: *program.Imports) program.Err![]const u8 {
     return pure(imp, "context");
 }
+fn pRequest(imp: *program.Imports, _: []const u8) program.Err![]const u8 {
+    return pure(imp, "request");
+}
 
 /// A type module's host: `input` only.
 const pure_host = program.Host{
@@ -302,4 +306,5 @@ const pure_host = program.Host{
     .on = pOn,
     .off = pOff,
     .context = pContext,
+    .request = pRequest,
 };

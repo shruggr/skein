@@ -316,6 +316,17 @@ func (v *env) overlayGuest(h string) {
 	setUp(v.t, v.h, h, append(append([]apptest.Registration{}, apptest.DemoRegistrations...), apptest.GuestRegistrations...))
 }
 
+// overlayInside: as overlay, with the fixture app inside (fixture.Inside) installed after the overlay
+// app: its row /inside/take hands a BEEF's transactions on to a route of the instance from a step.
+func (v *env) overlayInside(h string) {
+	v.t.Helper()
+	if _, err := v.h.Maker().Create(context.Background(), h, image(v.t, appCopy(v.t, fixture.Chain(), "chain"), apptest.Overlay(v.t), appCopy(v.t, fixture.Inside(), "inside"))); err != nil {
+		v.t.Fatal(err)
+	}
+	v.started = append(v.started, h)
+	setUpDemo(v.t, v.h, h)
+}
+
 // overlayOpns: an OpNS instance h: the chain app, the overlay app and the OpNS app (apptest.OpNS)
 // installed, and root's registrations of tm_opns and ls_opns (apptest.OpnsRegistrations).
 func (v *env) overlayOpns(h string) {

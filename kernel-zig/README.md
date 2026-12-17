@@ -112,6 +112,20 @@ ends failed has the host drop the half (`chain.drop`): a failed step lands nothi
 neither. A read row gets the import's read-only error. A chain fault (no chain, the module failed) is
 the host's: the due call fails, nothing written, or the request is 500 ERR_CHECK.
 
+A STEP'S REQUEST (scheduler.zig hRequest, admitThread): the import `request(rec)`, in a
+step or its in-VM callees (a check, a read and a door get the read-only error), takes a request
+`{method, path, query, headers, body}` as stored — every link in it an ID handed to the step (as
+`stateId`'s) — finds its row (a request row of the route table) and starts its thread as `launch`
+does: the opening is the request opening (`{request: <the stored record's hash>}`) plus `cause`
+`{thread, step?, place}`, the record and the opening carried, the thread in `launched`, its marker
+stated. Its due call is its admitting step, `kernel.commit` (`nextMethod`): the row (404), the role
+with no principal (401 unless `anyone`), a read row answered, the body read back by the row's type
+(the type's fault 500 ERR_CHECK), the checks (a chain or store fault the host's: nothing written,
+the thread stays due); admitted, `admit` with that thread (no opening put); turned away, the
+answer is the thread's done end, written with its door block if a row was found, the chain's half
+dropped if a check's `submit` passed. Its handler's step reads the request from the row after the
+marker (`carriedOf`).
+
 The row's handler runs directly — an app's class (the request's thread) or a kernel operation
 (objects, head, route, grant, claim, session, fuel) that returns
 data. `kernel.session` is the BRC-104 handshake (`POST /.well-known/auth`, role anyone; auth.zig

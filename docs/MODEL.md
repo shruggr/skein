@@ -87,7 +87,7 @@ thing that arrives. One call is one **arrival** and builds **at most one step**.
 
 - **a request**: an HTTP request (or a request record handed in by a host service);
 - **a due thread**: a thread that has something to do next (its handler step, a launched thread's
-  first step, a waiter whose threads have ended);
+  first step, a step's request to be admitted, a waiter whose threads have ended);
 - **an answer**: a delivered fact of another instance the instance subscribed to (the chain's news
   arrives as requests to the chain app's rows, CHAIN.md);
 - **an image**: the files an instance is made from (its first step).
@@ -120,6 +120,16 @@ time, which is its choice, not something any answer relies on.
 A request does **not** wait for its own handler. A request's first step only admits it; the route's
 handler runs as that thread's next step, a separate call. Other requests can be handled in between.
 
+**A step's request.** A step may make a request to a route of its own instance (`request`, the
+request as stored: `{method, path, query, headers, body}`). It starts a thread as a launch does: the
+thread's opening is the request (its stored record's hash) and the step that made it (its `cause`),
+and the step states the thread's marker. That thread's first step is its own call, by the marker: the
+**admitting step** (method `kernel.commit`). It runs the route as for a request from outside, with no
+door and no sender, and its handler is the next step. If the route turns the request away, the
+admitting step records that answer as the thread's end. The step that made the request waits on the
+thread like any other and is woken with its outcome: the handler's answer, or the answer that turned
+the request away.
+
 ## Routes, the door and checks
 
 An instance's **route table** says, for each kind of request, who may send it, which checks apply and
@@ -146,6 +156,15 @@ When a request arrives, the kernel:
    commits nothing.
 5. If every check passes, the call's step is the request's **admitting step**. The handler is the next
    step.
+
+**A step's request** (above) runs the same steps in its own thread's admitting step, with no door: the
+request is the one the step built, and it has no sender, so a row of role `user` or `root` answers
+`401`. A typed row reads the stored body back with its type, so the checks and the handler get the
+object and its `ids` as from outside; a body the type cannot read back is `500 ERR_CHECK`. A read row
+is answered by that step. Every answer that turns the request away (no row, the role, a check's
+refusal or its own response, a check that faults) is not dropped: it is the thread's end, done, which
+the step that made the request reads. A fault of the chain or the store in a check is the host's: no
+step is written and the thread stays due.
 
 **Doors.** The host only routes: it hands the request whole (method, path, query, every header,
 the body) and gathers nothing. A row names its door with `door`; a row that names none has the
@@ -224,6 +243,9 @@ stored: the one its door built, its body mapped by the row's type. So the same u
 same stored method, path, query, headers and body) to the same route is **one thread**, however often
 it arrives: it is handled once, and every copy gets that thread's answer. A signed request carries
 its signature, so each signed request is its own thread; a signed request is admitted at most once.
+A step's request is caused by its step: its thread is the step's own (the step and its place among
+what the step started), so two alike are two threads, and neither is the thread of the same request
+from outside.
 
 ## Time, randomness and fuel
 
@@ -250,7 +272,8 @@ Each thing lives under its own name, and the kernel is what crosses between name
 - an app writes files only under its own heads (`<app>/<head>/…`); the app's installed tree,
   `<app>/app`, is never writable by a program;
 - what reaches an instance from outside comes through a door: a request (the chain's news among them),
-  a delivered fact.
+  a delivered fact. A step's request comes from inside: it has no door and no sender, and every link
+  in it must be an ID the step was handed.
 
 Reading is wider today: an app may look up any fact of its own instance, the kernel's and other apps'
 included, and read any head's files. What an app should be able to see is an open question (see the

@@ -1,0 +1,22 @@
+{
+  "kind": "app",
+  "name": "inside",
+  "version": "0.1.0",
+  "programs": {
+    "inside": "bin/inside.wasm"
+  },
+  "types": ["beef"],
+  "requires": [],
+  "roles": {},
+  "routes": [
+    {
+      "kind": "request",
+      "path": "/inside/take",
+      "role": "anyone",
+      "type": "bafkreif5ijgiv4vkhr37pl6qx3e67vljxzwou5b3bfeatpsslrcrqapg4y",
+      "checks": ["chain.beef"],
+      "handler": "inside.take"
+    }
+  ],
+  "description": "A row of the BEEF type naming the chain app's check chain.beef whose handler hands the BEEF on, one transaction per step, as a step's request to a route of this instance (?to=<path>, default /overlay/submit; its own x-topics header passed on; ?txids=<hex,…> to name the transactions, else every one carried with its bytes, in wire order): the body a Subject envelope over the same pointer record (chain.record.subjectEnvelope), each request waited on; it answers 200 dag-cbor {outcomes: [<each request's outcome as it came: {value} | {failed: {kind, message}}>]}."
+}

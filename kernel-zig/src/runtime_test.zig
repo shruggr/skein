@@ -10921,3 +10921,399 @@ test "doors: a page file's read through the default door — the request's if-no
     try testing.expectEqual(@as(i128, 200), full.read.answer.status);
     try testing.expectEqualStrings("<p>page</p>", full.read.answer.body);
 }
+
+// ---------------------------------------------------------------- a step's request (`request`)
+//
+// A step hands a request to a route of its own instance, built as stored (no door, no type map, no
+// sender): its thread is the call's own (an opening with the step as its `cause`, as a launch's);
+// its first step, by its own due call, admits it (`kernel.commit`: the row, the role with no
+// sender, the body read back by the row's type, the checks); its handler runs next; the step that
+// made it waits on it and is woken with the outcome — the handler's done value, or the answer that
+// turned it away, recorded as the thread's end.
+
+/// The rows of the step-request tests: the chain stage's (sub installed, the BEEF type held) and the
+/// callers and targets.
+fn askRows(a: std.mem.Allocator) ![]const Value {
+    var rs = std.array_list.Managed(Value).init(a);
+    try rs.appendSlice(try submitRows(a));
+    const pass = try strs(a, &.{"next.main.pass"});
+    for ([_][]const u8{ "/ask", "/ask-nowait", "/ask-incall", "/ask-fail" }) |p|
+        try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S(p) }, .{ "role", S("anyone") }, .{ "checks", pass }, .{ "handler", S("next.main.ask") } }));
+    for ([_][]const u8{ "/asktyped", "/asktyped-rejected", "/asktyped-subject" }) |p|
+        try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S(p) }, .{ "role", S("anyone") }, .{ "type", S(try beefType(a)) }, .{ "checks", try strs(a, &.{ "sub.beef", "next.main.pass" }) }, .{ "handler", S("next.main.ask") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/submitrejected") }, .{ "role", S("anyone") }, .{ "type", S(try beefType(a)) }, .{ "checks", try strs(a, &.{ "sub.beef", "next.main.reject" }) }, .{ "handler", S("next.main.handle") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/answered") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.answers"}) }, .{ "handler", S("next.main.handle") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/checkfails") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.nofn"}) }, .{ "handler", S("next.main.handle") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/askcheck") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.askin"}) }, .{ "handler", S("next.main.handle") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("read") }, .{ "path", S("/askread") }, .{ "role", S("anyone") }, .{ "handler", S("next.main.askin") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/askdoor") }, .{ "role", S("anyone") }, .{ "door", S("next.main.askin") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.handle") } }));
+    // A row whose type is the test program itself: as a type module it makes a request.
+    const nw = try std.Io.Dir.cwd().readFileAlloc(testing.io, "test/call/next.wasm", a, .limited(1 << 22));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/asktypemod") }, .{ "role", S("anyone") }, .{ "type", S(try cidm.format(a, try cidm.ofRaw(a, nw))) }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.handle") } }));
+    return rs.items;
+}
+
+fn askWorld() !*World {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var sv = cbor.MapBuilder.init(aa);
+    try sv.put("sub", try strs(aa, &.{"chain"}));
+    return World.initFull(testing.allocator, try askRows(aa), true, &.{"sub"}, sv.value());
+}
+
+/// A caller's body: dag-cbor {requests: [<payload>…]}.
+fn asking(a: std.mem.Allocator, ps: []const Value) ![]const u8 {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("requests", .{ .array = try a.dupe(Value, ps) });
+    return cbor.encode(a, m.value());
+}
+
+/// A payload with a body that is a value (not bytes).
+fn payloadValue(a: std.mem.Allocator, path: []const u8, body: Value) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("method", cbor.string("POST"));
+    try m.put("path", cbor.string(path));
+    try m.put("query", cbor.string(""));
+    try m.put("headers", .{ .map = &.{} });
+    try m.put("body", body);
+    return m.value();
+}
+
+/// The caller's answer (`all`): its outcomes.
+fn askOutcomes(a: std.mem.Allocator, c: Committed) ![]const Value {
+    try testing.expectEqualStrings("finished", c.state);
+    const b = try bodyOf(a, c.answer);
+    return (b.get("outcomes") orelse {
+        std.debug.print("caller answered: {any}\n", .{b});
+        return error.TestUnexpectedResult;
+    }).array;
+}
+
+/// An outcome's value as an answer (status, type, headers, body).
+fn outcomeAnswer(o: Value) !scheduler.Answer {
+    const v = o.get("value") orelse return error.TestUnexpectedResult;
+    return scheduler.Answer.ofValue(v) orelse error.TestUnexpectedResult;
+}
+
+/// The thread IDs a `/ask-nowait` caller answered.
+fn askedThreads(a: std.mem.Allocator, c: Committed) ![]const []const u8 {
+    const b = try bodyOf(a, c.answer);
+    const ts = (b.get("threads") orelse {
+        std.debug.print("caller answered: {any}\n", .{b});
+        return error.TestUnexpectedResult;
+    }).array;
+    const out = try a.alloc([]const u8, ts.len);
+    for (ts, out) |t, *o| o.* = Value.cidOf(t).?;
+    return out;
+}
+
+/// Every row of `kernel/thread/<t>`, in order (its markers and its own steps).
+fn requestThreadRows(a: std.mem.Allocator, s: Store, t: []const u8) ![]storem.EventRow {
+    return s.events(a, .{ .name = try logm.threadFactName(a, t) });
+}
+
+test "a step's request: its own thread — the opening {kind, program, class, arrival: {request: <the stored record's hash>}, cause: {thread, step?, place}}; the caller launched it and stated its marker; its first step kernel.commit admits it (no principal, the row's checks, `passed`), its handler runs next and is the caller's outcome; the thread's rows the marker then the admitting step; the walk reaches the request by the row after the marker" {
+    const w = try askWorld();
+    defer w.deinit();
+    const a = w.a();
+    const p = try payload(a, "/passed", "inside");
+    const c = try w.arrive(try plain(a, "/ask-nowait", try asking(a, &.{p})));
+    const ts = try askedThreads(a, c);
+    try testing.expectEqual(@as(usize, 1), ts.len);
+    const t = ts[0];
+    // The opening: the request's stored record by its hash, the caller's step as its cause.
+    const o = (try w.store().get(a, t)).?;
+    var r = cbor.MapBuilder.init(a);
+    try r.put("kind", cbor.string("request"));
+    try r.put("payload", p);
+    const rc = try cbor.cidOfValue(a, r.value());
+    try testing.expectEqualSlices(u8, rc, Value.bytesOf(o.get("arrival").?.get("request")).?);
+    try testing.expectEqual(@as(usize, 1), o.get("arrival").?.map.len);
+    try testing.expectEqualStrings("handle", Value.str(o.get("class")).?);
+    try testing.expect(Value.cidOf(o.get("program")) != null);
+    const cause = o.get("cause").?;
+    try testing.expectEqualSlices(u8, c.thread.?, Value.cidOf(cause.get("thread")).?);
+    try testing.expectEqual(@as(i128, 0), Value.intOf(cause.get("place")).?);
+    // The caller's first step launched it.
+    const caller = (try stepsOf(w.store(), a, c.thread.?));
+    const launched = caller[1].get("launched").?.array;
+    try testing.expectEqual(@as(usize, 1), launched.len);
+    try testing.expectEqualSlices(u8, t, Value.cidOf(launched[0]).?);
+    // Its rows: the caller's marker, then its admitting step, then its handler's step.
+    const rows = try requestThreadRows(a, w.store(), t);
+    try testing.expectEqual(@as(usize, 3), rows.len);
+    try testing.expect(rows[0].version.i > 0);
+    try testing.expectEqualSlices(u8, t, rows[0].record);
+    try testing.expectEqual(@as(i64, 0), rows[1].version.i);
+    const adm = try stepView(a, w.store(), rows[1].record);
+    try testing.expectEqualStrings("kernel.commit", Value.str(adm.get("method")).?);
+    try testing.expectEqualSlices(u8, rc, Value.cidOf(adm.get("arrival").?.get("request")).?);
+    try testing.expectEqual(@as(i128, 0), Value.intOf(adm.get("fuel")).?);
+    const door = (try w.store().get(a, Value.cidOf(adm.get("door")).?)).?;
+    try testing.expect(door.get("principal") == null and door.get("unique") == null);
+    try testing.expectEqual(@as(usize, 3), door.get("checks").?.array.len);
+    // The handler, handed `passed` as from outside; the thread done with its answer.
+    const st = try w.answerOf(t);
+    try testing.expectEqualStrings("finished", st.state);
+    const hb = try bodyOf(a, st.answer);
+    const passed = hb.get("passed").?.array;
+    try testing.expectEqualStrings("a", passed[0].string);
+    try testing.expectEqualStrings("b", passed[2].string);
+    // The walk from the handler's step: its thread's first row is the marker (the opening); the row
+    // after it, the admitting step, holds the request as its handler was handed it.
+    const hstep = try stepView(a, w.store(), rows[2].record);
+    const tick: i64 = @intCast(Value.intOf(hstep.get("tick")).?);
+    const first = try creationArrival(a, w.store(), tick);
+    try testing.expect(first.get("request") != null);
+    try testing.expectEqualSlices(u8, rc, Value.bytesOf(first.get("request").?).?);
+    const after = try program.eventsValue(a, w.store(), .{ .name = try logm.threadFactName(a, t), .after = rows[0].version, .limit = 1 });
+    const made = try scheduler.Runtime.factView(a, w.store(), null, 0, Value.cidOf(after.array[0].get("id")).?);
+    const req = made.get("arrival").?.get("request").?;
+    try testing.expectEqualStrings("/passed", Value.str(req.get("path")).?);
+    try testing.expectEqualStrings("inside", Value.bytesOf(req.get("body")).?);
+    try testing.expect(req.get("sender") == null or req.get("sender").? == .null);
+    // Waited on: the caller woken with the handler's done value.
+    const d = try w.arrive(try plain(a, "/ask", try asking(a, &.{try payload(a, "/proven", "waited")})));
+    const os = try askOutcomes(a, d);
+    try testing.expectEqual(@as(usize, 1), os.len);
+    const ans = try outcomeAnswer(os[0]);
+    try testing.expectEqual(@as(i128, 200), ans.status);
+    const ab = try cbor.decode(a, ans.body);
+    try testing.expectEqualStrings("/proven", Value.str(ab.get("path")).?);
+    try testing.expectEqualStrings("waited", Value.bytesOf(ab.get("body")).?);
+}
+
+test "a step's request: two alike in one step are two threads (places 0 and 1), each admitted on its own; the same stored record from outside is a third thread, the outside request's own (requestThread), judged on its own; an in-VM callee of the step makes one as the step does" {
+    const w = try askWorld();
+    defer w.deinit();
+    const a = w.a();
+    const p = try payload(a, "/proven", "twice");
+    const c = try w.arrive(try plain(a, "/ask-nowait", try asking(a, &.{ p, p })));
+    const ts = try askedThreads(a, c);
+    try testing.expectEqual(@as(usize, 2), ts.len);
+    try testing.expect(!std.mem.eql(u8, ts[0], ts[1]));
+    for (ts, 0..) |t, i| {
+        const o = (try w.store().get(a, t)).?;
+        try testing.expectEqual(@as(i128, @intCast(i)), Value.intOf(o.get("cause").?.get("place")).?);
+        try testing.expectEqualStrings("finished", (try w.answerOf(t)).state);
+        var n: usize = 0;
+        for (try stepRows(w.store(), a, t)) |r| {
+            if (std.mem.eql(u8, Value.str((try stepView(a, w.store(), r.record)).get("method")).?, "kernel.commit")) n += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), n);
+    }
+    const out = try w.arrive(try plain(a, "/proven", "twice"));
+    try testing.expect(!std.mem.eql(u8, out.thread.?, ts[0]) and !std.mem.eql(u8, out.thread.?, ts[1]));
+    try testing.expect((try w.store().get(a, out.thread.?)).?.get("cause") == null);
+    // The inside admission's kernel part is the outside one's: the same door block, method and
+    // arrival (the stored record).
+    const inner = try stepView(a, w.store(), (try stepRows(w.store(), a, ts[0]))[0].record);
+    const outer = try stepView(a, w.store(), out.admitted);
+    try testing.expectEqualSlices(u8, try admDoorLink(w.store(), a, out.admitted), Value.cidOf(inner.get("door")).?);
+    try testing.expectEqualStrings(Value.str(outer.get("method")).?, Value.str(inner.get("method")).?);
+    try testing.expectEqualSlices(u8, try cbor.encode(a, outer.get("arrival").?), try cbor.encode(a, inner.get("arrival").?));
+    // Made by an in-VM callee of the step: as the step's own.
+    const both = try w.arrive(try plain(a, "/ask-incall", try asking(a, &.{p})));
+    try testing.expectEqual(@as(i128, 200), (try outcomeAnswer((try askOutcomes(a, both))[0])).status);
+}
+
+test "a step's request turned away: no row (404), a role with no sender (401), a check's refusal, a check's own response, a check that fails (500) — the admitting step written, the thread done with that answer byte for byte as the outside call answers it, nothing stated; the caller woken with it; its door block when a row was found; the same request from outside judged again" {
+    const w = try askWorld();
+    defer w.deinit();
+    const a = w.a();
+    const cases = [_]struct { path: []const u8, status: i128 }{
+        .{ .path = "/nowhere", .status = 404 },
+        .{ .path = "/user", .status = 401 },
+        .{ .path = "/root", .status = 401 },
+        .{ .path = "/refused", .status = 418 },
+        .{ .path = "/answered", .status = 200 },
+        .{ .path = "/checkfails", .status = 500 },
+    };
+    for (cases, 0..) |k, i| {
+        const body = try std.fmt.allocPrint(a, "b{d}", .{i});
+        // From outside: refused or answered, nothing written.
+        const tip = (try newestStep(a, &w.mem)).?;
+        const out = try w.host().pass(try reqIn(a, try plain(a, k.path, body), 0, try stamp(a, @intCast(100 + i))));
+        try testing.expect(out.out == .response);
+        try testing.expectEqualSlices(u8, tip, (try newestStep(a, &w.mem)).?);
+        const want = out.out.response;
+        // From a step: the thread ends done with the same answer.
+        const c = try w.arrive(try plain(a, "/ask-nowait", try asking(a, &.{try payload(a, k.path, body)})));
+        const t = (try askedThreads(a, c))[0];
+        const rows = try stepRows(w.store(), a, t);
+        try testing.expectEqual(@as(usize, 1), rows.len);
+        const adm = try stepView(a, w.store(), rows[0].record);
+        try testing.expectEqualStrings("kernel.commit", Value.str(adm.get("method")).?);
+        try testing.expectEqualStrings("finished", stateOf(adm));
+        try testing.expectEqual(@as(usize, 0), ownStated(adm).len);
+        const got = scheduler.Answer.ofValue(try endOf(w.store(), a, adm, "done")).?;
+        try testing.expectEqual(k.status, got.status);
+        try testing.expectEqual(want.status, got.status);
+        try testing.expectEqualStrings(want.type orelse "", got.type orelse "");
+        try testing.expectEqualStrings(want.body, got.body);
+        // The client answer, as for any request thread's ending step.
+        try testing.expect(adm.get("client") != null);
+        try testing.expectEqual(i == 0, adm.get("door") == null);
+        if (i == 3) {
+            const door = (try w.store().get(a, Value.cidOf(adm.get("door")).?)).?;
+            try testing.expectEqual(@as(usize, 2), door.get("checks").?.array.len);
+            try testing.expectEqual(@as(usize, 1), door.get("passed").?.array.len);
+        }
+        // Waited on: the caller woken with it.
+        const d = try w.arrive(try plain(a, "/ask", try asking(a, &.{try payload(a, k.path, body)})));
+        const ans = try outcomeAnswer((try askOutcomes(a, d))[0]);
+        try testing.expectEqual(want.status, ans.status);
+        try testing.expectEqualStrings(want.body, ans.body);
+        // From outside again: judged again, nothing written.
+        const again = try w.host().pass(try reqIn(a, try plain(a, k.path, body), 0, try stamp(a, @intCast(200 + i))));
+        try testing.expect(again.out == .response);
+    }
+}
+
+test "a step's request to a read row: its admitting step runs the read (no sender) and ends done with the read's answer; to a kernel row of role root: 401" {
+    const w = try askWorld();
+    defer w.deinit();
+    const a = w.a();
+    const d = try w.arrive(try plain(a, "/ask", try asking(a, &.{try payload(a, "/read/x", "")})));
+    const ans = try outcomeAnswer((try askOutcomes(a, d))[0]);
+    try testing.expectEqual(@as(i128, 200), ans.status);
+    try testing.expectEqualStrings("/read/x", Value.str((try cbor.decode(a, ans.body)).get("read")).?);
+    const k = try w.arrive(try plain(a, "/ask", try asking(a, &.{try payload(a, "/kernel/route", "")})));
+    try testing.expectEqual(@as(i128, 401), (try outcomeAnswer((try askOutcomes(a, k))[0])).status);
+}
+
+test "the request import: a step's in-VM callee makes one; a check, a read, a door and a type module may not (a call reads only; a type module is pure); a request not of the shape, or naming an ID not handed to the step, fails the import" {
+    const w = try askWorld();
+    defer w.deinit();
+    const a = w.a();
+    // From a check: the check's own refusal with the import's error.
+    const r = try w.check(try plain(a, "/askcheck", "x"));
+    try testing.expect(r == .refused);
+    try testing.expectEqualStrings("ERR_ASK", r.refused.code.?);
+    try testing.expect(std.mem.indexOf(u8, r.refused.reason, "request: a call reads only") != null);
+    // From a read.
+    const rd = try w.check(try plain(a, "/askread", ""));
+    try testing.expect(rd == .read);
+    try testing.expect(std.mem.indexOf(u8, Value.str((try cbor.decode(a, rd.read.answer.body)).get("error")).?, "request: a call reads only") != null);
+    // From a door: the door's own refusal with the import's error.
+    const dr = try w.check(try plain(a, "/askdoor", "x"));
+    try testing.expect(dr == .refused);
+    try testing.expectEqualStrings("ERR_ASK", dr.refused.code.?);
+    try testing.expect(std.mem.indexOf(u8, dr.refused.reason, "request: a call reads only") != null);
+    // From a type module (its map): the module's fault names the import's error.
+    const tr = try w.check(try plain(a, "/asktypemod", "x"));
+    try testing.expect(tr == .refused);
+    testing.expect(std.mem.indexOf(u8, tr.refused.reason, "a type module is pure: request") != null) catch |e| {
+        std.debug.print("reason: {s}\n", .{tr.refused.reason});
+        return e;
+    };
+    // Not of the shape.
+    var bad = cbor.MapBuilder.init(a);
+    try bad.put("method", cbor.string("POST"));
+    try bad.put("path", cbor.string("proven"));
+    try bad.put("query", cbor.string(""));
+    try bad.put("headers", .{ .map = &.{} });
+    try bad.put("body", .{ .bytes = "" });
+    for ([_]Value{ bad.value(), cbor.string("x"), try withField(a, try payload(a, "/proven", ""), "body", null) }) |p| {
+        const c = try w.arrive(try plain(a, "/ask", try asking(a, &.{p})));
+        try testing.expect(std.mem.startsWith(u8, Value.str((try bodyOf(a, c.answer)).get("error")).?, "request: "));
+    }
+    // An ID not handed to the step: refused, naming it.
+    const stranger = try cbor.cidOfValue(a, cbor.string("never handed"));
+    const c = try w.arrive(try plain(a, "/ask", try asking(a, &.{try payloadValue(a, "/proven", wrap(a, "x", cbor.cidv(stranger)))})));
+    const e = Value.str((try bodyOf(a, c.answer)).get("error")).?;
+    try testing.expect(std.mem.indexOf(u8, e, "was not handed to this step") != null);
+}
+
+fn wrap(a: std.mem.Allocator, key: []const u8, v: Value) Value {
+    var m = cbor.MapBuilder.init(a);
+    m.put(key, v) catch @panic("oom");
+    return m.value();
+}
+
+test "a step's request on a row of the BEEF type: the stored form rebuilt from the object and ids[0] read back by the type — the checks (the chain's among them) and the handler handed the object and its ids; the follow fact not stated again; a stored form the type faults on ends the thread 500 ERR_CHECK naming it" {
+    const w = try askWorld();
+    defer w.deinit();
+    const a = w.a();
+    const c = try w.arrive(try plain(a, "/asktyped", try w.beef(0)));
+    const ans = try outcomeAnswer((try askOutcomes(a, c))[0]);
+    try testing.expectEqual(@as(i128, 200), ans.status);
+    const hb = try cbor.decode(a, ans.body);
+    try testing.expectEqualStrings(try w.chain.txidHex(0), Value.str(hb.get("body").?.get("txid")).?);
+    // One follow fact: the caller's admission stated it; the inside admission found it.
+    try testing.expectEqual(@as(usize, 1), (try w.store().events(a, .{ .name = try followName(w, "sub", 0) })).len);
+    // A stored form that is no BEEF envelope.
+    const f = try w.arrive(try plain(a, "/ask", try asking(a, &.{try payloadValue(a, "/submit", wrap(a, "x", cbor.int(1)))})));
+    const fa = try outcomeAnswer((try askOutcomes(a, f))[0]);
+    try testing.expectEqual(@as(i128, 500), fa.status);
+    try testing.expect(std.mem.indexOf(u8, fa.body, "ERR_CHECK") != null);
+    try testing.expect(std.mem.indexOf(u8, fa.body, "not a BEEF envelope") != null);
+}
+
+test "a step's request and the chain: a check's submit passed, then a later check turned it away — the admitting step is written, so the frame's chain half is dropped (chain.drop); a chain fault in its checks is the host's (nothing written, the thread stays due) and a later due call admits it" {
+    const w = try askWorld();
+    defer w.deinit();
+    const a = w.a();
+    const drops = w.chain.drops;
+    const c = try w.arrive(try plain(a, "/asktyped-rejected", try w.beef(1)));
+    const ans = try outcomeAnswer((try askOutcomes(a, c))[0]);
+    try testing.expectEqual(@as(i128, 418), ans.status);
+    try testing.expectEqual(drops + 1, w.chain.drops);
+    // A chain fault: the caller admitted and its step run, then the request's due call fails.
+    const r = try w.check(try plain(a, "/asktyped", try w.beef(2)));
+    try testing.expect(r == .ready);
+    const o = try w.writeOnly(r.ready);
+    const caller = o.committed.thread.?;
+    try testing.expect((try w.due(caller, DUE_AT)) == .stepped);
+    const steps = try stepsOf(w.store(), a, caller);
+    const t = Value.cidOf(steps[steps.len - 1].get("launched").?.array[0]).?;
+    w.chain.fail = "the chain is down";
+    try testing.expectError(error.ChainFault, w.due(t, DUE_AT));
+    try testing.expectEqual(@as(usize, 0), (try stepRows(w.store(), a, t)).len);
+    w.chain.fail = null;
+    try testing.expect((try w.due(t, DUE_AT)) == .stepped);
+    try testing.expectEqual(@as(usize, 1), (try stepRows(w.store(), a, t)).len);
+}
+
+test "a step's request from a step that fails: nothing of it is written — no marker, no opening, no launched; only the caller's own rows" {
+    const w = try askWorld();
+    defer w.deinit();
+    const a = w.a();
+    const before = try w.store().events(a, .{ .name = logm.THREAD_FACTS, .prefix = true });
+    const c = try w.arrive(try plain(a, "/ask-fail", try asking(a, &.{try payload(a, "/proven", "never")})));
+    try testing.expectEqualStrings("errored", c.state);
+    const after = try w.store().events(a, .{ .name = logm.THREAD_FACTS, .prefix = true });
+    const own = try logm.threadFactName(a, c.thread.?);
+    var new: usize = 0;
+    for (after) |r| {
+        const seen = for (before) |b| {
+            if (std.mem.eql(u8, b.name, r.name) and b.version.tick == r.version.tick and b.version.i == r.version.i) break true;
+        } else false;
+        if (seen) continue;
+        new += 1;
+        try testing.expectEqualStrings(own, r.name);
+    }
+    try testing.expect(new > 0);
+    for (try stepsOf(w.store(), a, c.thread.?)) |st| {
+        if (st.get("launched")) |l| try testing.expectEqual(@as(usize, 0), l.array.len);
+    }
+}
+
+test "a step's request whose stored form the row's type faults on while a block it links deeper is not held (a BUMP's sibling hash, held by no one): the type's fault, not the host's — the thread ends done 500 ERR_CHECK naming it, the caller wakes with it" {
+    const w = try askWorld();
+    defer w.deinit();
+    const a = w.a();
+    w.chain.sibling = [_]u8{0x5a} ** 32;
+    // A V1 BEEF (its BUMP of two transactions) handed on as a Subject envelope: no Subject BEEF over
+    // a V1 record (NotARecord), and the record links the sibling's hash, which no store holds.
+    const c = try w.arrive(try plain(a, "/asktyped-subject", try w.beef(0)));
+    try testing.expect(!(try w.store().has(&chainlib.store.hashCid(.tx, w.chain.sibling.?))));
+    const ans = try outcomeAnswer((try askOutcomes(a, c))[0]);
+    try testing.expectEqual(@as(i128, 500), ans.status);
+    try testing.expect(std.mem.indexOf(u8, ans.body, "ERR_CHECK") != null);
+    testing.expect(std.mem.indexOf(u8, ans.body, "NotARecord") != null) catch |e| {
+        std.debug.print("body: {s}\n", .{ans.body});
+        return e;
+    };
+}
