@@ -298,7 +298,7 @@ Its build files are in §13.
 
 A check is handed `sk.CheckInput`: the request's `method`, `path`, `query`, `headers`, `body` and
 `sender` (null when unsigned), and the `row`. For a delivered fact (§5) it gets `firing` and `sender`
-instead of the request's fields; for an event row, `firing`. It answers:
+instead of the request's fields. It answers:
 
 - `.{ .pass = value }`: the value (or null) is handed to the handler in `passed`, one entry per check in
   row order; or
@@ -650,33 +650,41 @@ instance's key: `check` is `"verified"`); what cannot be checked is recorded as 
 ## 10. The chain
 
 The chain is reached through the CHAIN APP (app name `chain`, repo skein-chain), installed before the
-apps that use it. It alone holds the kernel service `chain`. An app follows a transaction one of two
-ways:
+apps that use it. It alone holds the kernel service `chain`.
+
+The chain service has submit. That is the one and only call. When an app submits a BEEF and the chain
+passes it, the instance announces each transaction of the BEEF on its chain, with the raw transaction
+as the body: `chain/tx/<txid hex>` (display order) = the transaction. Every later update to that
+transaction flows back into the instance. From an instance's standpoint, that is all there is: there
+is no separate follow. An app submits a BEEF one of two ways, and the result is the same:
 
 - name the chain app's check `chain.beef` in a request row's `checks`. The row names the BEEF type
   (`"type"`: the CID of the SDK's `beef.wasm`, which the app carries in `types`): the body is mapped
   by it at entry, and the checks after it and the handler get `body` as the BEEF object
   (`sk.CheckInputOf(sk.Value)`, `sk.ArrivalOf(sk.Value)`; read it with `chain.record.Object.decode`).
   Its entry in `passed` is the chain's pass: `sk.Passed.of(req.passed[i])` gives `{txid}` (32 bytes,
-  internal order). A refusal from the chain is the request's refusal.
-- or, from a step, call the chain app's function `chain.follow` (the app's manifest `calls`:
-  `{"chain": ["follow"]}`) with `{beef: <the BEEF object>}`: `{pass: {txid}}` or `{refused}`. What the
-  chain would record lands with the step, or not at all.
+  internal order). A refusal from the chain is the request's refusal. The admitting step states the
+  transactions.
+- or, from a step, call the chain app's function `chain.beef` (the app's manifest `calls`:
+  `{"chain": ["beef"]}`) with `{body: <the BEEF object>}`: `{pass: {txid}}` or `{response}` (the
+  standard error). That step states the transactions; what the chain would record lands with it, or
+  not at all.
 <!-- kernel-zig/test/call/beefsdk (an SDK app on such a row); kernel-zig/test/call/txstatus;
 skein-sdk lib/thread.zig Passed.of, chain/src/record.zig Object -->
-- After a pass, the instance follows the transaction: the chain app states `chain/tx/<txid hex>`
-  (display order), the BEEF typed. The chain app restates it when a proof arrives (the BEEF with its
-  BUMP), when the chain no longer holds that proof on the active chain, or zeros when the transaction
-  is rejected; and states
-  `chain/spend/<txid hex>.<vout>` when a spend of an output is proven.
-  `sk.on("chain/tx/<txid hex>", "<class>")` starts a thread on each version.
+
+The updates, each stated by the chain app only when it changes: `chain/tx/<txid hex>` zeros when the
+transaction is rejected, the transaction again when a later proof shows that wrong;
+`chain/proof/<txid hex>` the BUMP when it is proven, zeros when its block is no longer on the active
+chain (the transaction stays); `chain/spend/<txid hex>.<vout>` when a spend of an output is proven.
+`sk.on("chain/tx/<txid hex>", "<class>")` (or `chain/proof/…`, `chain/spend/…`) starts a thread on
+each version. A BEEF of a held transaction is built when needed with the SDK's `chain.held.beefOf`
+(the transaction with its BUMP, or unproven with its parents back to proven ones); none is stored.
 
 To hand a BEEF a row of the BEEF type took on to a route of the same instance (§7), the request's body
 is a stored form, not the BEEF's bytes: `obj.subjectEnvelope(a, ids[0], txid)` (`chain.record`), the
 envelope `{form: "subject", beef: <the pointer record>, txid, subject}` over the same pointer record
 (`ids[0]`, handed with the object) about one transaction the BEEF carries. The route's type reads it
-back to that transaction's BEEF, so its checks (`chain.beef` among them) see one transaction. A step
-handed the BEEF later (a `facts` read of `chain/tx/<txid>`) has its `ids` the same way. Over a BEEF
+back to that transaction's BEEF, so its checks (`chain.beef` among them) see one transaction. Over a BEEF
 the type stored as V1, there is no Subject BEEF: the route's read back fails (`500 ERR_CHECK`).
 
 [CHAIN.md](CHAIN.md) has the details.

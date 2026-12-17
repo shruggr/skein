@@ -63,6 +63,16 @@ func (e *env) latestOf(h, name string) (store.FactAt, bool) {
 	return f, ok
 }
 
+// waitProof: h's chain app has stated tx's proof (chain/proof/<txid> a BUMP record): the chain-status
+// service's message for a transaction proven when it was recorded comes after the submit.
+func (e *env) waitProof(h string, tx *transaction.Transaction) {
+	e.t.Helper()
+	eventually(e.t, time.Minute, h+": chain/proof of "+hexID(tx), func() bool {
+		f, ok := e.latestOf(h, "chain/proof/"+hexID(tx))
+		return ok && !chain.IsZero(f.Record)
+	})
+}
+
 // demoState: ls_demo's word on an output of tm_demo (its fact overlay/demo/tm_demo/<txid>.<v10>).
 func (e *env) demoState(h string, tx *transaction.Transaction, vout uint32) any {
 	e.t.Helper()
@@ -125,6 +135,7 @@ func TestOverlayChainNews(t *testing.T) {
 			t.Fatalf("the STEAK: %v", s)
 		}
 		eventually(t, time.Minute, "tk posted", func() bool { return len(postsOf(a, tk)) > 0 })
+		e.waitProof("ov", f) // the lookup's BEEF: tk with its proven parent f
 		if e.lookupBump("ov", tk) {
 			t.Fatal("the lookup's BEEF carries a proof before the proof")
 		}

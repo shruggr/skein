@@ -500,8 +500,8 @@ func TestOverlaySubmitFromAStep(t *testing.T) {
 		}
 		v.sameOverlayFacts("ref", "ov")
 		for _, h := range []string{"ref", "ov"} {
-			if rec, ok := v.latestRecord(h, "chain/tx/"+tok.TxID().String()); !ok || rec["txid"] != tok.TxID().String() {
-				t.Fatalf("%s: chain/tx: %v", h, rec)
+			if !v.txHeld(h, *tok.TxID()) {
+				t.Fatalf("%s: chain/tx of the token is not the transaction", h)
 			}
 		}
 		if v.recorded() != 1 {
@@ -521,9 +521,9 @@ func TestOverlaySubmitFromAStep(t *testing.T) {
 			t.Fatalf("ov: %v, ref: %s / %s", got, r1, r2)
 		}
 		v.sameOverlayFacts("ref", "ov")
-		// The first transfer is followed by its own admission: the Subject envelope.
-		if rec, ok := v.latestRecord("ov", "chain/tx/"+tok2.TxID().String()); !ok || rec["form"] != "subject" || rec["txid"] != tok2.TxID().String() {
-			t.Fatalf("ov: chain/tx of the first transfer: %v", rec)
+		// Both transfers recorded (inside's own row recorded each raw transaction of the BEEF).
+		if !v.txHeld("ov", *tok2.TxID()) || !v.txHeld("ov", *sp2.TxID()) {
+			t.Fatal("ov: chain/tx of the transfers")
 		}
 		// Nothing taken: the overlay's check answers itself, as it does ref.
 		ptx := v.chain.Spend(f, 2, 900, nil)
@@ -539,7 +539,7 @@ func TestOverlaySubmitFromAStep(t *testing.T) {
 			t.Fatalf("a txid not carried: %s", r)
 		}
 		// The token's coin spent (coinsRemoved), as ref answers it; then an unproven rival spend of it:
-		// inside's own row takes it (chain.beef follows it there), and the overlay's check refuses the
+		// inside's own row takes it (chain.beef records it there), and the overlay's check refuses the
 		// step's request as it refuses ref's (409 ERR_SPENT, the same body): the request's thread ends
 		// with that answer; no overlay fact of the rival in ov.
 		sp := v.chain.Spend(tok, 0, 900, nil)
@@ -611,6 +611,7 @@ func TestOverlayGuestApp(t *testing.T) {
 		if _, ok := v.latestRecord("ov", "overlay/seen/tm_guest/"+tx.TxID().String()+".0000000000"); ok {
 			t.Fatal("guest's fact landed under the overlay's name")
 		}
+		v.waitProof("ov", *f.TxID()) // the lookup's BEEF: tx with its proven parent f
 		lr, err := v.do(context.Background(), "POST", "/@ov/overlay/lookup", []byte(`{"service":"ls_guest","query":{"topic":"tm_guest"}}`), map[string]string{"content-type": "application/json"})
 		if err != nil || lr.status != 200 || !has(lr.body, `"type":"output-list"`, `"outputIndex":0`) {
 			t.Fatalf("lookup %s %v", lr, err)
@@ -759,6 +760,8 @@ func TestOverlayOpNS(t *testing.T) {
 				t.Fatalf("%s landed under the overlay's name", w.name)
 			}
 		}
+		v.waitProof("opns", *g.TxID()) // the lookups' BEEFs: the mint with its proven parents
+		v.waitProof("opns", *f.TxID())
 		for _, q := range []struct{ query, want string }{
 			{`{"type":"name","name":"s"}`, `"outputIndex":2`},
 			{`{"type":"mine","name":"sx"}`, `"outputIndex":1,"context":[115]`},

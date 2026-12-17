@@ -8,28 +8,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
-	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
 // The chain slice through the embedded kernel (plan-chain-slice-answers.md boundary 1-4, 6-9).
-
-// sourcesOf: Peers.Source over se as the pool gives it — the chain area; no other name (no instance
-// reads another).
-func sourcesOf(se store.Engine) func(string) (store.View, error) {
-	return func(name string) (store.View, error) {
-		if name != store.ChainSource {
-			return nil, nil
-		}
-		return se.ChainView()
-	}
-}
 
 // lastStepKey: the key of a store's newest `kernel/step` fact (nil: none) — what a write that lands
 // moves on.
@@ -77,166 +64,17 @@ func at(n int64) time.Time { return time.Unix(1764547300+n, 0) }
 
 func post(path string, body []byte) map[string]any { return request("POST", path, body) }
 
-// THE PIN of the chain's facts layout (one writer, Go; one reader, the kernel): facts the Go chain
-// service wrote, read by the embedded kernel with source `chain` — every version of one fact in
-// order, its latest, a prefix — exactly as the service reads them back; a handle as source (an
-// instance's that is there, or none) a malformed query, as the kernel's parsing refuses one (no
-// instance reads another); every source id released when the call returns. Each read
-// is one call: a read row whose program (next.wasm `srcevents`) reads with the row's `frame`.
-// eventsWant: the kernel's refusal of a malformed `facts` query (kernel-zig/src/program.zig EVENTS_WANT).
-const eventsWant = `facts: want {name: <a name> | prefix: <a name prefix>, after?: {tick, i}, limit?: <n > 0>, latest?: bool, source?: "chain"} (with the source, after: <a version: bytes>)`
-
-func TestTheOneRead(t *testing.T) {
-	next := readFile(t, "kernel-zig/test/call/next.wasm")
-	eachEngine(t, func(t *testing.T, e *Engine) {
-		eachStore(t, func(t *testing.T, se store.Engine) {
-			ctx := context.Background()
-			svc := chainOn(t, e, se)
-			c := chaintest.New(t)
-			for i := 0; i < 3; i++ {
-				if _, err := svc.TakeHeaders(ctx, c.Height()+1, [][]byte{c.Empty()}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			reads := map[string]map[string]any{
-				"/all":    {"source": "chain", "name": chain.TipName},
-				"/latest": {"source": "chain", "name": chain.TipName, "latest": true},
-				"/heads":  {"source": "chain", "prefix": chain.HeightPrefix},
-				"/b":      {"source": "b", "prefix": "x/"},
-				"/nobody": {"source": "nobody", "name": "x"},
-			}
-			rows := []any{row}
-			for _, p := range []string{"/all", "/latest", "/heads", "/b", "/nobody"} {
-				rows = append(rows, map[string]any{"kind": "read", "path": p, "role": "anyone", "handler": "next.main.srcevents", "frame": reads[p]})
-			}
-			// /query: a read row with no frame: its query is the request body (dag-cbor), so it can
-			// carry what a row's JSON cannot — `after`, a version's bytes.
-			rows = append(rows, map[string]any{"kind": "read", "path": "/query", "role": "anyone", "handler": "next.main.srcevents"})
-			k := newKernel(t, e)
-			made(t, k, mustWriter(t, se, "a"), spec("a", rows, imagetest.Next(next)), quiet)
-			made(t, k, mustWriter(t, se, "b"), spec("b", []any{row}), quiet)
-			v := mustView(t, se, "a")
-			defer v.Close()
-			peers := Peers{Notify: quiet.Notify, Source: sourcesOf(se)}
-			// seen: the read row at path's answer, {rows} or {error}.
-			seenWith := func(path string, body []byte) map[string]any {
-				t.Helper()
-				r := pass(t, k, v, request("GET", path, body), at(0), peers)
-				if r.Response == nil || r.Response.Status != 200 {
-					t.Fatalf("%s: %+v", path, r)
-				}
-				if len(k.sources) != 0 {
-					t.Fatalf("%d sources kept past the call", len(k.sources))
-				}
-				m, err := dagcbor.Map(r.Response.Body)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return m
-			}
-			seen := func(path string) map[string]any { t.Helper(); return seenWith(path, nil) }
-			listWith := func(path string, body []byte) []any {
-				t.Helper()
-				m := seenWith(path, body)
-				l, ok := m["rows"].([]any)
-				if !ok {
-					t.Fatalf("%s: %v", path, m)
-				}
-				return l
-			}
-			list := func(path string) []any {
-				t.Helper()
-				m := seen(path)
-				l, ok := m["rows"].([]any)
-				if !ok {
-					t.Fatalf("%s: %v", path, m)
-				}
-				return l
-			}
-			// sameFact: a row is the fact version r (name, version bytes, CID).
-			sameFact := func(row any, r *chain.Record) map[string]any {
-				t.Helper()
-				m := asMap(t, row)
-				ver := make([]byte, 8)
-				for i := 0; i < 8; i++ {
-					ver[7-i] = byte(r.Version >> (8 * i))
-				}
-				if m["name"] != r.Name || !bytes.Equal(m["version"].([]byte), ver) || !asCID(t, m["cid"]).Equals(r.CID) {
-					t.Fatalf("%v, want %+v", m, r)
-				}
-				return m
-			}
-			// same: a dag-cbor fact (the tip): its record read as well.
-			same := func(row any, r *chain.Record) {
-				t.Helper()
-				rec := asMap(t, sameFact(row, r)["record"])
-				if rec["event"] != r.Name || rec["app"] != "chain" {
-					t.Fatalf("%v, want %+v", rec, r)
-				}
-			}
-			// The tip: block 0's (the chain's own, New), then one per header taken.
-			want, err := svc.Versions(chain.TipName)
-			if err != nil || len(want) != 4 {
-				t.Fatalf("%d %v", len(want), err)
-			}
-			all := list("/all")
-			if len(all) != 4 {
-				t.Fatalf("%v", all)
-			}
-			for i := range all {
-				same(all[i], want[i])
-			}
-			latest := list("/latest")
-			if len(latest) != 1 {
-				t.Fatalf("%v", latest)
-			}
-			same(latest[0], want[3])
-			// Every version after the first: the three after it, in order.
-			after := listWith("/query", dagcbor.MustEncode(map[string]any{"source": "chain", "name": chain.TipName, "after": asMap(t, all[0])["version"]}))
-			if len(after) != 3 {
-				t.Fatalf("after: %v", after)
-			}
-			for i := range after {
-				same(after[i], want[i+1])
-			}
-			// Block 0 (chain/header/height/0000000000) and the three after it, read as any header is:
-			// the fact names the header's block (bitcoin-block), no dag-cbor record.
-			heads := list("/heads")
-			if len(heads) != 4 {
-				t.Fatalf("%v", heads)
-			}
-			for i, h := range heads {
-				r, err := svc.Latest(chain.HeightName(uint32(i)))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !r.CID.Equals(chain.HeaderCID(hashAt(t, svc, uint32(i)))) {
-					t.Fatalf("height %d names %s", i, r.CID)
-				}
-				if m := sameFact(h, r); m["record"] != nil {
-					t.Fatalf("a header fact handed a record: %v", m)
-				}
-			}
-			// A handle is no source: b, an instance that is there, and nobody, alike — the query's shape.
-			for _, p := range []string{"/b", "/nobody"} {
-				if m := seen(p); m["error"] != eventsWant {
-					t.Fatalf("%s: %v, want the query's shape", p, m)
-				}
-			}
-		})
-	})
-}
-
 // The fixture app txstatus (kernel-zig/test/call/txstatus) over the chain app through the embedded
 // kernel: a submit's call runs the chain app's check chain.beef (the chain's one host function,
 // chain.check: the chain module run by the host); the half it kept rides its write (Entered.Half). A
 // second spend of an output another instance's unproven spend of it holds, its call made before that
 // spend was written: both written, no rerun (the chain refuses no unproven rival). Two calls made at
-// one tip reading different facts both write (design 2b-2). Following: the admitting step stated the
-// follow fact chain/tx/<txid> (the BEEF, typed: read back as the BEEF object); after a proof the
+// one tip reading different facts both write (design 2b-2). The admitting step recorded the
+// transaction, chain/tx/<txid> = its bitcoin-tx block (read back as its bytes); after a proof the
 // chain's proof message (POST /chain/proof/<txid>/<v>, the BUMP the chain holds, as the chain-status
-// service enters it) is checked by the chain app's check with the chain and its handler restates the
-// follow fact; txstatus's `on` records it; the same message again is its thread.
+// service enters it) is checked by the chain app's check with the chain and its handler states
+// chain/proof/<txid> (the BUMP), chain/root/<root> and chain/height/<n>, chain/tx unchanged (txstatus's
+// `on` hears nothing); the same message again is its thread.
 func TestSubmitAndFollow(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		eachStore(t, func(t *testing.T, se store.Engine) {
@@ -253,7 +91,7 @@ func TestSubmitAndFollow(t *testing.T) {
 			k := newKernel(t, e)
 			bootTxstatus(t, k, se, "ts")
 			bootTxstatus(t, k, se, "other")
-			peers := Peers{Notify: quiet.Notify, Source: sourcesOf(se), ChainCheck: func(v []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error) {
+			peers := Peers{Notify: quiet.Notify, ChainCheck: func(v []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error) {
 				return svc.Check(ctx, v, pending)
 			}}
 			ts, other := mustWriter(t, se, "ts"), mustWriter(t, se, "other")
@@ -350,11 +188,11 @@ func TestSubmitAndFollow(t *testing.T) {
 				}
 				return asMap(t, body)
 			}
-			// The follow fact: one statement, the BEEF typed (read back as the BEEF object).
+			// chain/tx/<d>: one statement, the transaction (read back as its bytes).
 			if fs, err := store.Under(mustView(t, se, "ts"), store.ChainTxPrefix+d.TxID().String()); err != nil || len(fs) != 1 {
 				t.Fatalf("%d %v", len(fs), err)
 			}
-			if got := read(7); got["submitted"] != true || got["followed"] != "beef" || got["heard"] != nil {
+			if got := read(7); got["submitted"] != true || got["followed"] != "tx" || got["heard"] != nil {
 				t.Fatalf("%v", got)
 			}
 			// Mined: the header, then the proof (its fact chain/proof/tx/<d> stated); the proof message
@@ -378,10 +216,15 @@ func TestSubmitAndFollow(t *testing.T) {
 				t.Fatalf("%+v %v", r, refusalOf(r.Response))
 			}
 			runDue(t, k, ts, peers, 0)
-			if fs, err := store.Under(mustView(t, se, "ts"), store.ChainTxPrefix+d.TxID().String()); err != nil || len(fs) != 2 {
-				t.Fatalf("the follow fact after the proof: %d %v", len(fs), err)
+			if fs, err := store.Under(mustView(t, se, "ts"), store.ChainTxPrefix+d.TxID().String()); err != nil || len(fs) != 1 {
+				t.Fatalf("chain/tx after the proof: %d %v", len(fs), err)
 			}
-			if got := read(11); got["followed"] != "beef" || got["heard"] != "beef" {
+			for _, name := range []string{"chain/proof/" + d.TxID().String(), "chain/root/", fmt.Sprintf("chain/height/%010d", c.Height())} {
+				if fs, err := store.Under(mustView(t, se, "ts"), name); err != nil || len(fs) != 1 {
+					t.Fatalf("%s after the proof: %d %v", name, len(fs), err)
+				}
+			}
+			if got := read(11); got["followed"] != "tx" || got["heard"] != nil {
 				t.Fatalf("%v", got)
 			}
 			// The same message again: its thread, nothing written.
@@ -390,14 +233,4 @@ func TestSubmitAndFollow(t *testing.T) {
 			}
 		})
 	})
-}
-
-// hashAt: the hash of our best chain's header at a height.
-func hashAt(t *testing.T, svc *chain.Service, height uint32) chainhash.Hash {
-	t.Helper()
-	b, err := svc.HeaderAt(height)
-	if err != nil || len(b) != 80 {
-		t.Fatalf("no header at %d: %v", height, err)
-	}
-	return chainhash.DoubleHashH(b)
 }

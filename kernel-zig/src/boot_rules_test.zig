@@ -349,11 +349,8 @@ test "boot: the manifest's refusals (R36-R58)" {
         .{ try manifestWith(a, ", \"roles\": {\"op\": 1}"), "roles.op: want text" },
         .{ try manifestWith(a, ", \"routes\": {}"), "routes: not a list" },
         .{ try manifestWith(a, ", \"routes\": [{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"handler\": \"x.a\", \"transport\": \"http\"}]"), "routes[0]: transport: gone" },
-        .{ try manifestWith(a, ", \"routes\": [{\"kind\": \"mail\", \"handler\": \"x.a\"}]"), "routes[0]: kind \"mail\": want request, read or event" },
-        .{ try manifestWith(a, ", \"routes\": [{\"kind\": \"event\", \"name\": \"y/e\", \"handler\": \"x.a\"}]"), "an app's event row takes a name under its own" },
-        .{ try manifestWith(a, ", \"routes\": [{\"kind\": \"event\", \"name\": \"x/\", \"handler\": \"x.a\"}]"), "an empty, \".\" or \"..\" segment" },
-        .{ try manifestWith(a, ", \"routes\": [{\"kind\": \"event\", \"name\": \"x/a b\", \"handler\": \"x.a\"}]"), "whitespace or a control character" },
-        .{ try manifestWith(a, ", \"routes\": [{\"kind\": \"event\", \"name\": \"x/a/../b\", \"handler\": \"x.a\"}]"), "an empty, \".\" or \"..\" segment" },
+        .{ try manifestWith(a, ", \"routes\": [{\"kind\": \"mail\", \"handler\": \"x.a\"}]"), "routes[0]: kind \"mail\": want request or read" },
+        .{ try manifestWith(a, ", \"routes\": [{\"kind\": \"event\", \"name\": \"x/e\", \"handler\": \"x.a\"}]"), "routes[0]: kind \"event\": want request or read" },
         .{ try manifestWith(a, ", \"routes\": [{\"kind\": \"request\", \"path\": \"/y/a\", \"role\": \"user\", \"handler\": \"x.a\"}]"), "an app's row takes a path under its own" },
         .{ try manifestWith(a, ", \"routes\": [{\"kind\": \"request\", \"path\": \"/xa\", \"role\": \"user\", \"handler\": \"x.a\"}]"), "an app's row takes a path under its own" },
         .{ try manifestWith(a, ", \"routes\": [{\"kind\": \"request\", \"path\": \"/x/a?b\", \"role\": \"user\", \"handler\": \"x.a\"}]"), "a backslash, NUL, space, query, fragment" },
@@ -390,10 +387,10 @@ test "boot: the manifest's refusals (R36-R58)" {
     _ = try ok(try bootOne(a, &mem, "{\"kind\": \"app\", \"name\": \"kernel\", \"version\": \"1.0.0\", \"programs\": {\"main\": \"bin/main.wasm\"}}", &bins));
     // Every problem is named at once (R57).
     try refused(try bootOne(a, &mem, "{\"kind\": \"lib\", \"name\": \"x\", \"version\": \"x\", \"programs\": {}}", &bins), "kind: want \"app\"\n  version: not semver");
-    // A good one with a declared role, an event row, a three-part handler, and a row carrying its
+    // A good one with a declared role, a second request row, a three-part handler, and a row carrying its
     // handler's settings (kept unchanged, in the genesis row and in the app record).
     const p = try ok(try bootOne(a, &mem, try manifestWith(a,
-        \\, "roles": {"op": "may"}, "routes": [{"kind": "request", "path": "/x", "role": "x.op", "handler": "x.main.a"}, {"kind": "event", "name": "x/e/f", "handler": "x.e"}, {"kind": "read", "path": "/x/", "prefix": true, "role": "anyone", "handler": "x.r", "limit": 5, "opts": {"deep": [1.5, null]}}]
+        \\, "roles": {"op": "may"}, "routes": [{"kind": "request", "path": "/x", "role": "x.op", "handler": "x.main.a"}, {"kind": "request", "path": "/x/e/f", "role": "x.op", "handler": "x.e"}, {"kind": "read", "path": "/x/", "prefix": true, "role": "anyone", "handler": "x.r", "limit": 5, "opts": {"deep": [1.5, null]}}]
     ), &bins));
     const rows = p.genesis.get("routes").?.array;
     const last = rows[rows.len - 1];

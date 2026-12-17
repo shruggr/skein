@@ -31,7 +31,6 @@ func (p *Pool) peers(ctx context.Context, handle string) kernel.Peers {
 			return p.cfg.Chain.Check(ctx, v, pending)
 		}
 	}
-	ps.Source = p.source
 	ps.Notify = func(op string, v []byte) {
 		switch op {
 		case "say":
@@ -96,7 +95,7 @@ func (p *Pool) codeOf(st store.Store) (store.Range, []byte, error) {
 	if len(kvs) == 0 {
 		return store.Range{}, nil, ErrNoKernel
 	}
-	r := store.Range{Own: true, Lo: lo, Hi: hi, Limit: 1, Reverse: true, Got: store.Found(kvs)}
+	r := store.Range{Lo: lo, Hi: hi, Limit: 1, Reverse: true, Got: store.Found(kvs)}
 	v, err := dagcbor.Decode(kvs[0].Value)
 	if err != nil {
 		return store.Range{}, nil, err

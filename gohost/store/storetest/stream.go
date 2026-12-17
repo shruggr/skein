@@ -73,7 +73,7 @@ func (t Tip) next(name string) []byte {
 // MoveTip: inside w's open batch, tip name moved to cid from `from` (as read; Tip{}: none yet).
 func MoveTip(w store.Writer, name string, cid []byte, from Tip) error {
 	lo, hi := tipRange(name)
-	r := store.Range{Own: true, Lo: lo, Hi: hi, Limit: 1, Reverse: true}
+	r := store.Range{Lo: lo, Hi: hi, Limit: 1, Reverse: true}
 	if from.Key != nil {
 		r.Got = [][]byte{append([]byte(nil), from.Key...)}
 	}

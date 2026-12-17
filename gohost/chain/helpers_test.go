@@ -495,6 +495,9 @@ func (e *env) broadcasts() []chainhash.Hash {
 		if err != nil {
 			e.t.Fatal(err)
 		}
+		if proven, err := e.s.Proven(*h); err != nil || proven {
+			continue // the broadcaster takes no transaction the chain holds proven (a BEEF's proven parent)
+		}
 		out = append(out, *h)
 	}
 	return out
@@ -798,12 +801,6 @@ func (e *env) checkArrival(h string, a arrival) checked {
 		ChainCheck: func(b []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error) {
 			return e.sw.Check(e.ctx, b, pending)
 		},
-		Source: func(name string) (store.View, error) {
-			if name != store.ChainSource {
-				return nil, nil // the chain area only: no instance reads another
-			}
-			return e.st.ChainView()
-		},
 		Notify: func(string, []byte) {},
 	})
 	if err != nil {
@@ -935,28 +932,19 @@ func handled(t testing.TB, r result, err error) (status int64, body map[string]a
 	return status, body
 }
 
-// versions: every version of instance h's fact name, oldest first, each its record decoded.
-func (e *env) versions(h, name string) []map[string]any {
+// versions: every version of instance h's fact name, oldest first: the ID each names.
+func (e *env) versions(h, name string) []cid.Cid {
 	e.t.Helper()
-	var out []map[string]any
+	var out []cid.Cid
 	if err := e.p.View(e.ctx, h, func(v store.View) error {
 		fs, err := store.Under(v, name)
 		if err != nil {
 			return err
 		}
 		for _, f := range fs {
-			if f.Name != name {
-				continue
+			if f.Name == name {
+				out = append(out, f.Record)
 			}
-			b, ok, err := v.Get(f.Record.Bytes())
-			if err != nil || !ok {
-				return fmt.Errorf("the record of %s: %v %v", name, ok, err)
-			}
-			m, err := dagcbor.Map(b)
-			if err != nil {
-				return err
-			}
-			out = append(out, m)
 		}
 		return nil
 	}); err != nil {
@@ -965,14 +953,14 @@ func (e *env) versions(h, name string) []map[string]any {
 	return out
 }
 
-// follows: every version of instance h's follow fact of tx (the chain app's chain/tx/<txid>), oldest
-// first, each its record decoded (a typed BEEF's: the BEEF type's envelope {form, beef, txid, …}).
-func (e *env) follows(h string, tx *transaction.Transaction) []map[string]any {
+// follows: every version of instance h's chain/tx/<txid> of tx (the transaction's block, or
+// zeros), oldest first.
+func (e *env) follows(h string, tx *transaction.Transaction) []cid.Cid {
 	e.t.Helper()
 	return e.versions(h, store.ChainTxPrefix+tx.TxID().String())
 }
 
-// followsIn: whether instance h's set holds a follow fact of tx, read on the store itself (not
+// followsIn: whether instance h's set holds chain/tx/<txid> of tx, read on the store itself (not
 // through the pool: a save hook may ask it).
 func (e *env) followsIn(h string, tx *transaction.Transaction) bool {
 	e.t.Helper()
@@ -988,25 +976,22 @@ func (e *env) followsIn(h string, tx *transaction.Transaction) bool {
 	return len(fs) > 0
 }
 
-// wantFollows: instance h follows tx: one statement of chain/tx/<txid>, a typed BEEF of tx (its
-// envelope names tx; the read row reads it back as the BEEF object).
-func (e *env) wantFollows(h string, tx *transaction.Transaction) map[string]any {
+// wantFollows: instance h holds tx: one statement of chain/tx/<txid>, the transaction's block (the
+// read row reads it back as "tx").
+func (e *env) wantFollows(h string, tx *transaction.Transaction) cid.Cid {
 	e.t.Helper()
 	fs := e.follows(h, tx)
-	if len(fs) != 1 || fs[0]["txid"] != tx.TxID().String() {
+	if len(fs) != 1 || !fs[0].Equals(chain.TxCID(*tx.TxID())) {
 		e.t.Fatalf("%s follows %s: %v", h, tx.TxID(), fs)
 	}
-	if _, ok := fs[0]["beef"].(cid.Cid); !ok {
-		e.t.Fatalf("%s follows %s: not a BEEF envelope %v", h, tx.TxID(), fs[0])
-	}
-	if w := e.followed(h, tx); w != "beef" {
-		e.t.Fatalf("%s follows %s: read as %q, want beef", h, tx.TxID(), w)
+	if w := e.followed(h, tx); w != "tx" {
+		e.t.Fatalf("%s follows %s: read as %q, want tx", h, tx.TxID(), w)
 	}
 	return fs[0]
 }
 
-// followed: what instance h's read row /txstatus/tx/<txid> answers its follow fact of tx is: "beef"
-// (a typed BEEF, hydrated), "zero", "other"; "" none (the row answers 404 when it holds nothing).
+// followed: what instance h's read row /txstatus/tx/<txid> answers its chain/tx of tx is: "tx" (the
+// transaction's block), "zero", "other"; "" none (the row answers 404 when it holds nothing).
 func (e *env) followed(h string, tx *transaction.Transaction) string {
 	e.t.Helper()
 	rec := map[string]any{"kind": "request", "payload": map[string]any{"method": "GET", "path": "/txstatus/tx/" + tx.TxID().String(), "query": "", "headers": map[string]any{}, "body": []byte{}}}

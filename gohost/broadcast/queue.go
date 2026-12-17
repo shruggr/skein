@@ -17,9 +17,11 @@ import (
 // unproven ancestor of it the chain holds, in memory and in the service's own list in host records
 // (tell.List: the txid; written before the save that told it is marked done, removed when it
 // settles). The service is a durable service of the host's tool (plan-host-events.md 5.5): told every
-// save of an instance's follow fact `chain/tx/<txid>` (store.ChainTxPrefix) whose value is not the
-// zero hash, it walks the transaction and its inputs' transactions the chain holds, parents first —
-// each one the chain holds no proof of gets a row (and a send); told every save of the chain's
+// save of an instance's `chain/tx/<txid>` (store.ChainTxPrefix) whose value is not the zero hash, and
+// every save of an instance's `chain/proof/<txid>` (ProofPrefix) whose value IS the zero hash (the
+// proof it held is no longer our best chain's: the transaction may need sending again), it walks the
+// transaction and its inputs' transactions the chain holds, parents first — each one the chain holds
+// no proof of gets a row (and a send); told every save of the chain's
 // `chain/proof/tx/<txid>` naming a BUMP record, the row is settled (taken) and its waits released; a
 // rejection settles its row when the `chain` instance's intake answers 200 (intake.go). A start reads
 // the list, then the tool tells the saves since the service's progress: no start reads every
@@ -30,11 +32,15 @@ import (
 // Name: the broadcaster's service name (its progress and list in the tool).
 const Name = "broadcast"
 
+// ProofPrefix: an instance's proof facts, `chain/proof/<txid hex>` (the chain app's: a BUMP record, or
+// zeros).
+const ProofPrefix = "chain/proof/"
+
 // Service: the broadcaster as the host's tool takes it (host.Config.Services): durable, every
-// instance's follow facts and the chain area's proof facts.
+// instance's chain/tx and chain/proof facts and the chain area's proof facts.
 func (s *Service) Service() tell.Service {
 	return tell.Service{Name: Name, Durable: true, Handle: s.told,
-		Patterns: []tell.Pattern{{Prefix: store.ChainTxPrefix}, {Chain: true, Prefix: chain.ProofTxPrefix}}}
+		Patterns: []tell.Pattern{{Prefix: store.ChainTxPrefix}, {Prefix: ProofPrefix}, {Chain: true, Prefix: chain.ProofTxPrefix}}}
 }
 
 // told: the tool's handler: before Start, w kept for Start; else every fact of w taken (take), then
@@ -67,18 +73,23 @@ func (s *Service) takeDone(w *tell.Work) {
 	}
 }
 
-// take: each fact of w in order: a follow fact not zero → the rows of its transaction and its
-// unproven ancestors (stored, then in memory); a proof fact naming a BUMP record → its row settled
-// (removed, its waits released).
+// take: each fact of w in order: an instance's chain/tx not zero, or its chain/proof zero → the rows
+// of its transaction and its unproven ancestors (stored, then in memory); the chain's proof fact
+// naming a BUMP record → its row settled (removed, its waits released).
 func (s *Service) take(w *tell.Work) error {
 	sent, settled := false, false
 	st := s.h.Store()
 	for _, f := range w.Facts {
-		prefix := store.ChainTxPrefix
-		if f.Chain {
-			prefix = chain.ProofTxPrefix
+		var t string
+		var ok, lost bool
+		switch {
+		case f.Chain:
+			t, ok = strings.CutPrefix(f.Name, chain.ProofTxPrefix)
+		case strings.HasPrefix(f.Name, ProofPrefix):
+			t, ok, lost = strings.TrimPrefix(f.Name, ProofPrefix), true, true
+		default:
+			t, ok = strings.CutPrefix(f.Name, store.ChainTxPrefix)
 		}
-		t, ok := strings.CutPrefix(f.Name, prefix)
 		if !ok || !validTxid(t) {
 			continue
 		}
@@ -86,7 +97,7 @@ func (s *Service) take(w *tell.Work) error {
 		if err != nil {
 			return err
 		}
-		if chain.IsZero(c) {
+		if chain.IsZero(c) != lost {
 			continue
 		}
 		if f.Chain {

@@ -39,27 +39,23 @@ fn hasJsSpace(s: []const u8) bool {
 // (dispatch.zig). (Ruling 2026-12-01, correcting Q8: the strict unknown-field
 // rule is for etc/apps.json and a manifest's top level only.)
 
-/// A row's key: (path, prefix) for request and read rows, the name for event rows (dispatch.zig,
-/// log.zig routeFactName). Read from a row the kernel's rule passed.
+/// A row's key: (path, prefix) (dispatch.zig, log.zig routeFactName). Read from a row the kernel's
+/// rule passed.
 pub const Key = struct {
-    event: bool,
     text: []const u8,
     prefix: bool,
     pub fn of(v: Value) Key {
-        const ev = eql(Value.str(v.get("kind")) orelse "", "event");
         const p = v.get("prefix");
         return .{
-            .event = ev,
-            .text = (if (ev) Value.str(v.get("name")) else Value.str(v.get("path"))) orelse "",
-            .prefix = !ev and p != null and p.? == .bool and p.?.bool,
+            .text = Value.str(v.get("path")) orelse "",
+            .prefix = p != null and p.? == .bool and p.?.bool,
         };
     }
     pub fn same(x: Key, y: Key) bool {
-        return x.event == y.event and x.prefix == y.prefix and eql(x.text, y.text);
+        return x.prefix == y.prefix and eql(x.text, y.text);
     }
-    /// "path <path>[ prefix]" or "event <name>".
+    /// "path <path>[ prefix]".
     pub fn show(k: Key, a: Allocator) ![]u8 {
-        if (k.event) return std.fmt.allocPrint(a, "event {s}", .{k.text});
         return std.fmt.allocPrint(a, "path {s}{s}", .{ k.text, if (k.prefix) " prefix" else "" });
     }
 };
@@ -337,22 +333,6 @@ pub fn shapeProblem(a: Allocator, shape: Value, at: []const u8) !?[]u8 {
     }
 }
 
-/// An event row's name under the app: `<app>` or `<app>/<rest>`,
-/// the rest's segments non-empty and not "." or ".." (J9: "<app>/" refused), no whitespace or
-/// control character.
-pub fn eventNameProblem(a: Allocator, app: []const u8, n: []const u8) !?[]u8 {
-    if (eql(n, app)) return null;
-    if (!std.mem.startsWith(u8, n, app) or n.len <= app.len or n[app.len] != '/')
-        return try std.fmt.allocPrint(a, "name {s}: an app's event row takes a name under its own ({s} or {s}/…)", .{ try q(a, n), app, app });
-    const rest = n[app.len + 1 ..];
-    for (rest) |c| if (c < 0x20 or c == 0x7f) return try std.fmt.allocPrint(a, "name {s}: whitespace or a control character", .{try q(a, n)});
-    if (hasJsSpace(rest)) return try std.fmt.allocPrint(a, "name {s}: whitespace or a control character", .{try q(a, n)});
-    var it = std.mem.splitScalar(u8, rest, '/');
-    while (it.next()) |s| if (s.len == 0 or eql(s, ".") or eql(s, ".."))
-        return try std.fmt.allocPrint(a, "name {s}: an empty, \".\" or \"..\" segment (no name outside {s}/)", .{ try q(a, n), app });
-    return null;
-}
-
 /// A request or read row's path under the app: `/<app>` or under
 /// `/<app>/`; after `/<app>` no backslash, NUL, `?`, `#`, whitespace, no %2e %2f %5c %00 (any
 /// case), no "." or ".." segment, no "//" (its plain form).
@@ -407,12 +387,9 @@ fn routeProblem(a: Allocator, app: []const u8, r: Value, programs: []const Progr
     if (r != .map) return try a.dupe(u8, "not a map");
     for (row_gone) |g| if (r.get(g[0]) != null) return try std.fmt.allocPrint(a, "{s}: {s}", .{ g[0], g[1] });
     const kind = Value.str(r.get("kind")) orelse "";
-    if (!eql(kind, "request") and !eql(kind, "read") and !eql(kind, "event"))
-        return try std.fmt.allocPrint(a, "kind {s}: want request, read or event", .{if (r.get("kind")) |k| (if (k == .string) try q(a, k.string) else "(not text)") else "(none)"});
-    if (eql(kind, "event")) {
-        const name = Value.str(r.get("name")) orelse return try std.fmt.allocPrint(a, "name: an app's event row takes a name under its own ({s} or {s}/…)", .{ app, app });
-        if (try eventNameProblem(a, app, name)) |p| return p;
-    } else {
+    if (!eql(kind, "request") and !eql(kind, "read"))
+        return try std.fmt.allocPrint(a, "kind {s}: want request or read", .{if (r.get("kind")) |k| (if (k == .string) try q(a, k.string) else "(not text)") else "(none)"});
+    {
         const path = Value.str(r.get("path")) orelse return try std.fmt.allocPrint(a, "path: an app's row takes a path under its own (/{s} or /{s}/…)", .{ app, app });
         if (try appPathProblem(a, app, path)) |p| return p;
         if (Value.str(r.get("role"))) |role| if (role.len > app.len and std.mem.startsWith(u8, role, app) and role[app.len] == '.' and !inList(declared, role[app.len + 1 ..]))

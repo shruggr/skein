@@ -51,17 +51,17 @@
 //                                  `events`): dag-cbor {name: <a name> | prefix: <a name prefix>,
 //                                  after?: {tick, i}, limit?, latest?: bool} →
 //                                  dag-cbor [{name, version: {tick, i}, record, id}] (`record`
-//                                  the content, `id` its ID; `record` null when the content is no
-//                                  dag-cbor record — a file tree: its ID only) newest last (by
+//                                  the content by its format, `id` its ID: contentOf — a dag-cbor
+//                                  record decoded, a `bitcoin-tx` or `bitcoin-block` block its
+//                                  bytes; null for a zero hash, a bitcoin block not held, or any
+//                                  other format — a file tree: its ID only) newest last (by
 //                                  the instance's step number `tick`, then `i`): the facts stated under
 //                                  that name (or every name the prefix starts), strictly after
 //                                  `after`, the last per name with `latest`, the first `limit`. A
 //                                  read: a pure function of the instance's facts up to this step, plus the facts
 //                                  this step stated so far — its in-VM callees' too — at the versions
 //                                  its step record will give them: exactly what the index answers once
-//                                  the step is written. With `source: "chain"` (a check's or a read's):
-//                                  the chain area's rows [{name, version, cid, record}] (`record`
-//                                  null alike)
+//                                  the step is written. Only this instance's facts: no source.
 //   read(path, len, out, cap) → n  (runtime stage B) a file's bytes by path: the first part names a
 //                                  head (the longest head name that is the path's first two
 //                                  segments, else its first), the rest a path in the head's tree (an
@@ -194,7 +194,7 @@ pub const Host = struct {
     request: *const fn (imp: *Imports, rec: []const u8) Err![]const u8,
 };
 
-pub const EVENTS_WANT = "facts: want {name: <a name> | prefix: <a name prefix>, after?: {tick, i}, limit?: <n > 0>, latest?: bool, source?: \"chain\"} (with the source, after: <a version: bytes>)";
+pub const EVENTS_WANT = "facts: want {name: <a name> | prefix: <a name prefix>, after?: {tick, i}, limit?: <n > 0>, latest?: bool}";
 
 pub const EventsQueryOf = union(enum) { ok: storem.EventsQuery, bad: []const u8 };
 
@@ -206,18 +206,10 @@ pub fn eventsQueryOf(a: std.mem.Allocator, bytes: []const u8) !EventsQueryOf {
     const prefix = Value.str(q.get("prefix"));
     if ((name == null) == (prefix == null)) return .{ .bad = EVENTS_WANT };
     var out = storem.EventsQuery{ .name = name orelse prefix.?, .prefix = prefix != null };
-    // The chain slice: `source` is the chain area, `chain`, and nothing else (no instance reads
-    // another: a handle is no source); its `after` is a version.
-    if (q.get("source")) |x| if (x != .null) {
-        const src = Value.str(x) orelse return .{ .bad = EVENTS_WANT };
-        if (!std.mem.eql(u8, src, storem.CHAIN_SOURCE)) return .{ .bad = EVENTS_WANT };
-        out.source = src;
-    };
-    if (out.source != null) if (q.get("after")) |x| if (x != .null) {
-        out.after_version = Value.bytesOf(x) orelse return .{ .bad = EVENTS_WANT };
-        if (out.after_version.?.len == 0) return .{ .bad = EVENTS_WANT };
-    };
-    if (out.source == null) if (q.get("after")) |x| if (x != .null) {
+    // Only this instance's facts: a query naming a source is no query (no instance reads another,
+    // and the chain area is no instance's state).
+    if (q.get("source")) |x| if (x != .null) return .{ .bad = EVENTS_WANT };
+    if (q.get("after")) |x| if (x != .null) {
         if (x != .map) return .{ .bad = EVENTS_WANT };
         const tick = Value.intOf(x.get("tick")) orelse return .{ .bad = EVENTS_WANT };
         const i = Value.intOf(x.get("i")) orelse return .{ .bad = EVENTS_WANT };
@@ -392,18 +384,20 @@ pub fn eventsValue(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery)
     return eventsValueWith(a, s, q, null);
 }
 
-/// The chain slice (the one read): the chain area's rows as dag-cbor [{name, version: bytes, cid,
-/// record}], in key order (name, then version); `record` null for a zero hash (X7) or a value that is
-/// not a dag-cbor record. error.UnknownSource: the host serves no chain.
-pub fn sourceValue(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery) !Value {
-    return sourceRowsValue(a, (try s.sourceEvents(a, q)) orelse return error.UnknownSource);
-}
-
-/// Whether a fact's content ID names one of our records (dag-cbor), by its codec. A content that is
-/// not (a file tree, git's own format: a head the kernel states, `kernel/head/<name>`) is handed by
-/// its ID with `record` null — as a firing of it is (scheduler.zig openingArrival).
-pub fn isRecordId(id: []const u8) bool {
-    return cidm.codecOf(id) == cidm.DAG_CBOR;
+/// THE CONTENT OF A FACT BY ITS FORMAT (the ID's codec, IPLD's): a ZERO HASH null (nothing is
+/// there); a `bitcoin-tx` block (a transaction, or a 64-byte merkle node) or a `bitcoin-block` block
+/// (an 80-byte header) its bytes, null when this instance does not hold it (a merkle root no proof
+/// here revealed); a dag-cbor record decoded; any other format null (a file tree, git's own format:
+/// a head the kernel states, `kernel/head/<name>`, handed by its ID only — as a firing of it is,
+/// scheduler.zig openingArrival). A dag-cbor or other block not held: error.NotFound. Only this
+/// instance's own blocks are read.
+pub fn contentOf(a: std.mem.Allocator, s: storem.Store, id: []const u8) !Value {
+    if (isZeroId(id)) return .null;
+    const codec = cidm.codecOf(id);
+    const b = try s.bytes(a, id);
+    if (codec == cidm.BITCOIN_TX or codec == cidm.BITCOIN_BLOCK) return if (b) |x| .{ .bytes = x } else .null;
+    const held = b orelse return error.NotFound;
+    return if (codec == cidm.DAG_CBOR) try cbor.decode(a, held) else .null;
 }
 
 /// A ZERO HASH (plan-ka-chain-rework X7): an ID whose multihash digest is all zero — "nothing is
@@ -414,34 +408,14 @@ pub fn isZeroId(id: []const u8) bool {
     return p.digest.len > 0 and std.mem.allEqual(u8, p.digest, 0);
 }
 
-/// The chain area's rows as that answer's value.
-pub fn sourceRowsValue(a: std.mem.Allocator, rows: []const storem.SourceRow) !Value {
-    const out = try a.alloc(Value, rows.len);
-    for (rows, out) |r, *o| {
-        var m = cbor.MapBuilder.init(a);
-        try m.put("name", cbor.string(r.name));
-        try m.put("version", .{ .bytes = r.version });
-        try m.put("cid", .{ .cid = r.cid });
-        try m.put("record", if (isRecordId(r.cid) and !isZeroId(r.cid)) (cbor.decode(a, r.record) catch return error.BadSource) else .null);
-        o.* = m.value();
-    }
-    return .{ .array = out };
-}
-
 pub fn eventsValueWith(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, pending: ?Pending) !Value {
-    if (q.source != null) return sourceValue(a, s, q);
     const rows = try eventsRows(a, s, q, pending);
     const out = try a.alloc(Value, rows.len);
     for (rows, out) |r, *o| {
         var m = cbor.MapBuilder.init(a);
         try m.put("name", cbor.string(r.name));
         try m.put("version", try storem.versionValue(a, r.version));
-        if (isZeroId(r.record)) {
-            try m.put("record", .null);
-        } else {
-            const b = (try s.bytes(a, r.record)) orelse return error.NotFound;
-            try m.put("record", if (isRecordId(r.record)) try cbor.decode(a, b) else .null);
-        }
+        try m.put("record", try contentOf(a, s, r.record));
         try m.put("id", .{ .cid = r.record });
         o.* = m.value();
     }

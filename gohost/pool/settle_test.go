@@ -348,7 +348,7 @@ func TestSettleStampedVersionNoted(t *testing.T) {
 			heldOn := func(c seen) [][]byte {
 				var got [][]byte
 				for _, r := range c.held {
-					if r.Own && r.Limit == 0 && bytes.HasPrefix(r.Lo, store.FactPrefix("next/ping", true)) {
+					if r.Limit == 0 && bytes.HasPrefix(r.Lo, store.FactPrefix("next/ping", true)) {
 						got = append(got, r.Got...)
 					}
 				}

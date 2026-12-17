@@ -22,8 +22,7 @@ delivery of a subscribed fact: from an instance the fact itself, body `{route, v
 passed in AS A REQUEST TO `route` (a request row): after bookkeeping that proves nothing (the route
 subscribed, 403; the version newer than the one it took, 409) it meets the door its row names — a
 fact that is a request record is handed to it for its sender (the default door: its signature part,
-admitted once), kept as delivered; anything else has no proven sender; the row's role; its checks;
-from the chain area `{route}` to an event row, the kernel reading the chain's fact), or an image `{image: <the boot input>}` — answers `{commit: {thread,
+admitted once), kept as delivered; anything else has no proven sender; the row's role; its checks), or an image `{image: <the boot input>}` — answers `{commit: {thread,
 batch?}}` (`batch`: the ONE step the call built; none: the thread followed, e.g. the same request's
 thread there already) or `{response: {status, type, headers, body}}` (a read row's answer, a
 refusal — its JSON body `{"status":"error","code","description"}` rendered by the kernel — a due
@@ -101,13 +100,14 @@ The chain module runs in the host, as its own wasm, and the host keeps the chain
 it would write, the versions it read) with the call and adds it to that call's write, only that one
 (a version it read that changed refuses the write). A PROGRAM asks with the import `submit`, from a
 step, a check and their in-VM callees, any number per step; a later submit is checked over the call's
-earlier halves. A check's `{beef}` pass makes the admitting step state the FOLLOW FACT
-`<app>/tx/<txid hex>` (display order) — the request's stored body, typed with the row's type — when
-the instance does not follow it yet: the chain app's check `chain.beef` states `chain/tx/<txid>`. A
-step's submit states nothing; the chain app's call function `chain.follow` states the same fact with
-`stateTyped`. The host brings the chain's news (a proof, a stale proof, a proven spend, a rejection)
-as requests to the chain app's rows (`/chain/proof/`, `/chain/stale/`, `/chain/spend/`,
-`/chain/rejected/`); the kernel holds no chain status of its own. A step that made chain calls and
+earlier halves. A passing `{beef}` submit RECORDS: for every raw transaction of the BEEF the kernel
+states `<app>/tx/<txid hex>` (display order) = the transaction's `bitcoin-tx` block, `<app>` the
+calling app, in the same write as the chain's half, only when it changes — from a check (the
+admitting step states it) and from a step (the step states it; the block taken from the BEEF object
+handed in, put when not held) alike: the chain app's `chain.beef` records `chain/tx/<txid>`. The
+host brings every later update (a proof, a header at a height the instance holds a proof at, a
+proven spend, a rejection) as requests to the chain app's rows (`/chain/proof/`, `/chain/header/`,
+`/chain/spend/`, `/chain/rejected/`); the kernel holds no chain status of its own. A step that made chain calls and
 ends failed has the host drop the half (`chain.drop`): a failed step lands nothing, in the chain
 neither. A read row gets the import's read-only error. A chain fault (no chain, the module failed) is
 the host's: the due call fails, nothing written, or the request is 500 ERR_CHECK.

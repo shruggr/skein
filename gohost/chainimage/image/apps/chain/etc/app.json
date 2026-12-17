@@ -5,26 +5,34 @@
   "programs": {
     "chain": "bin/chain.wasm"
   },
-  "types": ["beef", "bump", "header"],
-  "services": ["chain"],
+  "types": [
+    "beef",
+    "bump",
+    "header"
+  ],
+  "services": [
+    "chain"
+  ],
   "roles": {
     "status": "who hands this instance a rejection of a transaction: at a follower, the `chain` instance's key (its signed rejection statement, /chain/rejected/); in the `chain` instance, the broadcaster's key (its intake, /chain/reject)"
   },
   "calls": {
-    "signer": ["2/metanet handles envelope"]
+    "signer": [
+      "2/metanet handles envelope"
+    ]
   },
   "provides": [
     {
       "interface": "chain/1",
       "functions": {
-        "follow": {
+        "beef": {
           "writes": true,
           "args": {
-            "beef": "map"
+            "body": "map"
           },
           "answer": {
             "pass?": "map",
-            "refused?": "map"
+            "response?": "map"
           }
         }
       }
@@ -38,19 +46,23 @@
       "prefix": true,
       "role": "anyone",
       "door": "chain.noHeaders",
-      "type": "bafkreihxbsn64qvwrunfvzxp3f2vktiznsgour6iy5zbqn5nykgcs5syza",
-      "checks": ["chain.proof"],
+      "type": "bafkreiacrkbdjrn7tdon5iamr2emf5lo7kyw2ppxgo4upe4lcmfakoedym",
+      "checks": [
+        "chain.proof"
+      ],
       "handler": "chain.proven"
     },
     {
       "kind": "request",
-      "path": "/chain/stale/",
+      "path": "/chain/header/",
       "prefix": true,
       "role": "anyone",
       "door": "chain.noHeaders",
-      "type": "bafkreicaf2awoiy67gv23il2sa2lfgyofwkohtfi7hhwkeld5lnv7r7fq4",
-      "checks": ["chain.stale"],
-      "handler": "chain.unproven"
+      "type": "bafkreifz3doyivaf7zhyrccbtlwb5cmdtkgbv5ceienuv2hc5c6bgmvlcq",
+      "checks": [
+        "chain.header"
+      ],
+      "handler": "chain.headed"
     },
     {
       "kind": "request",
@@ -58,8 +70,10 @@
       "prefix": true,
       "role": "anyone",
       "door": "chain.noHeaders",
-      "type": "bafkreif5ijgiv4vkhr37pl6qx3e67vljxzwou5b3bfeatpsslrcrqapg4y",
-      "checks": ["chain.spend"],
+      "type": "bafkreiegzyenq2x2bfynvx3wg5xpnftxvebqkpshrc4pfzz4aaywqyr2ka",
+      "checks": [
+        "chain.spend"
+      ],
       "handler": "chain.spent"
     },
     {
@@ -70,5 +84,5 @@
       "handler": "chain.rejected"
     }
   ],
-  "description": "The chain app: installed in every instance that follows transactions, the only holder of the kernel service `chain`. What an instance follows is this app's: chain/tx/<txid> (a typed BEEF of the transaction, or the dag-cbor zero hash: rejected, or the proof its first statement carried is not on the active chain) and chain/spend/<txid>.<vout> (the bitcoin-tx CID of the proven transaction spending the output; its zero hash: that spender's proof is not on the active chain). The check chain.beef (another app's typed BEEF row names it) and the call function chain.follow ({beef: <a BEEF object>} from another app's step) are ONE piece that hands the BEEF to the chain: its pass {txid} or its refusal; the instance then follows the transaction (the admitting step states chain/tx/<txid>, the request's body typed BEEF; the call states it itself, the object's bytes typed BEEF, when not followed yet). The host's chain messages come to four prefix rows (a path's version part, /<v>, is not read): /chain/proof/<txid> (BUMP; chain.proof passes {txid, height} only for a proof the chain holds on our best chain; chain.proven states chain/tx/<txid> as the transaction's BEEF with that BUMP), /chain/stale/<txid> (header; chain.stale passes only our best chain's header, which only triggers the re-check; chain.unproven hands the chain the proof the instance holds — the BUMP of chain/tx/<txid>'s latest BEEF, and the spender's BUMP of each chain/spend/… this transaction spends — and, for each the chain refuses as not on the active chain, restates chain/tx/<txid> with zeros when its first statement carried a proof, else with the first statement, and zeroes that chain/spend/…; a proof still on the active chain: nothing), /chain/spend/<txid>.<vout> (BEEF; chain.spend hands the chain the subject's proof, refusing 422 a subject that does not spend that output; chain.spent states chain/spend/<txid>.<vout> when the instance follows the transaction), /chain/rejected/<txid> (role chain.status: the chain instance's signed rejection statement as is; chain.rejected zeroes chain/tx/<txid> unless it holds a BEEF carrying the transaction's BUMP). In the chain instance its image's row /chain/reject (role chain.status, the broadcaster) runs chain.reject: the rejection {txid, reason} made into one statement POST /chain/rejected/<txid>, signed through the signer app (the kernel's default door's signature part: [2, \"metanet handles envelope\"], a fresh key ID, counterparty anyone) and stated as chain/rejected/<txid>. The three host-message rows name this program's door chain.noHeaders (the SDK's no-headers door: a request the host produced, its headers dropped, no sender); /chain/rejected/ and /chain/reject name none (the default door proves the signer)."
+  "description": "The chain app: installed in every instance that follows transactions, the only holder of the kernel service `chain`. The chain service has submit, the one and only call: chain.beef hands a BEEF to the chain, as the check another app's typed BEEF row names and as the function another app's step calls ({body: <a BEEF object>}) alike; on its pass the instance announces each raw transaction of the BEEF on its chain, chain/tx/<txid> = the transaction (its bitcoin-tx block), in the same write, and every later update to that transaction flows back into the instance through this app's routes. A txid-only entry must name a transaction the instance holds (its chain/tx/<txid>, not zeros); any other is refused 409 ERR_HELD (UnknownTxidOnly) before the chain is asked. What this app states, each only when it changes: chain/tx/<txid> zeros (bitcoin-tx zero hash: rejected) or the transaction again (a later proof); chain/proof/<txid> = the BUMP (its record; the dag-cbor zero hash: its block left our best chain, still tracked); chain/root/<root> = each transaction proven under that merkle root; chain/height/<n> = the roots height n has had; chain/spend/<txid>.<vout> = the proven spender's bitcoin-tx ID (its zero hash: the spender's block left our best chain). The host's chain messages come to four prefix rows (a path's version part, /<v>, is not read): /chain/proof/<txid> (BUMP; chain.proof passes {txid, height} only for a proof the chain holds on our best chain; chain.proven states chain/proof, chain/tx again over zeros, chain/root and chain/height), /chain/header/<n> (header; chain.header passes only our best chain's header, {height}; chain.headed: at that height, chain/height/<n> = its root, the proofs under the height's other roots zeroed with the spends naming them, the proofs under its root stated again; the tip's header for a height our best chain no longer has: each proof under the height asked of the chain again, a refused one zeroed with its spends), /chain/spend/<txid>.<vout> (BEEF; chain.spend hands the chain the subject's proof, refusing 422 a subject that does not spend that output; chain.spent states chain/spend/<txid>.<vout>, chain/root and chain/height for the spender when the instance has the transaction), /chain/rejected/<txid> (role chain.status: the chain instance's signed rejection statement as is; chain.rejected zeroes chain/tx/<txid> unless it is zeros already or the instance holds its proof). In the chain instance its image's row /chain/reject (role chain.status, the broadcaster) runs chain.reject: the rejection {txid, reason} made into one statement POST /chain/rejected/<txid>, signed through the signer app (the kernel's default door's signature part: [2, \"metanet handles envelope\"], a fresh key ID, counterparty anyone) and stated as chain/rejected/<txid>. The three host-message rows name this program's door chain.noHeaders (the SDK's no-headers door: a request the host produced, its headers dropped, no sender); /chain/rejected/ and /chain/reject name none (the default door proves the signer)."
 }

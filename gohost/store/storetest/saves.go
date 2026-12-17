@@ -127,9 +127,9 @@ func wantHolders(t testing.TB, e store.Engine, name string, want ...string) {
 // reports: an OnSave function keeping every report, and checking at each call that the save's
 // number is still in flight (Low at or below it) and every fact it reports is readable.
 type reports struct {
-	t  testing.TB
-	e  store.Engine
-	mu sync.Mutex
+	t   testing.TB
+	e   store.Engine
+	mu  sync.Mutex
 	got []store.Save
 }
 
@@ -234,22 +234,21 @@ func runSaves(t *testing.T, eng Engine) {
 		wantRefused(t, e.ChainCommit(claim), fk("chain/k", "1"))
 		_, err = saveSet(t, w, "chain refused", claim, nil, fk("x/a", "2"))
 		wantRefused(t, err, fk("chain/k", "1"))
-		stale := readFact(t, e, store.ChainSource, "chain/f", 0, false)
+		flo, fhi := fact("x/b")
+		stale := own(t, e, "a", flo, fhi)
 		must(t, e.ChainCommit(store.ChainPart{Puts: chainPuts(fk("chain/f", "1"))})) // a chain save: number 3
+		_, err = saveSet(t, w, "b", store.ChainPart{}, nil, fk("x/b", "1"))          // number 4
+		must(t, err)
 		_, err = saveSet(t, w, "read refused", store.ChainPart{}, []store.Range{stale}, fk("x/a", "2"))
-		wantReadRefused(t, err, store.ChainSource)
-		across := read(t, e, store.ChainSource, "v", "w", 0, false)
-		if _, err := saveSet(t, w, "not one fact", store.ChainPart{}, []store.Range{across}, fk("x/a", "2")); !errors.Is(err, store.ErrNotOneFact) {
-			t.Fatalf("a held read across facts: %v", err)
-		}
+		wantOwnRefused(t, err)
 		_, err = saveSet(t, w, "no fact", store.ChainPart{}, nil, "tnot a fact") // written, no number
 		must(t, err)
 		_, err = saveSet(t, w, "two", store.ChainPart{}, nil, fk("x/a", "2"))
 		must(t, err)
-		want := []string{`1 x a x/a "1"`, `2 c chain chain/k "1"`, `3 c chain chain/f "1"`, `4 x a x/a "2"`}
+		want := []string{`1 x a x/a "1"`, `2 c chain chain/k "1"`, `3 c chain chain/f "1"`, `4 x a x/b "1"`, `5 x a x/a "2"`}
 		wantLines(t, "the index", indexed(t, e, 1), want...)
 		wantLines(t, "the reports", r.lines(), want...)
-		wantLow(t, e, 5)
+		wantLow(t, e, 6)
 	})
 
 	t.Run("saves: inside one batch a fact put twice is one entry at its first place", func(t *testing.T) {

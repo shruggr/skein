@@ -9,7 +9,7 @@
 //                   routes and grants. No bypass: root passes only a row that names root.
 //   <app>.<role>    the keys holding it (the app record's `roles` map only declares the names)
 //
-// An event row names none (an event has no principal). Stage S4: a grant is a fact a kernel step
+// Stage S4: a grant is a fact a kernel step
 // states (log.zig GRANT_FACTS), one name per grant, its content {held: bool}:
 //
 //   kernel/grant/<role>/<key, hex>    the key holds the role

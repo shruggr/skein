@@ -18,7 +18,7 @@
 //                                                                is one block; heads, grants, routes,
 //                                                                subscriptions are facts like any:
 //                                                                no other map)
-//   m meta      "format"                   → 38                  (this index's format, FORMAT)
+//   m meta      "format"                   → 39                  (this index's format, FORMAT)
 //
 // Every map is a function of the steps: two stores that settled the same steps hold the same keys.
 //
@@ -60,12 +60,6 @@ pub const Backend = struct {
         /// hi null: no upper bound.
         keyRange: *const fn (ctx: *anyopaque, a: std.mem.Allocator, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool) anyerror![]KV,
         keyPut: *const fn (ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void,
-
-        /// The chain slice: a read-only backend over the chain area (`chain`; no instance reads another) — read with
-        /// get/has/keyGet/keyRange; null: no such source. Its keys are an index's (the events map,
-        /// `v ‖ name ‖ 0 ‖ version` → the record's CID as dag-cbor); its blocks hold the records.
-        /// A backend with no other source (a source's own) answers null.
-        source: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?Backend,
     };
 };
 
@@ -119,7 +113,7 @@ pub const Map = enum(u8) {
 /// principal; the default door's signature part {sender, protocol, keyID, counterparty, signature}
 /// and its once-only key replace the `signed` scheme's). A store in any other format is refused
 /// (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
-pub const FORMAT: i64 = 38;
+pub const FORMAT: i64 = 39;
 
 /// Why a store in another format than FORMAT is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written in an older format: refused — this kernel reads only the format it writes and does not migrate an older one";
@@ -314,55 +308,6 @@ pub const Index = struct {
             .version = r.version,
             .record = try a.dupe(u8, r.record),
         };
-        return out;
-    }
-
-    /// The chain slice (the one read): the event index read of the chain area's backend `b`, over its
-    /// committed keys (no overlay: nothing of this write is the chain's). A key is `v ‖ name ‖ 0 ‖
-    /// version`, the version any length ≥ 1 (I-2: opaque; this reads no tick in it). One name and
-    /// `after_version`: from the least key above it; `latest`: one backward step; `limit`: the page.
-    /// In key order (name, then version); the record read through the source by its CID.
-    pub fn sourceRead(a: std.mem.Allocator, b: Backend, q: storem.EventsQuery) ![]storem.SourceRow {
-        const tag = [_]u8{Map.events.tag()};
-        const prefix = if (q.prefix) try cat(a, .{ &tag, q.name }) else try cat(a, .{ &tag, q.name, &[_]u8{0} });
-        const after = q.after_version;
-        const lo = if (!q.prefix and after != null) try cat(a, .{ prefix, after.?, &[_]u8{0} }) else prefix;
-        const hi = try successor(a, prefix);
-        const kvs = if (!q.prefix and q.latest)
-            try b.vt.keyRange(b.ctx, a, lo, hi, 1, true)
-        else if (!q.prefix and q.limit != null)
-            try b.vt.keyRange(b.ctx, a, lo, hi, q.limit.?, false)
-        else
-            try b.vt.keyRange(b.ctx, a, lo, hi, 0, false);
-        const Raw = struct { name: []const u8, version: []const u8, value: []const u8 };
-        var rows = std.array_list.Managed(Raw).init(a);
-        for (kvs) |kv| {
-            if (kv.key.len < 1 or kv.key[0] != tag[0]) return error.BadSource;
-            const key = kv.key[1..];
-            const z = std.mem.indexOfScalar(u8, key, 0) orelse return error.BadSource;
-            const r = Raw{ .name = key[0..z], .version = key[z + 1 ..], .value = kv.value };
-            if (r.version.len == 0) return error.BadSource;
-            if (after) |x| if (std.mem.order(u8, r.version, x) != .gt) continue;
-            if (q.latest and rows.items.len > 0 and std.mem.eql(u8, rows.items[rows.items.len - 1].name, r.name)) {
-                rows.items[rows.items.len - 1] = r;
-                continue;
-            }
-            try rows.append(r);
-        }
-        const n = if (q.limit) |l| @min(l, rows.items.len) else rows.items.len;
-        const out = try a.alloc(storem.SourceRow, n);
-        for (rows.items[0..n], out) |r, *o| {
-            const c = Value.cidOf(cbor.decode(a, r.value) catch return error.BadSource) orelse return error.BadSource;
-            // A ZERO HASH (X7: "nothing is there") has no block behind it: no record bytes.
-            const p = cidm.parts(c) catch return error.BadSource;
-            const zero = p.digest.len > 0 and std.mem.allEqual(u8, p.digest, 0);
-            o.* = .{
-                .name = try a.dupe(u8, r.name),
-                .version = try a.dupe(u8, r.version),
-                .cid = try a.dupe(u8, c),
-                .record = if (zero) try a.alloc(u8, 0) else (try b.vt.get(b.ctx, a, c)) orelse return error.SourceRecordMissing,
-            };
-        }
         return out;
     }
 

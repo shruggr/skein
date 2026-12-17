@@ -46,9 +46,9 @@ func refusedCode(m map[string]any) string {
 
 // 8.6 test 1: a handler's submit and a route's kernel.beef hand the chain the same BEEF and get the
 // same half. Two hosts over fresh stores of the same chain: one admits A through the kernel.beef
-// row (chain.beef), the other through /txstatus/make, whose handler calls chain.follow. The chain areas
-// after are the same, and so is the follow fact: one statement of chain/tx/<txid>, the same typed BEEF
-// (the admitting step states the request's body; the call states the object's bytes). At the chain
+// row (chain.beef), the other through /txstatus/make, whose handler calls chain.beef from its step. The
+// chain areas after are the same, and so is chain/tx/<txid>: one statement, the transaction's block
+// (the admitting step records it; the step records it alike). At the chain
 // package: the service's Check with nothing pending and the view pass frame's half for the same BEEF
 // are the same part.
 func TestSubmitSameHalfAsRoute(t *testing.T) {

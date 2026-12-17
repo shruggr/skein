@@ -705,6 +705,10 @@ func TestGuardNoCheckAgain(t *testing.T) {
 			var cc *countingChain
 			svc, p, _, ch, fund := chainEnv(t, e, s, 2, func(svc *chain.Service) Chain { cc = &countingChain{Chain: svc}; return cc }, Config{})
 			bootTxstatus(t, p, s, "ts")
+			// The funding transaction recorded first (both BEEFs carry it): the two calls then read
+			// different facts.
+			recorded(t, p, "ts", fund)
+			cc.asked.Store(0)
 			a, b := ch.Spend(fund, 0, 900, nil), ch.Spend(fund, 1, 900, nil)
 			xa, xb := request("/txstatus/submit", chaintest.BEEF(t, a)), request("/txstatus/submit", chaintest.BEEF(t, b))
 			below(t, p, "ts", func(wb *Writer) {

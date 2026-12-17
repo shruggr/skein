@@ -386,7 +386,7 @@ func TestCommitIsOneWrite(t *testing.T) {
 		if e.logLen("a") != n || e.chainKeys() != keys || e.followsIn("a", s) || e.holds(s) {
 			t.Fatal("a commit whose save failed wrote something")
 		}
-		sameIDs(t, "told", e.broadcasts(), f) // f's, from its own commit: nothing of s
+		sameIDs(t, "told", e.broadcasts()) // nothing of s (f is proven: not the broadcaster's)
 		logOf := func() []byte {
 			v, err := e.base.View("a")
 			if err != nil {
@@ -422,9 +422,9 @@ func TestCommitIsOneWrite(t *testing.T) {
 
 var errDisk = errors.New("disk on fire")
 
-// G6: the module's reads add no store.Range to a commit's conditions (they are not the view pass's reads
-// of other sources): a view pass of a submit notes no chain read, and chain facts written between its
-// view pass and its job's write — another transaction's commit, a new block, a fact of its own — refuse
+// G6: the module's reads add no store.Range to a commit's conditions (a Range is a read of the
+// instance's own keys; the chain area is read by no instance): chain facts written between a
+// submit's view pass and its job's write — another transaction's commit, a new block, a fact of its own — refuse
 // nothing: it is committed first time.
 func TestModuleReadsAreNotChainRanges(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
@@ -432,11 +432,6 @@ func TestModuleReadsAreNotChainRanges(t *testing.T) {
 		e.mustCommit("a", beefOf(t, f), f)
 		a, b := e.c.Spend(f, 0, 900, nil), e.c.Spend(f, 1, 900, nil)
 		x := e.check("a", beefOf(t, a))
-		for _, r := range x.e.Reads {
-			if r.Source == store.ChainSource {
-				t.Fatalf("a view pass noted a chain read: %+v", r)
-			}
-		}
 		e.mustCommit("b", beefOf(t, b), b)
 		e.headers(e.c.Height()+1, e.c.Empty())
 		rec := dagcbor.MustEncode(map[string]any{"kind": "event", "event": "chain/test/x", "app": "chain"})
@@ -737,7 +732,7 @@ func TestPartBeforeHeaderNeverLeavesProvenPending(t *testing.T) {
 					}
 				}
 				k := e.c.Spend(g, 0, 800, nil)
-				x := e.check("b", txidOnly(t, k, g))
+				x := e.check("a", txidOnly(t, k, g)) // a holds g: it may name it by txid alone
 				if proofFirst {
 					offer()
 					for _, tx := range []*transaction.Transaction{s, g} {
@@ -747,12 +742,12 @@ func TestPartBeforeHeaderNeverLeavesProvenPending(t *testing.T) {
 						e.wantUnproven(tx)
 					}
 				}
-				e.st.saveOnce("b", func() {
+				e.st.saveOnce("a", func() {
 					if _, err := e.s.TakeHeaders(e.ctx, base+1, [][]byte{raw}); err != nil {
 						t.Error(err)
 					}
 				})
-				r, err := e.commitOf("b", x)
+				r, err := e.commitOf("a", x)
 				e.st.setSave(nil)
 				if err != nil {
 					t.Fatal(err)
@@ -1081,15 +1076,15 @@ func TestShorterBranchDropsHeadersAboveItsTip(t *testing.T) {
 		r, err = e.commit("b", beefOf(t, k))
 		wantRefusal(t, r, err, "ERR_BEEF")
 		k.MerklePath = nil
-		e.mustCommit("b", txidOnly(t, k, f), k)
+		e.mustCommit("a", txidOnly(t, k, f), k) // a holds f: it may name it by txid alone
 		e.wantUnproven(k)
-		e.wantFollows("b", k)
+		e.wantFollows("a", k)
 	})
 }
 
 // Only a successful save is reported (the store's report: what the broadcaster and the followers are
-// told): a failed save of a transaction reports nothing of it (no follow fact, no proof of its
-// parent); the same transaction saved reports its follow fact.
+// told): a failed save of a transaction reports nothing of it (no chain/tx, no proof of its parent);
+// the same transaction saved reports its chain/tx.
 func TestReportedOnlyAfterSave(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(2)

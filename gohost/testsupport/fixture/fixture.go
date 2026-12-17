@@ -26,7 +26,8 @@ func Root() string {
 }
 
 // Txstatus: the fixture app's folder. Its rows name the chain app's check chain.beef and its
-// handlers call chain.follow: an image installs the chain app (Chain) before it.
+// handlers call the same function from their steps: an image installs the chain app (Chain) before
+// it.
 func Txstatus() string { return filepath.Join(Root(), "kernel-zig", "test", "call", "txstatus") }
 
 // Inside: the fixture app inside's folder (kernel-zig/test/call/inside): a row of the BEEF type naming

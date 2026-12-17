@@ -36,7 +36,20 @@ A new design in place of the released line; it does not read the released stores
   the request's body and names the type in the door; the checks, the handler and an app reading the
   step are handed the type's object and its `ids`. `stateTyped` states a typed fact the same way. A
   type's refusal is answered as given. The SDK has the `types` module and the BRC-33 type.
-- Store format 38. A home made at an earlier format is not read; it is made again.
+- Store format 39. A home made at an earlier format is not read; it is made again.
+- The chain facts. The chain service has submit, the one and only call: a passing submit of a BEEF
+  states `<app>/tx/<txid>` = the transaction's `bitcoin-tx` block for every raw transaction of the
+  BEEF, from a check (by the admitting step) and from a step (by the step itself) alike, in the same
+  write as the chain's part, only when it changes. The chain app owns `chain/tx/<txid>`,
+  `chain/proof/<txid>` (the BUMP), `chain/root/<root>`, `chain/height/<n>` and
+  `chain/spend/<txid>.<vout>`; its call function `chain.follow` is gone (a step calls `chain.beef`,
+  the same function a row's check names). The host hands a header to `/chain/header/<n>` (in place
+  of `/chain/stale/`). The BUMP type hands its root's ID, the header type stores the header as a
+  `bitcoin-block` block and hands its root's ID, the BEEF type hands each BUMP's root after the
+  transactions. A fact read hands its content by format: a transaction's or a header's bytes, a
+  dag-cbor value, null for a zero hash or a block not held. Gone: `event` rows, `facts` with a
+  `source` (the chain area is read by no instance), the chain-area subscription (`sk.subscribe` to
+  the chain, the host's ping).
 - A step's request. A step, or an in-VM call it makes, may make a request to a route of
   its own instance (the import `request`, the SDK's `s.request` with `sk.Outgoing`): the request as
   stored, every link in it an ID handed to the step. It is its own thread, opened as a launch is (a

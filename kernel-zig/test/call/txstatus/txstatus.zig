@@ -1,19 +1,18 @@
 //! The chain slice's fixture app `txstatus` (wasm32-wasi; build.sh builds it into bin/txstatus.wasm,
 //! committed; README.md says how a host boots it). The smallest app that proves the chain stage over
 //! the chain app (app `chain`, installed first): a submit whose row names the chain app's check
-//! `chain.beef` (the host's chain validates the BEEF; the instance follows the transaction from then
-//! on, the chain app's fact `chain/tx/<txid hex>`, a typed BEEF), a subscription (`on`) to that follow
-//! fact, the step that records each restatement of it, and a read of what it recorded. And, for a read
-//! of the chain area as a condition of the commit: a route whose check reads a chain fact's latest
-//! version through the one read with a source (peek; no instance reads another: the source is
-//! `chain`), recorded and read back; and a route that states a fact of the instance's own (say).
-//! Written against the raw `skein` imports and the SDK's dag-cbor codec, as test/call/next.zig, and
-//! the SDK's chain package for the BEEF's one shape (`chain.record.Object`).
+//! `chain.beef` (the host's chain validates the BEEF; the admitting step records its transactions,
+//! the chain app's facts `chain/tx/<txid hex>` = each transaction's `bitcoin-tx` block), a
+//! subscription (`on`) to that fact, the step that records each restatement of it, and a read of
+//! what it recorded; and a route that states a fact of the instance's own (say). Written against the
+//! raw `skein` imports and the SDK's dag-cbor codec, as test/call/next.zig, and the SDK's chain
+//! package for the BEEF's one shape (`chain.record.Object`).
 //!
 //! The submit row names the BEEF type (bin/beef.wasm, `type`): its checks and handler are handed the
 //! BEEF object. A handler that has a BEEF's wire bytes makes the object (`chain.record.Object.fromWire`)
-//! and hands it to the chain app's call function `chain.follow` ({beef: <the object>}: the chain's
-//! pass {txid} or its refusal; on a pass the call states the follow fact) (make, make2, makefail).
+//! and calls the same chain app function from its step, `chain.beef` ({body: <the object>}: the
+//! chain's pass {pass: {txid}} or its refusal {response: <the standard error>}); on a pass the step
+//! records the BEEF's transactions, as the admitting step does for the check (make, make2, makefail).
 //! Bytes the BEEF type refuses are answered with its refusal, nothing called.
 //!
 //! As a call (input kind "call"), by `fn`:
@@ -24,50 +23,38 @@
 //!              type: "application/json", headers: {}, body: {"status":"error","code","description"}}}
 //!              (reject; the SDK's .refuse)
 //!   read       the read row /txstatus/tx/<txid hex>: {status: 200, body: dag-cbor {txid, submitted:
-//!              bool, followed: <text | null>, heard: <text | null>}} from this instance's own facts
-//!              (latest): txstatus/tx/<txid> (submitted), the follow fact chain/tx/<txid> (followed:
-//!              "beef" — `facts` handed its record as the BEEF object, a typed statement — "zero" —
-//!              no record — or "other") and txstatus/status/<txid> (what its `on` class heard last);
-//!              404 when it holds none
-//!   peeks      the peek row's check: the body dag-cbor {source, name}; `facts` {source, name,
-//!              latest: true} (the one read with a source); the newest row {name, version, cid,
-//!              record}, with the source, handed on to the handler: {pass: {source, name, version,
-//!              cid, record}}; no row: {refuse: {status: 404, code: "ERR_NO_FACT", reason}}; the read
-//!              failed (a source other than `chain`, …): {refuse: {status: 404, code: "ERR_NO_SOURCE", reason: <the
-//!              import's error>}}; a body not {source, name}: {refuse: {status: 400, code:
-//!              "ERR_PEEK_BODY", reason}}
-//!   peekedRead the read row /txstatus/peeked/<source>/<name>: {status: 200, body: dag-cbor {source,
-//!              name, version, cid, record}} from this instance's latest fact txstatus/peeked/<source>/
-//!              <name>; 404 {error} when it holds none
+//!              bool, followed: <text | null>, proof: <text | null>, heard: <text | null>}} from this
+//!              instance's own facts (latest): txstatus/tx/<txid> (submitted), chain/tx/<txid>
+//!              (followed: "tx" — `facts` handed its record as the transaction's bytes — "zero" — no
+//!              record — or "other"), chain/proof/<txid> (proof: "bump" — a BUMP record — "zero" or
+//!              "other") and txstatus/status/<txid> (what its `on` class heard last); 404 when it holds
+//!              none
 //! As a step (input kind "step": {class, method, arrival, …}; output {fields, next: {done}}), by
 //! `class` (each has one method, `start`):
 //!   submitted  the submit row's handler: its request's body is the BEEF object (the BEEF type's
 //!              hydrate), and chain.beef's `passed` entry the chain's pass {txid: bytes(32), internal
 //!              order}; states the fact txstatus/tx/<txid hex> {submitted: true}, subscribes its
-//!              class `status` to the follow fact — on("chain/tx/<txid hex>", "status") — and answers
+//!              class `status` to the chain fact — on("chain/tx/<txid hex>", "status") — and answers
 //!              {status: 200, body: dag-cbor {txid: <hex>, sha256: <of the wire bytes the object
 //!              gives back>}}
-//!   status     each new version of the follow fact (a firing {name, record, id}: the record the
-//!              BEEF object — a typed BEEF statement hydrated — or null, zeros); states the fact
-//!              txstatus/status/<txid hex> {status: "beef" | "zero" | "other", fact: <the firing's id>}
+//!   status     each new version of chain/tx/<txid> (a firing {name, record, id}: the record the
+//!              transaction's bytes, or null, zeros); states the fact txstatus/status/<txid hex>
+//!              {status: "tx" | "zero" | "other", fact: <the firing's id>}
 //!   say        the say row's handler: the body dag-cbor {name, value}; `name` under txstatus/ (else
 //!              {status: 400, body: {error}}, nothing stated); states the fact <name> {value}, answers
 //!              {status: 200, body: dag-cbor {fact: <name>}}
-//!   make       the make row's handler: the request's body is the BEEF's bytes; calls chain.follow
-//!              with the object they make. A pass: the call followed the transaction (it stated
-//!              chain/tx/<txid hex>); the step states txstatus/tx/<txid hex> {made: true}, subscribes
-//!              its class `status` to the follow fact and answers {status: 200, body: dag-cbor {txid:
-//!              <hex>}}. The chain's refusal: answers {status: <its status>, body: dag-cbor {code,
-//!              reason}}, nothing stated by this step (the type's refusal of the bytes the same)
-//!   make2      the make2 row's handler: the body dag-cbor {beefs: [bytes]}; calls chain.follow with
+//!   make       the make row's handler: the request's body is the BEEF's bytes; calls chain.beef
+//!              with the object they make. A pass: this step recorded the BEEF's transactions
+//!              (chain/tx/<txid hex>); the step states txstatus/tx/<txid hex> {made: true}, subscribes
+//!              its class `status` to chain/tx/<txid hex> and answers {status: 200, body: dag-cbor
+//!              {txid: <hex>}}. The chain's refusal: answers {status: <its status>, body: dag-cbor
+//!              {code, reason}}, nothing stated by this step (the type's refusal of the bytes the same)
+//!   make2      the make2 row's handler: the body dag-cbor {beefs: [bytes]}; calls chain.beef with
 //!              the object each makes, in order, a later one checked over the earlier ones' (one
 //!              step, one write: all of them land or none does); answers {status: 200, body: dag-cbor
 //!              {answers: [{txid: <hex>} | {refused: {status, code, reason}}]}}
-//!   makefail   the makefail row's handler: calls chain.follow with the object the body (the BEEF's
+//!   makefail   the makefail row's handler: calls chain.beef with the object the body (the BEEF's
 //!              bytes) makes, then fails (exit 1): the failed step lands nothing, in the chain neither
-//!   peeked     the peek row's handler: what its check handed on (the request's passed[0]) {source,
-//!              name, version, cid, record}; states the fact txstatus/peeked/<source>/<name> {source, name,
-//!              version, cid, record}, answers {status: 200, body: dag-cbor {fact, version}}
 const std = @import("std");
 const cbor = @import("cbor");
 const chain = @import("chain");
@@ -106,11 +93,6 @@ fn result(a: std.mem.Allocator, n0: i32, what: []const u8) []u8 {
     const big = a.alloc(u8, n) catch fail("oom");
     if (n > 0 and sk.take(big.ptr, @intCast(n)) != n0) fail("take");
     return big;
-}
-
-fn lastError(a: std.mem.Allocator) []u8 {
-    const n = sk.@"error"(&errbuf, errbuf.len);
-    return a.dupe(u8, if (n > 0) errbuf[0..@min(@as(usize, @intCast(n)), errbuf.len)] else "") catch fail("oom");
 }
 
 /// A check's answer turning the request away with the standard error (the SDK's sk.Refuse.response,
@@ -187,27 +169,37 @@ fn doneNull(a: std.mem.Allocator) void {
     write(a, m.value());
 }
 
-/// chain.follow of the BEEF object a BEEF's wire bytes make (chain.record.Object.fromWire): {pass:
-/// {txid}} | {refused: {status, code, reason}} — the BEEF type's refusal of the bytes as such,
-/// nothing called; the call's error fails the program.
+/// A refusal {refused: {status, code, reason}}.
+fn refusedValue(a: std.mem.Allocator, status: i64, code: Value, reason: Value) Value {
+    var x = cbor.MapBuilder.init(a);
+    x.put("status", cbor.int(status)) catch fail("oom");
+    x.put("code", code) catch fail("oom");
+    x.put("reason", reason) catch fail("oom");
+    var m = cbor.MapBuilder.init(a);
+    m.put("refused", x.value()) catch fail("oom");
+    return m.value();
+}
+
+/// chain.beef, called from the step, of the BEEF object a BEEF's wire bytes make
+/// (chain.record.Object.fromWire): {pass: {txid}} | {refused: {status, code, reason}} (the check's
+/// standard error read back) — the BEEF type's refusal of the bytes as such, nothing called; the
+/// call's error fails the program.
 fn submitted(a: std.mem.Allocator, beef: []const u8) Value {
     const o = switch (chain.record.Object.fromWire(a, beef) catch fail("fromWire")) {
         .ok => |o| o,
-        .refused => |r| {
-            var x = cbor.MapBuilder.init(a);
-            x.put("status", cbor.int(r.status)) catch fail("oom");
-            x.put("code", cbor.string(r.code)) catch fail("oom");
-            x.put("reason", cbor.string(r.reason)) catch fail("oom");
-            var m = cbor.MapBuilder.init(a);
-            m.put("refused", x.value()) catch fail("oom");
-            return m.value();
-        },
+        .refused => |r| return refusedValue(a, r.status, cbor.string(r.code), cbor.string(r.reason)),
     };
     var arg = cbor.MapBuilder.init(a);
-    arg.put("beef", cbor.decode(a, o.encode(a) catch fail("encode")) catch fail("decode")) catch fail("oom");
+    arg.put("body", cbor.decode(a, o.encode(a) catch fail("encode")) catch fail("decode")) catch fail("oom");
     const b = cbor.encode(a, arg.value()) catch fail("encode");
-    const ref = "chain.follow";
-    return cbor.decode(a, result(a, sk.call(ref.ptr, ref.len, b.ptr, @intCast(b.len), &scratch, 0), "call chain.follow")) catch fail("chain.follow: not dag-cbor");
+    const ref = "chain.beef";
+    const v = cbor.decode(a, result(a, sk.call(ref.ptr, ref.len, b.ptr, @intCast(b.len), &scratch, 0), "call chain.beef")) catch fail("chain.beef: not dag-cbor");
+    if (v.get("pass") != null) return v;
+    const r = v.get("response") orelse fail("chain.beef: neither pass nor response");
+    const e = std.json.parseFromSliceLeaky(std.json.Value, a, Value.bytesOf(r.get("body")) orelse "", .{}) catch fail("chain.beef: the response is not JSON");
+    const code: Value = if (e.object.get("code")) |c| cbor.string(c.string) else .null;
+    const why: Value = if (e.object.get("description")) |d| cbor.string(d.string) else .null;
+    return refusedValue(a, @intCast(Value.intOf(r.get("status")) orelse 400), code, why);
 }
 
 /// A pass's txid (internal order) in hex, display order.
@@ -219,17 +211,18 @@ fn passHex(a: std.mem.Allocator, pass: Value) []const u8 {
     return std.fmt.allocPrint(a, "{x}", .{&d}) catch fail("oom");
 }
 
-/// What a follow fact's record is: "beef" (the BEEF object: a typed BEEF statement, hydrated),
-/// "zero" (no record: the zero hash), "other".
-fn followWord(a: std.mem.Allocator, rec: Value) []const u8 {
-    if (rec == .null) return "zero";
-    const b = cbor.encode(a, rec) catch fail("encode");
-    _ = chain.record.Object.decode(a, b) catch return "other";
-    return "beef";
+/// What a chain/tx/<txid> record is: "tx" (the transaction's bytes: its bitcoin-tx block), "zero"
+/// (no record: the zero hash), "other".
+fn followWord(rec: Value) []const u8 {
+    return switch (rec) {
+        .null => "zero",
+        .bytes => "tx",
+        else => "other",
+    };
 }
 
 /// The instance made a transaction its own: txstatus/tx/<txid hex> {made: true}, its class `status`
-/// subscribed to the follow fact.
+/// subscribed to chain/tx/<txid hex>.
 fn made(a: std.mem.Allocator, txid: []const u8) void {
     var f = cbor.MapBuilder.init(a);
     f.put("event", cbor.string(std.mem.concat(a, u8, &.{ "txstatus/tx/", txid }) catch fail("oom"))) catch fail("oom");
@@ -237,6 +230,15 @@ fn made(a: std.mem.Allocator, txid: []const u8) void {
     state(a, f.value());
     const follow = std.mem.concat(a, u8, &.{ "chain/tx/", txid }) catch fail("oom");
     if (sk.on(follow.ptr, @intCast(follow.len), "status", 6) < 0) fail("on");
+}
+
+/// What a chain/proof/<txid> record is: "bump" (a BUMP record), "zero" (no record), "other".
+fn proofWord(rec: Value) []const u8 {
+    return switch (rec) {
+        .null => "zero",
+        .map => "bump",
+        else => "other",
+    };
 }
 
 fn txidBody(a: std.mem.Allocator, txid: []const u8) Value {
@@ -312,10 +314,9 @@ pub fn main() u8 {
         const firing = arr.get("firing") orelse fail("no firing");
         const name = Value.str(firing.get("name")) orelse fail("no name");
         const prefix = "chain/tx/";
-        if (!std.mem.startsWith(u8, name, prefix)) fail("not a follow fact");
-        // A typed BEEF statement is handed as the BEEF object; the zeros as null.
-        const rec = firing.get("record") orelse Value.null;
-        const word = followWord(a, rec);
+        if (!std.mem.startsWith(u8, name, prefix)) fail("not a chain/tx fact");
+        // The transaction's bitcoin-tx block is handed as its bytes; the zeros as null.
+        const word = followWord(firing.get("record") orelse Value.null);
         var f = cbor.MapBuilder.init(a);
         f.put("event", cbor.string(std.mem.concat(a, u8, &.{ "txstatus/status/", name[prefix.len..] }) catch fail("oom"))) catch fail("oom");
         f.put("status", cbor.string(word)) catch fail("oom");
@@ -342,24 +343,6 @@ pub fn main() u8 {
         done(a, 200, b.value());
         return 0;
     }
-    if (std.mem.eql(u8, func, "peeked")) {
-        // What the peek check handed on: the request's passed[0].
-        const passed = req.get("passed") orelse fail("no passed");
-        if (passed != .array or passed.array.len == 0) fail("nothing passed");
-        const seen = passed.array[0];
-        const src = Value.str(seen.get("source")) orelse fail("no source");
-        const name = Value.str(seen.get("name")) orelse fail("no name");
-        const fact = std.mem.concat(a, u8, &.{ "txstatus/peeked/", src, "/", name }) catch fail("oom");
-        var f = cbor.MapBuilder.init(a);
-        f.put("event", cbor.string(fact)) catch fail("oom");
-        for ([_][]const u8{ "source", "name", "version", "cid", "record" }) |k| f.put(k, seen.get(k) orelse Value.null) catch fail("oom");
-        state(a, f.value());
-        var b = cbor.MapBuilder.init(a);
-        b.put("fact", cbor.string(fact)) catch fail("oom");
-        b.put("version", seen.get("version") orelse Value.null) catch fail("oom");
-        done(a, 200, b.value());
-        return 0;
-    }
     fail("no such fn");
 }
 
@@ -377,60 +360,13 @@ fn call(a: std.mem.Allocator, in: Value) u8 {
         } else reject(a, 400, "ERR_EMPTY", "the body is the BEEF: it is empty");
         return 0;
     }
-    if (std.mem.eql(u8, func, "peeks")) {
-        const body = cbor.decode(a, Value.bytesOf(arg.get("body")) orelse "") catch Value.null;
-        const src = if (body == .map) Value.str(body.get("source")) else null;
-        const name = if (body == .map) Value.str(body.get("name")) else null;
-        if (src == null or name == null) {
-            reject(a, 400, "ERR_PEEK_BODY", "the body is dag-cbor {source: <an instance handle>, name: <a fact name>}");
-            return 0;
-        }
-        var q = cbor.MapBuilder.init(a);
-        q.put("source", cbor.string(src.?)) catch fail("oom");
-        q.put("name", cbor.string(name.?)) catch fail("oom");
-        q.put("latest", .{ .bool = true }) catch fail("oom");
-        const qb = cbor.encode(a, q.value()) catch fail("encode");
-        const n = sk.facts(qb.ptr, @intCast(qb.len), &scratch, 0);
-        if (n < 0) {
-            reject(a, 404, "ERR_NO_SOURCE", lastError(a));
-            return 0;
-        }
-        const rows = cbor.decode(a, result(a, n, "facts")) catch fail("decode");
-        if (rows != .array or rows.array.len == 0) {
-            reject(a, 404, "ERR_NO_FACT", std.mem.concat(a, u8, &.{ src.?, " holds no fact ", name.? }) catch fail("oom"));
-            return 0;
-        }
-        const row = rows.array[rows.array.len - 1];
-        var seen = cbor.MapBuilder.init(a);
-        seen.put("source", cbor.string(src.?)) catch fail("oom");
-        for ([_][]const u8{ "name", "version", "cid", "record" }) |k| seen.put(k, row.get(k) orelse Value.null) catch fail("oom");
-        var m = cbor.MapBuilder.init(a);
-        m.put("pass", seen.value()) catch fail("oom");
-        write(a, m.value());
-        return 0;
-    }
-    if (std.mem.eql(u8, func, "peekedRead")) {
-        const path = Value.str(arg.get("path")) orelse fail("no path");
-        const prefix = "/txstatus/peeked/";
-        const tail = if (std.mem.startsWith(u8, path, prefix)) path[prefix.len..] else "";
-        const got = latest(a, std.mem.concat(a, u8, &.{ "txstatus/peeked/", tail }) catch fail("oom"));
-        if (got) |g| {
-            var b = cbor.MapBuilder.init(a);
-            for ([_][]const u8{ "source", "name", "version", "cid", "record" }) |k| b.put(k, g.get(k) orelse Value.null) catch fail("oom");
-            answer(a, 200, b.value());
-        } else {
-            var b = cbor.MapBuilder.init(a);
-            b.put("error", cbor.string("nothing peeked here")) catch fail("oom");
-            answer(a, 404, b.value());
-        }
-        return 0;
-    }
     if (std.mem.eql(u8, func, "read")) {
         const path = Value.str(arg.get("path")) orelse fail("no path");
         const prefix = "/txstatus/tx/";
         const txid = if (std.mem.startsWith(u8, path, prefix)) path[prefix.len..] else "";
         const tx = latest(a, std.mem.concat(a, u8, &.{ "txstatus/tx/", txid }) catch fail("oom"));
         const followed = latest(a, std.mem.concat(a, u8, &.{ "chain/tx/", txid }) catch fail("oom"));
+        const proof = latest(a, std.mem.concat(a, u8, &.{ "chain/proof/", txid }) catch fail("oom"));
         const st = latest(a, std.mem.concat(a, u8, &.{ "txstatus/status/", txid }) catch fail("oom"));
         var b = cbor.MapBuilder.init(a);
         b.put("txid", cbor.string(txid)) catch fail("oom");
@@ -440,7 +376,8 @@ fn call(a: std.mem.Allocator, in: Value) u8 {
             return 0;
         }
         b.put("submitted", .{ .bool = tx != null }) catch fail("oom");
-        b.put("followed", if (followed) |x| cbor.string(followWord(a, x)) else Value.null) catch fail("oom");
+        b.put("followed", if (followed) |x| cbor.string(followWord(x)) else Value.null) catch fail("oom");
+        b.put("proof", if (proof) |x| cbor.string(proofWord(x)) else Value.null) catch fail("oom");
         b.put("heard", if (st) |x| x.get("status") orelse Value.null else Value.null) catch fail("oom");
         answer(a, 200, b.value());
         return 0;

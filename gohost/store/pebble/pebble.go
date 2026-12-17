@@ -584,31 +584,18 @@ func (w *writer) Commit() error {
 	if !keyed && !chained && len(holds) == 0 && step == nil {
 		return t.Commit(pebble.NoSync)
 	}
-	units, err := unitsOf(part, holds)
-	if err != nil {
-		return err
-	}
+	units := unitsOf(part)
 	s := w.e.state(w.set)
 	s.commit.Lock()
 	defer s.commit.Unlock()
 	defer w.e.lockUnits(units)()
 	for _, r := range holds {
-		var rows []store.KV
-		var err error
-		switch {
-		case r.Own:
-			rows, err = keys(w.e.db, w.set, r.Lo, r.Hi, r.Limit, r.Reverse)
-		default: // the chain area (unitsOf: no other source)
-			rows, err = keysUnder(w.e.db, chainKeyPrefix, r.Lo, r.Hi, r.Limit, r.Reverse)
-		}
+		rows, err := keys(w.e.db, w.set, r.Lo, r.Hi, r.Limit, r.Reverse)
 		if err != nil {
 			return err
 		}
 		if !r.Holds(rows) {
-			if r.Own {
-				return &store.Refused{Own: true, Key: clone(r.Lo)}
-			}
-			return &store.Refused{Source: r.Source, Key: clone(r.Lo)}
+			return &store.Refused{Own: true, Key: clone(r.Lo)}
 		}
 	}
 	if chained {
@@ -661,11 +648,9 @@ func chainUnit(k []byte) string {
 
 // unitsOf: a commit's holds on the chain area, sorted by name, each once: exclusive for each chain
 // key its part puts or deletes, shared for each chain fact it only relied on (a chain condition it
-// does not write; a Range of the chain area inside one fact). A set's own facts take none: the set's
-// commit lock holds them (no other set reads them: no instance reads another). An own read takes
-// none; a Range of the chain area not inside one fact: store.ErrNotOneFact; a Range of any other
-// source: an error (no instance reads another).
-func unitsOf(p store.ChainPart, holds []store.Range) ([]unit, error) {
+// does not write). A set's own facts and reads take none: the set's commit lock holds them (no
+// other set reads them: no instance reads another).
+func unitsOf(p store.ChainPart) []unit {
 	mode := map[string]bool{}
 	for _, kv := range p.Puts {
 		mode[chainUnit(kv.Key)] = true
@@ -678,27 +663,12 @@ func unitsOf(p store.ChainPart, holds []store.Range) ([]unit, error) {
 			mode[n] = false
 		}
 	}
-	for _, r := range holds {
-		if r.Own {
-			continue
-		}
-		if r.Source != store.ChainSource {
-			return nil, fmt.Errorf("store: a read of %q: no source is read but the chain area", r.Source)
-		}
-		name, ok := store.FactOf(r)
-		if !ok {
-			return nil, fmt.Errorf("%w: %s from %q", store.ErrNotOneFact, r.Source, r.Lo)
-		}
-		if n := string(chainKey(store.FactPrefix(name, true))); !mode[n] {
-			mode[n] = false
-		}
-	}
 	out := make([]unit, 0, len(mode))
 	for n, x := range mode {
 		out = append(out, unit{n, x})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
-	return out, nil
+	return out
 }
 
 // lockUnits takes every hold in us, in order (exclusive or shared); the answer releases them (after
@@ -786,11 +756,7 @@ func (e *Engine) ChainCommit(p store.ChainPart) error {
 		return nil
 	}
 	p = store.ChainPart{Conds: cloneConds(p.Conds), Puts: cloneKVs(p.Puts), Dels: cloneKeys(p.Dels), Blocks: cloneKVs(p.Blocks)}
-	units, err := unitsOf(p, nil)
-	if err != nil {
-		return err
-	}
-	defer e.lockUnits(units)()
+	defer e.lockUnits(unitsOf(p))()
 	b := e.db.NewBatch()
 	defer b.Close()
 	if err := e.addChain(b, p); err != nil {

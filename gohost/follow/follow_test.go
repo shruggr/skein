@@ -16,12 +16,10 @@ import (
 	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
-	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
 
-	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/due"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
@@ -33,7 +31,6 @@ import (
 	"github.com/shruggr/skein/gohost/store/mem"
 	"github.com/shruggr/skein/gohost/store/pebble"
 	"github.com/shruggr/skein/gohost/tell"
-	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 	"github.com/shruggr/skein/gohost/testsupport/fixture"
 	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
@@ -66,16 +63,14 @@ func eachStore(t *testing.T, f func(t *testing.T, s store.Engine)) {
 	})
 }
 
-// world: a pool over s (through a store that fails on demand) with the chain service; the store's
-// saves told to the follower by a tell.Tool (both replaceable: a restart); instances of the apps next
-// and listen (bootTwo), whose /follow states a subscription; the chain's transactions held by the chain
-// service's own write (submit).
+// world: a pool over s (through a store that fails on demand); the store's saves told to the
+// follower by a tell.Tool (both replaceable: a restart); instances of the apps next and listen
+// (bootTwo), whose /follow states a subscription; the set `src`, a source whose facts the test
+// writes (put).
 type world struct {
 	t       *testing.T
 	ctx     context.Context
 	s       *failing
-	svc     *chain.Service
-	c       *chaintest.Chain
 	p       *pool.Pool
 	f       atomic.Pointer[Follower]
 	du      atomic.Pointer[due.Runner]
@@ -88,19 +83,14 @@ type world struct {
 	handed  []string   // "<handle> <route> <version hex> <code>" of each delivery ended, in order
 	errs    []error    // each delivery's host error, in order
 	rmu     sync.Mutex
-	reads   map[string]int // the follower's store reads, by what (the current follower's)
+	reads   map[string]int    // the follower's store reads, by what (the current follower's)
+	vers    map[string]uint64 // src's facts: the last version put of each (put)
 }
 
 func newWorld(t *testing.T, s store.Engine) *world {
-	w := &world{t: t, ctx: context.Background(), s: &failing{Engine: s}, c: chaintest.New(t)}
+	w := &world{t: t, ctx: context.Background(), s: &failing{Engine: s}, vers: map[string]uint64{}}
 	var err error
-	eng := engine(t)
-	w.svc, err = chain.New(chain.Config{Store: w.s, Network: chain.Regtest, Runtime: eng.Runtime()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { w.svc.Close() })
-	w.p, err = pool.New(pool.Config{Engine: eng, Store: w.s, Chain: w.svc, Size: 4, // a blocked job takes one slot
+	w.p, err = pool.New(pool.Config{Engine: engine(t), Store: w.s, Size: 4, // a blocked job takes one slot
 		Stopped: w.isStopped})
 	if err != nil {
 		t.Fatal(err)
@@ -110,9 +100,6 @@ func newWorld(t *testing.T, s store.Engine) *world {
 		w.p.Close()
 	})
 	w.follower()
-	if err := w.svc.Start(w.ctx); err != nil {
-		t.Fatal(err)
-	}
 	return w
 }
 
@@ -194,34 +181,18 @@ func (w *world) request(method, path string, body []byte) (map[string]any, time.
 	return map[string]any{"request": map[string]any{"record": rec}}, time.Unix(time.Now().Unix()+n, 0)
 }
 
-// submit: tx held by the chain (its BEEF checked by the chain service, the half written alone, as the
-// chain's own writes are; once), and h following its proof fact: next's /follow states the
-// subscription kernel/srv/sub/chain/chain/proof/tx/<txid> {route: next/heard}. The chain holds no
-// proof of tx yet: nothing is taken until it is mined.
-func (w *world) submit(h string, tx *transaction.Transaction) {
+// sub: h's route /heard following src's fact name: next's /follow states the subscription
+// kernel/srv/sub/src/<name> {route: /heard}.
+func (w *world) sub(h, name string) {
 	w.t.Helper()
-	name := chain.ProofTxName(*tx.TxID())
-	_, err := w.svc.Tx(w.ctx, *tx.TxID())
-	if err != nil && !errors.Is(err, chain.ErrUnknown) {
-		w.t.Fatal(err)
-	}
-	if err != nil {
-		ans, half, err := w.svc.Check(w.ctx, dagcbor.MustEncode(map[string]any{"beef": chaintest.Object(w.t, chaintest.BEEF(w.t, tx))}), nil)
-		if err != nil || half == nil {
-			w.t.Fatalf("chain.check: %v %x", err, ans)
-		}
-		if err := w.s.ChainCommit(*half); err != nil {
-			w.t.Fatal(err)
-		}
-	}
-	w.follow(h, name)
+	w.commit(h, "/follow", dagcbor.MustEncode(map[string]any{"source": "src", "fact": name, "route": "/heard"}))
 }
 
-// follow: h's route next/heard following the chain fact name: next's /follow states the subscription
-// kernel/srv/sub/chain/<name> {route: next/heard}.
-func (w *world) follow(h, name string) {
+// put: src's fact name changes: its next version (1, 2, …) written (putFact).
+func (w *world) put(name string) {
 	w.t.Helper()
-	w.commit(h, "/follow", dagcbor.MustEncode(map[string]any{"source": store.ChainSource, "fact": name, "route": "next/heard"}))
+	w.vers[name]++
+	putFact(w.t, w.s.Engine, "src", name, w.vers[name], map[string]any{"n": w.vers[name]})
 }
 
 // commit: a request to path with body through h (its view pass and its one job: pool.Pool.Enter),
@@ -253,42 +224,23 @@ func record(v store.View, c cid.Cid) (map[string]any, error) {
 	return dagcbor.Map(b)
 }
 
-// status: what h took of tx's proof fact: {status: "proven" — the version its route next/heard took
-// last names a BUMP record — or "zero" (nil: none taken)}.
-func (w *world) status(h string, tx *transaction.Transaction) map[string]any {
+// took: how many versions of src's fact name h's route /heard took.
+func (w *world) took(h, name string) int {
 	w.t.Helper()
-	name := chain.ProofTxName(*tx.TxID())
-	taken := w.takenBy(h, "next/heard", store.ChainSource, name)
-	if len(taken) == 0 {
-		return map[string]any{"status": nil}
-	}
-	last := binary.BigEndian.Uint64(taken[len(taken)-1])
-	vs, err := w.svc.Versions(name)
-	if err != nil {
-		w.t.Fatal(err)
-	}
-	for _, v := range vs {
-		if v.Version == last {
-			st := "proven"
-			if chain.IsZero(v.CID) {
-				st = "zero"
-			}
-			return map[string]any{"status": st, "version": last}
-		}
-	}
-	return map[string]any{"status": nil, "version": last}
+	return len(w.takenBy(h, "/heard", "src", name))
 }
 
-func (w *world) wantStatus(h string, tx *transaction.Transaction, want any) {
+// wantTook: h's route /heard took n versions of src's fact name, in time.
+func (w *world) wantTook(h, name string, n int) {
 	w.t.Helper()
 	end := time.Now().Add(10 * time.Second)
 	for {
-		got := w.status(h, tx)
-		if got["status"] == want {
+		got := w.took(h, name)
+		if got == n {
 			return
 		}
 		if time.Now().After(end) {
-			w.t.Fatalf("%s: %v, want status %v", h, got, want)
+			w.t.Fatalf("%s took %d versions of %s, want %d", h, got, name, n)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -367,41 +319,26 @@ func waiting(f *Follower) int {
 	return n
 }
 
-func (w *world) mine(tx *transaction.Transaction) {
-	w.t.Helper()
-	if _, err := w.svc.TakeHeaders(w.ctx, w.c.Height()+1, [][]byte{w.c.Mine(tx)}); err != nil {
-		w.t.Fatal(err)
-	}
-	if err := w.svc.OfferProof(w.ctx, *tx.TxID(), tx.MerklePath.Bytes()); err != nil {
-		w.t.Fatal(err)
-	}
-}
-
-// The one follower end to end: a route's subscription to a transaction's proof fact, which does not
-// exist yet (the chain holds the transaction unproven): nothing is taken; the chain's change (proven)
-// is delivered. A subscription to a fact that exists already (the chain's tip): the statement is delivered once to its route, its version taken. A restart reads nothing: every save
-// was handled, the progress is Low(). A stopped instance is not pinged; its start delivers what it
-// was owed.
+// The one follower end to end: a route's subscription to a fact that does not exist yet: nothing is
+// taken; its change is delivered. A subscription to a fact that exists already: the statement is
+// delivered once to its route, its version taken. A restart reads nothing: every save was handled,
+// the progress is Low(). A stopped instance is not pinged; its start delivers what it was owed.
 func TestFollow(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
-		f := w.c.Fund(2)
-		if _, err := w.svc.TakeHeaders(w.ctx, w.c.Height()+1, [][]byte{w.c.Mine(f)}); err != nil {
-			t.Fatal(err)
-		}
 		w.boot("ts")
-		a := w.c.Spend(f, 0, 900, nil)
-		w.submit("ts", a)
+		w.sub("ts", "next/a")
 		w.quiet()
-		w.wantStatus("ts", a, nil)
-		if hs, err := s.Holders(SubFacts + store.ChainSource + "/" + chain.ProofTxName(*a.TxID())); err != nil || len(hs) != 1 || hs[0] != "ts" {
+		w.wantTook("ts", "next/a", 0)
+		if hs, err := s.Holders(SubFacts + "src/next/a"); err != nil || len(hs) != 1 || hs[0] != "ts" {
 			t.Fatalf("holders %v %v", hs, err)
 		}
-		w.mine(a)
-		w.wantStatus("ts", a, "proven")
-		w.follow("ts", chain.TipName)
+		w.put("next/a")
+		w.wantTook("ts", "next/a", 1)
+		w.put("next/tip")
+		w.sub("ts", "next/tip")
 		w.quiet()
-		w.wantVersions("ts", "next/heard", store.ChainSource, chain.TipName, 1)
+		w.wantVersions("ts", "/heard", "src", "next/tip", 1)
 
 		// A restart: nothing told, nothing read, nothing logged.
 		n := w.logLen("ts")
@@ -413,18 +350,17 @@ func TestFollow(t *testing.T) {
 		}
 
 		// Stopped: not pinged; started: delivered.
-		b := w.c.Spend(f, 1, 900, nil)
-		w.submit("ts", b)
+		w.sub("ts", "next/b")
 		w.quiet()
 		w.stop("ts")
-		w.mine(b)
+		w.put("next/b")
 		w.quiet()
 		w.stopped.Delete("ts")
-		if got := w.status("ts", b); got["status"] != nil {
-			t.Fatalf("a stopped instance was pinged: %v", got)
+		if got := w.took("ts", "next/b"); got != 0 {
+			t.Fatalf("a stopped instance was pinged: %d taken", got)
 		}
 		w.start("ts")
-		w.wantStatus("ts", b, "proven")
+		w.wantTook("ts", "next/b", 1)
 	})
 }
 
@@ -504,8 +440,8 @@ func state(t *testing.T, s store.Engine, h, name string, recs ...map[string]any)
 }
 
 // The chain instance (handle `chain`) is nobody's source (plan-chain-instance.md section 11, Q-P4;
-// plan-host-events 6g): the source `chain` is the chain area's facts, so a fact of the set `chain`
-// asks for no delivery; the chain area's fact of the same name does.
+// plan-host-events 6g): a fact of the set `chain` asks for no delivery; nor does a fact of the chain
+// area (no instance follows it: an instance's chain facts are its own).
 func TestChainInstanceIsNoSource(t *testing.T) {
 	s := mem.New()
 	f, err := New(Config{Pool: &pool.Pool{}, Store: s})
@@ -518,13 +454,8 @@ func TestChainInstanceIsNoSource(t *testing.T) {
 		t.Fatalf("the chain instance's fact: %v %v", ts, err)
 	}
 	ts, err = f.targets(&tell.Work{Facts: []store.Fact{{Chain: true, Source: store.ChainSource, Name: "chain/proof/tx/1"}}})
-	if err != nil || len(ts) != 1 || ts[0] != (target{"x", job{route: "app/on", at: fact{store.ChainSource, "chain/proof/tx/1"}}}) {
-		t.Fatalf("the chain area's fact: %v %v", ts, err)
-	}
-	// For another instance: none of x's.
-	ts, err = f.targets(&tell.Work{For: "y", Facts: []store.Fact{{Chain: true, Source: store.ChainSource, Name: "chain/proof/tx/1"}}})
 	if err != nil || len(ts) != 0 {
-		t.Fatalf("for y: %v %v", ts, err)
+		t.Fatalf("the chain area's fact: %v %v", ts, err)
 	}
 }
 
@@ -569,50 +500,42 @@ func (w *world) pingsOf(h string) []string {
 }
 
 // Follow-up B: each instance has its own queue. x's delivery blocks (its writer turn held): y's
-// delivery of the same change is handed in and recorded while x's waits; x's pings, marked while it
-// is blocked, are handed in one at a time in the order they were marked once it is free.
+// delivery of a change is handed in and recorded while x's waits; x's pings, marked while it is
+// blocked, are handed in one at a time in the order they were marked once it is free.
 func TestQueuePerInstance(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
-		f := w.c.Fund(5)
-		if _, err := w.svc.TakeHeaders(w.ctx, w.c.Height()+1, [][]byte{w.c.Mine(f)}); err != nil {
-			t.Fatal(err)
-		}
 		w.boot("x")
 		w.boot("y")
-		var txs []*transaction.Transaction
-		for i := 0; i < 4; i++ {
-			txs = append(txs, w.c.Spend(f, uint32(i), 900, nil))
+		names := []string{"next/t0", "next/t1", "next/t2", "next/t3"}
+		for _, n := range names {
+			w.sub("x", n)
 		}
-		ty := w.c.Spend(f, 4, 900, nil)
-		for _, tx := range txs {
-			w.submit("x", tx)
-		}
-		w.submit("y", ty)
+		w.sub("y", "next/ty")
 		w.quiet()
 		before := len(w.pingsOf("x"))
 
 		release := w.hold("x")
 		// x's first change, then y's: y's is delivered while x's is blocked.
-		w.mine(txs[0])
-		w.mine(ty)
-		w.wantStatus("y", ty, "proven")
-		// x's others, one block each, while x is still blocked: marked in this order.
-		for _, tx := range txs[1:] {
-			w.mine(tx)
+		w.put(names[0])
+		w.put("next/ty")
+		w.wantTook("y", "next/ty", 1)
+		// x's others, while x is still blocked: marked in this order.
+		for _, n := range names[1:] {
+			w.put(n)
 		}
 		if got := w.pingsOf("x"); len(got) != before {
 			t.Fatalf("x was pinged while its turn was held: %v", got[before:])
 		}
 		release()
-		for _, tx := range txs {
-			w.wantStatus("x", tx, "proven")
+		for _, n := range names {
+			w.wantTook("x", n, 1)
 		}
 		w.quiet()
 		got := w.pingsOf("x")[before:]
 		var want []string
-		for _, tx := range txs {
-			want = append(want, chain.ProofTxName(*tx.TxID())+" ")
+		for _, n := range names {
+			want = append(want, n+" ")
 		}
 		if strings.Join(got, ",") != strings.Join(want, ",") {
 			t.Fatalf("x's pings in order %v, want %v", got, want)
@@ -626,22 +549,16 @@ func TestQueuePerInstance(t *testing.T) {
 func TestQueueEndsAtStop(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
-		f := w.c.Fund(3)
-		if _, err := w.svc.TakeHeaders(w.ctx, w.c.Height()+1, [][]byte{w.c.Mine(f)}); err != nil {
-			t.Fatal(err)
-		}
 		w.boot("x")
-		var txs []*transaction.Transaction
-		for i := 0; i < 3; i++ {
-			tx := w.c.Spend(f, uint32(i), 900, nil)
-			txs = append(txs, tx)
-			w.submit("x", tx)
+		names := []string{"next/t0", "next/t1", "next/t2"}
+		for _, n := range names {
+			w.sub("x", n)
 		}
 		w.quiet()
 		before := len(w.pingsOf("x"))
 		release := w.hold("x")
-		for _, tx := range txs {
-			w.mine(tx)
+		for _, n := range names {
+			w.put(n)
 		}
 		w.stop("x")
 		release()
@@ -657,66 +574,49 @@ func TestQueueEndsAtStop(t *testing.T) {
 			t.Fatalf("delivered to a stopped instance: %v", got[before:])
 		}
 		w.stopped.Delete("x")
-		for _, tx := range txs {
-			if got := w.status("x", tx); got["status"] != nil {
-				t.Fatalf("a stopped instance was pinged: %v", got)
+		for _, n := range names {
+			if got := w.took("x", n); got != 0 {
+				t.Fatalf("a stopped instance was pinged: %s %d", n, got)
 			}
 		}
 		w.start("x")
-		for _, tx := range txs {
-			w.wantStatus("x", tx, "proven")
+		for _, n := range names {
+			w.wantTook("x", n, 1)
 		}
 	})
 }
 
 // G8 (plan-chain-module Q-E): every version of a followed fact is delivered, in order. The first
-// delivery takes a's proof; while the instance is stopped the proof goes stale (a reorg: the zero
-// hash, delivered with its record null) and a is proven again on the new branch; started, it takes the
-// version after the one it took, then the next, each its own entry, and nothing is skipped or taken
-// twice: a stopped subscriber gets every owed version, in order.
+// delivery takes version 1; while the instance is stopped the fact changes twice; started, it takes
+// the version after the one it took, then the next, each its own entry, and nothing is skipped or
+// taken twice: a stopped subscriber gets every owed version, in order.
 func TestDeliveryTakesEveryVersionInOrder(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
-		f := w.c.Fund(1)
-		if _, err := w.svc.TakeHeaders(w.ctx, w.c.Height()+1, [][]byte{w.c.Mine(f)}); err != nil {
-			t.Fatal(err)
-		}
 		w.boot("ts")
-		a := w.c.Spend(f, 0, 900, nil)
-		w.submit("ts", a)
-		fork := w.c.Height()
-		w.mine(a) // version 1: proven
-		w.wantStatus("ts", a, "proven")
+		const name = "next/a"
+		w.sub("ts", name)
+		w.put(name) // version 1
+		w.wantTook("ts", name, 1)
 		w.quiet()
 
 		w.stop("ts")
-		w.c.Fork(fork)
-		if _, err := w.svc.TakeHeaders(w.ctx, fork+1, [][]byte{w.c.Empty(), w.c.Empty()}); err != nil {
-			t.Fatal(err)
-		}
-		w.mine(a) // version 2: the zero hash (its proof stale); version 3: proven again, on this branch
+		w.put(name) // version 2
+		w.put(name) // version 3
 		w.quiet()
-		name := chain.ProofTxName(*a.TxID())
-		vs, err := w.svc.Versions(name)
-		if err != nil || len(vs) != 3 {
-			t.Fatalf("the chain's versions of a's proof: %d %v", len(vs), err)
-		}
-		if chain.IsZero(vs[0].CID) || !chain.IsZero(vs[1].CID) || chain.IsZero(vs[2].CID) {
-			t.Fatalf("versions: %s %s %s", vs[0].CID, vs[1].CID, vs[2].CID)
-		}
 		w.stopped.Delete("ts")
 		n := w.logLen("ts")
 		w.start("ts")
-		w.wantStatus("ts", a, "proven")
+		w.wantTook("ts", name, 3)
 		w.quiet()
 
-		// The versions the route took: the chain's versions 1, 2, 3 in order; two new entries.
-		taken := w.takenBy("ts", "next/heard", store.ChainSource, name)
+		// The versions the route took: 1, 2, 3 in order; two new entries.
+		taken := w.takenBy("ts", "/heard", "src", name)
 		if len(taken) != 3 {
 			t.Fatalf("%d versions taken", len(taken))
 		}
 		for i, v := range taken {
-			if len(v) != 8 || binary.BigEndian.Uint64(v) != uint64(i+1) || vs[i].Version != uint64(i+1) {
+			if len(v) != 8 || binary.BigEndian.Uint64(v) != uint64(i+1) {
 				t.Fatalf("taken %d: %x, want version %d", i, v, i+1)
 			}
 		}
@@ -860,26 +760,16 @@ func TestCrashResumesWithoutPerSubscriptionWork(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
 		const n = 8
-		f := w.c.Fund(n)
-		if _, err := w.svc.TakeHeaders(w.ctx, w.c.Height()+1, [][]byte{w.c.Mine(f)}); err != nil {
-			t.Fatal(err)
-		}
 		w.boot("ts")
-		var txs []*transaction.Transaction
+		var names []string
 		for i := 0; i < n; i++ {
-			tx := w.c.Spend(f, uint32(i), 900, nil)
-			txs = append(txs, tx)
-			w.submit("ts", tx)
+			names = append(names, fmt.Sprintf("next/t%d", i))
+			w.sub("ts", names[i])
 		}
 		w.quiet()
 		release := w.hold("ts")
-		if _, err := w.svc.TakeHeaders(w.ctx, w.c.Height()+1, [][]byte{w.c.Mine(txs[0])}); err != nil {
-			t.Fatal(err)
-		}
-		mined := w.s.Low() // the proof's save: the transaction's proof fact
-		if err := w.svc.OfferProof(w.ctx, *txs[0].TxID(), txs[0].MerklePath.Bytes()); err != nil {
-			t.Fatal(err)
-		}
+		changed := w.s.Low() // the change's save
+		w.put(names[0])
 		eventually(t, "the delivery queued", func() bool {
 			fl := w.f.Load()
 			fl.mu.Lock()
@@ -889,17 +779,17 @@ func TestCrashResumesWithoutPerSubscriptionWork(t *testing.T) {
 		w.close() // the crash: the delivery never ended
 		release()
 		progress := w.tl.Load().Progress(Name)
-		if progress > mined {
-			t.Fatalf("the progress %d passed the save %d whose delivery did not end", progress, mined)
+		if progress > changed {
+			t.Fatalf("the progress %d passed the save %d whose delivery did not end", progress, changed)
 		}
 		w.follower()
-		w.wantStatus("ts", txs[0], "proven")
+		w.wantTook("ts", names[0], 1)
 		w.quiet()
-		// Every fact saved since the progress: the mined save's, and the delivery's own entry's.
+		// Every fact saved since the progress: the change's save, and the delivery's own entry's.
 		facts := 0
 		if err := s.Saves(progress, func(sv store.Save) error {
 			for _, fa := range sv.Facts {
-				if fa.Chain || fa.Source != store.ChainSource {
+				if !fa.Chain && fa.Source != store.ChainSource {
 					facts++
 				}
 			}
@@ -913,9 +803,9 @@ func TestCrashResumesWithoutPerSubscriptionWork(t *testing.T) {
 		if got := w.read("statements"); got > facts {
 			t.Fatalf("the start read the statements %d times for %d facts", got, facts)
 		}
-		for _, tx := range txs[1:] {
-			if got := w.status("ts", tx); got["status"] != nil {
-				t.Fatalf("%v", got)
+		for _, nm := range names[1:] {
+			if got := w.took("ts", nm); got != 0 {
+				t.Fatalf("%s: %d taken", nm, got)
 			}
 		}
 	})
@@ -926,13 +816,11 @@ var twoRows = []any{
 	map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
 	map[string]any{"kind": "request", "path": "/follow", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
 	map[string]any{"kind": "request", "path": "/listen-follow", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "listen.listen.follow"},
-	map[string]any{"kind": "event", "name": "next/heard", "handler": "next.main.event"},
 	// A delivery from an instance is passed in as a request to its route: request rows.
 	map[string]any{"kind": "request", "path": "/heard", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.event"},
 	map[string]any{"kind": "request", "path": "/heardno", "role": "anyone", "checks": []any{"next.main.reject"}, "handler": "next.main.event"},
 	map[string]any{"kind": "request", "path": "/heardu", "role": "user", "checks": []any{"next.main.pass"}, "handler": "next.main.event"},
 	map[string]any{"kind": "request", "path": "/listen-heard", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "listen.listen.heard"},
-	map[string]any{"kind": "event", "name": "listen/heard", "handler": "listen.listen.heard"},
 }
 
 // bootTwo: an instance h of the apps next and listen, made by the {image} arrival (imagetest).
@@ -1007,34 +895,21 @@ func TestTwoAppsEachTakeEveryVersionOnce(t *testing.T) {
 func TestNotProcessedThenNewer(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
-		f := w.c.Fund(1)
-		if _, err := w.svc.TakeHeaders(w.ctx, w.c.Height()+1, [][]byte{w.c.Mine(f)}); err != nil {
-			t.Fatal(err)
-		}
 		w.boot("ts")
-		a := w.c.Spend(f, 0, 900, nil)
-		w.submit("ts", a)
+		const name = "next/a"
+		w.sub("ts", name)
 		w.quiet()
-		name := chain.ProofTxName(*a.TxID())
 		w.s.arm("ts", 1, 1) // the next job's write lands, the next write (its handler's due call) fails
-		fork := w.c.Height()
-		w.mine(a) // version 1: proven
+		w.put(name)         // version 1
 		eventually(t, "the due call's write refused", func() bool {
 			w.s.mu.Lock()
 			defer w.s.mu.Unlock()
 			return w.s.fail == 0
 		})
-		w.c.Fork(fork) // version 2: its proof stale (the zero hash)
-		if _, err := w.svc.TakeHeaders(w.ctx, fork+1, [][]byte{w.c.Empty(), w.c.Empty()}); err != nil {
-			t.Fatal(err)
-		}
+		w.put(name) // version 2
 		w.quiet()
-		vs, err := w.svc.Versions(name)
-		if err != nil || len(vs) != 2 || !chain.IsZero(vs[1].CID) {
-			t.Fatalf("%d %v", len(vs), err)
-		}
-		w.wantStatus("ts", a, "zero")
-		w.wantVersions("ts", "next/heard", store.ChainSource, name, 2)
+		w.wantTook("ts", name, 2)
+		w.wantVersions("ts", "/heard", "src", name, 2)
 	})
 }
 
@@ -1044,13 +919,8 @@ func TestNotProcessedThenNewer(t *testing.T) {
 func TestRemovedHandleDropped(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
-		f := w.c.Fund(1)
-		if _, err := w.svc.TakeHeaders(w.ctx, w.c.Height()+1, [][]byte{w.c.Mine(f)}); err != nil {
-			t.Fatal(err)
-		}
 		w.boot("ts")
-		a := w.c.Spend(f, 0, 900, nil)
-		w.submit("ts", a)
+		w.sub("ts", "next/a")
 		w.quiet()
 		w.stop("ts")
 		if err := s.DeleteSet("ts"); err != nil {
@@ -1060,7 +930,7 @@ func TestRemovedHandleDropped(t *testing.T) {
 			t.Fatal(err)
 		}
 		before := len(w.pingsOf("ts"))
-		w.mine(a)
+		w.put("next/a")
 		w.quiet()
 		if got := len(w.pingsOf("ts")); got != before {
 			t.Fatal("delivered to a removed instance")

@@ -175,40 +175,30 @@ func TestChainRaces(t *testing.T) {
 	})
 }
 
-// The chain's own block 0 (David, 2026-12-07) is read by an instance's view pass as any header is: the
-// fixture app's peek reads `chain/header/height/0000000000` from the source chain, the fact a new home's
-// chain stated (its value the header block's CID); then height 1, taken after it, the same way.
-func TestBlock0BySource(t *testing.T) {
+// The chain's own block 0 (David, 2026-12-07): a new home's chain states
+// `chain/header/height/0000000000`, its value the genesis header block's CID; then height 1, taken
+// after it, the same way. (No instance reads the chain area's facts: the chain's own reads.)
+func TestBlock0(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{})
-		v.txstatus("ta")
-		peek := func(height uint32) cid.Cid {
+		at := func(height uint32) cid.Cid {
 			t.Helper()
-			name := chain.HeightName(height)
-			if r := v.post("/@ta/txstatus/peek", dagcbor.MustEncode(map[string]any{"source": store.ChainSource, "name": name})); r.status != 200 {
-				t.Fatalf("peek %s: %s", name, r)
+			r, err := v.h.Chain().Latest(chain.HeightName(height))
+			if err != nil || r == nil {
+				t.Fatalf("height %d: %v %v", height, r, err)
 			}
-			r := v.get("/@ta/txstatus/peeked/" + store.ChainSource + "/" + name)
-			m, err := dagcbor.Map(r.body)
-			if r.status != 200 || err != nil {
-				t.Fatalf("peeked %s: %s", name, r)
-			}
-			c, ok := m["cid"].(cid.Cid)
-			if m["name"] != name || m["source"] != store.ChainSource || !ok {
-				t.Fatalf("peeked %s: %v", name, m)
-			}
-			return c
+			return r.CID
 		}
 		g, err := chainhash.NewHashFromHex("0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if b0 := peek(0); b0 != chain.HeaderCID(*g) {
+		if b0 := at(0); b0 != chain.HeaderCID(*g) {
 			t.Fatalf("block 0: %s", b0)
 		}
 		raw := v.chain.Empty()
 		v.headers(raw)
-		if b1 := peek(1); b1 != chain.HeaderCID(chainhash.DoubleHashH(raw)) {
+		if b1 := at(1); b1 != chain.HeaderCID(chainhash.DoubleHashH(raw)) {
 			t.Fatalf("header 1: %s", b1)
 		}
 	})

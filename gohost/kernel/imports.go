@@ -28,7 +28,6 @@ func imports() []engine.HostDef {
 		def("skein_store", "key_get", i32s(3), i32s(1), keyGet),
 		def("skein_store", "key_range", i32s(7), i32s(1), keyRange),
 		def("skein_store", "key_put", i32s(5), i32s(1), keyPut),
-		def("skein_store", "source", i32s(2), i32s(1), storeSource),
 		def("skein_engine", "compile", i32s(4), i32s(1), engCompile),
 		def("skein_engine", "imports", i32s(1), i32s(1), engImports),
 		def("skein_engine", "take", i32s(1), nil, take),
@@ -97,9 +96,6 @@ func (k *Kernel) memCopy(p, n uint32) ([]byte, error) {
 }
 
 func (k *Kernel) store(id uint32) (store.Store, error) {
-	if id >= firstSource && id-firstSource < uint32(len(k.sources)) {
-		return k.sources[id-firstSource], nil
-	}
 	if id != 1 || k.st == nil {
 		return nil, fmt.Errorf("no store %d is bound", id)
 	}
@@ -113,7 +109,7 @@ func (k *Kernel) reader(id uint32) (store.Store, error) {
 	if err != nil || id != 1 {
 		return st, err
 	}
-	return &noted{Store: st, k: k, own: true}, nil
+	return &noted{Store: st, k: k}, nil
 }
 
 func (k *Kernel) hold(b []byte) int32 { k.held = b; return int32(len(b)) }
@@ -214,66 +210,20 @@ func storePut(k *Kernel, s []uint64) error {
 	return nil
 }
 
-// source (the one read): a read-only store id over the chain area's committed state
-// (Peers.Source), bound until the export call returns; -1: no such source (or the host serves none).
-// A store error fails the call: -1 would read as "no such source".
-func storeSource(k *Kernel, s []uint64) error {
-	name, err := k.memCopy(arg(s, 0), arg(s, 1))
-	if err != nil {
-		return err
-	}
-	if k.peers.Source == nil {
-		set(s, -1)
-		return nil
-	}
-	v, err := k.peers.Source(string(name))
-	if err != nil {
-		return err
-	}
-	if v == nil {
-		set(s, -1)
-		return nil
-	}
-	k.sources = append(k.sources, &noted{Store: v, k: k, name: string(name)})
-	set(s, int32(firstSource+len(k.sources)-1))
-	return nil
-}
-
-// noted: a store as the kernel reads it, every key read noted on the Kernel (Entered.Reads) by the
-// names and versions it found, its fact keys (store.Range.Got; design-agreed-2026-12-05 section 2b-2,
-// narrowed 2026-12-08: what a call read is a condition of its write; kernel-app-agreed-2026-12-10
-// section 3: "its version was x"): the chain area's view (the host serves every read of it, so the
-// host notes it), and the call's own store (reader: own, filed as the instance's own,
-// Range.Own, whatever its width). A read of another source across more than one fact
-// (a prefix: store.FactOf false) is NOT noted: it is not compared and holds nothing (the owner,
-// plan-chain-instance.md section 9: "Dependant atomic writes dependant on a fact must read that fact
-// explicitly. Ranges can be used to locate which facts are present."). Blocks need none: they never
-// change.
+// noted: the call's own store as the kernel reads it, every key read noted on the Kernel
+// (Entered.Reads) by the names and versions it found, its fact keys (store.Range.Got;
+// design-agreed-2026-12-05 section 2b-2, narrowed 2026-12-08: what a call read is a condition of its
+// write; kernel-app-agreed-2026-12-10 section 3: "its version was x"), whatever its width. Blocks
+// need none: they never change.
 type noted struct {
 	store.Store
-	k    *Kernel
-	own  bool   // the instance's own store
-	name string // another source's name (not own)
-}
-
-// rangeOf: the Range a read made, filed as the instance's own or under the source's name.
-func (n *noted) rangeOf(r store.Range) store.Range {
-	if n.own {
-		r.Own, r.Source = true, ""
-	} else {
-		r.Source = n.name
-	}
-	return r
+	k *Kernel
 }
 
 func (n *noted) Key(key []byte) ([]byte, bool, error) {
 	v, ok, err := n.Store.Key(key)
 	if err == nil {
-		// The same rule as Keys: of another source only a fact's key is held.
-		r := n.rangeOf(store.KeyRange("", key, ok))
-		if _, one := store.FactOf(r); r.Own || one {
-			n.k.note(r)
-		}
+		n.k.note(store.KeyRange(key, ok))
 	}
 	return v, ok, err
 }
@@ -281,13 +231,11 @@ func (n *noted) Key(key []byte) ([]byte, bool, error) {
 func (n *noted) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) {
 	rows, err := n.Store.Keys(lo, hi, limit, reverse)
 	if err == nil {
-		r := n.rangeOf(store.Range{Lo: append([]byte(nil), lo...), Limit: limit, Reverse: reverse, Got: store.Found(rows)})
+		r := store.Range{Lo: append([]byte(nil), lo...), Limit: limit, Reverse: reverse, Got: store.Found(rows)}
 		if hi != nil {
 			r.Hi = append([]byte(nil), hi...)
 		}
-		if _, one := store.FactOf(r); r.Own || one {
-			n.k.note(r)
-		}
+		n.k.note(r)
 	}
 	return rows, err
 }
@@ -295,7 +243,7 @@ func (n *noted) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error)
 // note: r among the call's reads, once (a read made again that found the same keys adds nothing).
 func (k *Kernel) note(r store.Range) {
 	for _, x := range k.reads {
-		if x.Own == r.Own && x.Source == r.Source && x.Limit == r.Limit && x.Reverse == r.Reverse && sameKeys(x.Got, r.Got) &&
+		if x.Limit == r.Limit && x.Reverse == r.Reverse && sameKeys(x.Got, r.Got) &&
 			bytes.Equal(x.Lo, r.Lo) && bytes.Equal(x.Hi, r.Hi) && (x.Hi == nil) == (r.Hi == nil) {
 			return
 		}

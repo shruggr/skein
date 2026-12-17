@@ -38,7 +38,7 @@ func TestImportTable(t *testing.T) {
 			}
 			got := m.FuncImports()
 			m.Close()
-			if len(got) != 23 {
+			if len(got) != 22 {
 				t.Fatalf("%d imports", len(got))
 			}
 			if err := sameImports(got, imports()); err != nil {
@@ -404,7 +404,8 @@ func TestProgramsAndTraps(t *testing.T) {
 // class handle, method start, fields, the arrival with the whole request record) and runs start's
 // `handle` branch over the path to its done answer — more input decoded and more code run. 44576
 // until plan-ka-step-context, whose step input holds no `at` and no `self`: less input decoded.
-const passFuel = int64(40017)
+// 40017 until the chain facts (next.wasm without its chain-source reads: less code).
+const passFuel = int64(39985)
 
 // clockFuel, clockRead: clock.wasm run as a handler step at 1 ms — its fuel (the step's `fuel`) and its
 // two clock readings (the step's kept stderr), pinned here

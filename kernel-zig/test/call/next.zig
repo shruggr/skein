@@ -29,7 +29,7 @@
 //!   fakepass    a check passing data that names a principal: {pass: {principal: <a 33-byte key>}}
 //!               (opaque data: it proves no sender)
 //!   srcevents   the `facts` import with the arg's `frame`, else the row's `frame` setting (default
-//!               {name: "next/ping", latest: true}; a `source` in it reads that source's facts): as a check, a
+//!               {name: "next/ping", latest: true}): as a check, a
 //!               refusal saying what it saw — {refuse: {status: 418, code: "ERR_SEEN", reason: "rows
 //!               <n> <last row's name | ->" | "error <the import's error>"}}; as a read or a plain
 //!               call, {status: 200, body: dag-cbor {rows} | {error}}
@@ -102,9 +102,8 @@
 //!   emitkey     states a message to a key: answers with the error
 //!   emitname    states a fact named by the body (design 2d: one not under the app is refused; a
 //!               body ending "+app" also asks for app "kernel"): answers {error} or {emitted}
-//!   event       an event row's handler (a ping route's): writes the firing's record to next/event/v
-//!   srcstep     the `facts` import from a step with {source: "chain", name: "chain/tip", latest:
-//!               true}: answers {rows} | {error}
+//!   event       a delivery's handler (a subscription's route): writes the firing's record to
+//!               next/event/v
 //!   sign        design 6: sign(<the request's body: a BRC-100 request frame>) — path …-incall:
 //!               through an in-VM call of this program's `signin` — → the signing thread; refused:
 //!               answers {error}; path …-nowait answers {thread}; else waits on it, method `signed`:
@@ -801,13 +800,6 @@ fn start(a: std.mem.Allocator, class: []const u8, arr: Value, req: Value, path: 
         const b = cbor.encode(a, m.value()) catch fail("encode");
         const n = sk.state(b.ptr, @intCast(b.len), &scratch, 0);
         return answer(a, wrap(a, if (n < 0) "error" else "emitted", cbor.string(if (n < 0) lastError() else "")));
-    }
-    if (eql(u8, class, "srcstep")) {
-        var q = cbor.MapBuilder.init(a);
-        q.put("source", cbor.string("chain")) catch fail("oom");
-        q.put("name", cbor.string("chain/tip")) catch fail("oom");
-        q.put("latest", .{ .bool = true }) catch fail("oom");
-        return answer(a, seenValue(a, eventsWith(a, q.value())));
     }
     if (eql(u8, class, "sign")) {
         const frame = body orelse fail("sign: no body");

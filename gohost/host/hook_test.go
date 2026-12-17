@@ -183,9 +183,9 @@ func TestStockServices(t *testing.T) {
 				} else if len(rec.got) != 0 {
 					t.Fatal("a service not given was told")
 				}
-				// Following: a submit to the fixture app states the instance's follow fact of its
-				// transaction (the chain app's chain/tx/<txid>), told to the service; the proof restates
-				// it and the fixture app's subscription to it is delivered (the follower).
+				// A submit to the fixture app records its transaction (the chain app's chain/tx/<txid>),
+				// told to the service; the proof is the chain app's chain/proof/<txid>, chain/tx stated
+				// once (it does not change).
 				v.txstatus("ts")
 				f := v.chain.Fund(1)
 				v.headers(v.chain.Mine(f))
@@ -202,8 +202,8 @@ func TestStockServices(t *testing.T) {
 					t.Fatal(err)
 				}
 				v.wantStatus("ts", *tx.TxID(), proven)
-				if withHook && len(rec.facts("ts", store.ChainTxPrefix+tx.TxID().String())) != 2 {
-					t.Fatalf("the service was told %d versions of the follow fact, want 2", len(rec.facts("ts", store.ChainTxPrefix+tx.TxID().String())))
+				if withHook && len(rec.facts("ts", store.ChainTxPrefix+tx.TxID().String())) != 1 {
+					t.Fatalf("the service was told %d versions of chain/tx, want 1", len(rec.facts("ts", store.ChainTxPrefix+tx.TxID().String())))
 				}
 			})
 		}

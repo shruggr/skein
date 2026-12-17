@@ -19,6 +19,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "cbor", .module = sdk.module("cbor") },
             .{ .name = "sk", .module = sdk.module("sk") },
             .{ .name = "chain", .module = sdk.module("chain") },
+            .{ .name = "beef_name", .module = sdk.module("beef_name") },
         },
     }) });
     b.installArtifact(exe);

@@ -631,9 +631,10 @@ func (v *env) txstatus(h string) {
 	v.started = append(v.started, h)
 }
 
-// statusOf: what h recorded of txid (GET /txstatus/tx/<hex>): {txid, submitted, followed, heard} —
-// followed: the follow fact chain/tx/<txid>'s latest ("beef": a typed BEEF; "zero": the zero hash);
-// heard: the word the class status recorded of its last restatement ("beef", "zero"; nil: none).
+// statusOf: what h recorded of txid (GET /txstatus/tx/<hex>): {txid, submitted, followed, proof,
+// heard} — followed: chain/tx/<txid>'s latest ("tx": the transaction's block; "zero": the zero hash);
+// proof: chain/proof/<txid>'s latest ("bump", "zero"; nil: none); heard: the word the class status
+// recorded of chain/tx's last restatement ("tx", "zero"; nil: none).
 func (v *env) statusOf(h string, txid chainhash.Hash) map[string]any {
 	v.t.Helper()
 	r := v.get("/@" + h + "/txstatus/tx/" + txid.String())
@@ -643,17 +644,17 @@ func (v *env) statusOf(h string, txid chainhash.Hash) map[string]any {
 
 // The states a test waits for, in what txstatus records of a transaction.
 const (
-	followed = "followed" // h follows it: its follow fact is the BEEF its admitting step stated, nothing heard
-	proven   = "proven"   // the chain app restated the follow fact, a BEEF (the proof's), and status heard it
-	zeroed   = "zeroed"   // the chain app restated the follow fact with the zero hash (a rejection), heard
+	followed = "followed" // h holds it: chain/tx is the transaction its submit recorded, no proof
+	proven   = "proven"   // the chain app stated its proof (chain/proof a BUMP record), chain/tx the transaction
+	zeroed   = "zeroed"   // the chain app restated chain/tx with the zero hash (a rejection), heard
 )
 
 // stateOf: which of the states h's record of txid is ("" none).
 func stateOf(m map[string]any) string {
 	switch {
-	case m["followed"] == "beef" && m["heard"] == nil:
+	case m["followed"] == "tx" && m["proof"] == nil && m["heard"] == nil:
 		return followed
-	case m["followed"] == "beef" && m["heard"] == "beef":
+	case m["followed"] == "tx" && m["proof"] == "bump":
 		return proven
 	case m["followed"] == "zero" && m["heard"] == "zero":
 		return zeroed
@@ -662,6 +663,36 @@ func stateOf(m map[string]any) string {
 }
 
 // wantStatus: within 10 s, h records txid in the state want.
+// txHeld: h's latest chain/tx/<txid> is the transaction (its bitcoin-tx ID), as a passing submit
+// records it.
+func (v *env) txHeld(h string, txid chainhash.Hash) bool {
+	v.t.Helper()
+	held := false
+	if err := v.h.Pool().View(context.Background(), h, func(s store.View) error {
+		f, ok, err := store.Latest(s, "chain/tx/"+txid.String())
+		held = ok && f.Record.Equals(chain.TxCID(txid))
+		return err
+	}); err != nil {
+		v.t.Fatal(err)
+	}
+	return held
+}
+
+// waitProof: h's chain app has stated txid's proof (chain/proof/<txid> a BUMP record): the
+// chain-status service's message for a transaction proven when it was recorded comes after the
+// submit. A lookup's BEEF is built from what the instance holds, so it waits for the proofs.
+func (v *env) waitProof(h string, txid chainhash.Hash) {
+	v.t.Helper()
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if rec, ok := v.latestRecord(h, "chain/proof/"+txid.String()); ok && rec["root"] != nil {
+			return
+		}
+		if time.Now().After(end) {
+			v.t.Fatalf("%s: no chain/proof of %s", h, txid)
+		}
+	}
+}
+
 func (v *env) wantStatus(h string, txid chainhash.Hash, want string) {
 	v.t.Helper()
 	for end := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {

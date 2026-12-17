@@ -10,12 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/block"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -204,7 +206,7 @@ func taken(ds []delivered) int {
 }
 
 func proofPath(txid chainhash.Hash) string { return ProofPath + txid.String() + "/" }
-func stalePath(txid chainhash.Hash) string { return StalePath + txid.String() + "/" }
+func headerPath(n uint32) string           { return HeaderPath + strconv.FormatUint(uint64(n), 10) + "/" }
 func spendPath(txid chainhash.Hash, vout uint32) string {
 	return fmt.Sprintf("%s%s.%d/", SpendPath, txid, vout)
 }
@@ -392,62 +394,65 @@ func (w *world) versions(h, name string) []cid.Cid {
 	return out
 }
 
-// follows: every version of h's follow fact of txid, oldest first.
+// follows: every version of h's chain/tx/<txid> (the transaction's block, or zeros), oldest first.
 func (w *world) follows(h string, txid chainhash.Hash) []cid.Cid {
 	return w.versions(h, FollowName(txid))
 }
 
+// proofName: an instance's proof fact of txid, chain/proof/<txid hex>.
+func proofName(txid chainhash.Hash) string { return "chain/proof/" + txid.String() }
+
+// proofs: every version of h's chain/proof/<txid> (a BUMP record, or zeros), oldest first.
+func (w *world) proofs(h string, txid chainhash.Hash) []cid.Cid {
+	return w.versions(h, proofName(txid))
+}
+
+// spendName: an instance's spend fact of txid.vout.
+func spendName(txid chainhash.Hash, vout uint32) string {
+	return fmt.Sprintf("chain/spend/%s.%d", txid, vout)
+}
+
 // spends: every version of h's spend fact of txid.vout, oldest first.
 func (w *world) spends(h string, txid chainhash.Hash, vout uint32) []cid.Cid {
-	return w.versions(h, fmt.Sprintf("%s%s.%d", store.ChainSpendPrefix, txid, vout))
+	return w.versions(h, spendName(txid, vout))
 }
 
-// beefAt: the BEEF object a follow fact version c names, read from h's set — the record {form:
-// "beef", txid, beef: <the object: {kind, version, txs: [bitcoin-tx IDs], marks: [<bump index> |
-// null], bumps}>} — or nil: c is the zero hash (no BEEF).
-func (w *world) beefAt(h string, c cid.Cid) map[string]any {
-	w.t.Helper()
-	if chain.IsZero(c) {
-		return nil
-	}
-	var out map[string]any
-	if err := w.p.View(w.ctx, h, func(v store.View) error {
-		rec, err := record(v, c)
-		if err != nil || rec == nil || rec["form"] != "beef" {
-			return fmt.Errorf("no BEEF record: %v %v", rec, err)
-		}
-		o, _ := rec["beef"].(cid.Cid)
-		out, err = record(v, o)
-		if err != nil || out == nil {
-			return fmt.Errorf("no BEEF object %s: %v", o, err)
-		}
-		return nil
-	}); err != nil {
-		w.t.Fatalf("%s: %s: %v", h, c, err)
-	}
-	return out
+// heightName: an instance's by-height fact, chain/height/<n, 10 digits>.
+func heightName(n uint32) string { return fmt.Sprintf("%s%010d", store.ChainHeightPrefix, n) }
+
+// heights: every version of h's chain/height/<n> (the merkle roots it took at n), oldest first.
+func (w *world) heights(h string, n uint32) []cid.Cid {
+	return w.versions(h, heightName(n))
 }
 
-// provenIn: whether the BEEF a follow fact version c names carries txid's BUMP (its transaction's
-// mark names a bump).
-func (w *world) provenIn(h string, c cid.Cid, txid chainhash.Hash) bool {
-	w.t.Helper()
-	b := w.beefAt(h, c)
-	if b == nil {
-		w.t.Fatalf("%s: %s is no BEEF", h, c)
+// rootID: the bitcoin-tx ID of a header's merkle root (as the header type hands it).
+func rootID(t testing.TB, raw []byte) cid.Cid {
+	t.Helper()
+	hd, err := block.NewHeaderFromBytes(raw)
+	if err != nil {
+		t.Fatal(err)
 	}
-	txs, _ := b["txs"].([]any)
-	marks, _ := b["marks"].([]any)
-	for i, x := range txs {
-		if id, ok := x.(cid.Cid); ok && id.Equals(chain.TxCID(txid)) {
-			if i >= len(marks) {
-				w.t.Fatalf("%s: the BEEF %s has no mark for %s", h, c, txid)
-			}
-			return marks[i] != nil
+	return chain.TxCID(hd.MerkleRoot)
+}
+
+// child: a regtest header over a block with no transaction of ours, linking to the header prev at
+// height-1 (a branch the test's chain no longer tracks).
+func child(t testing.TB, prev []byte, height uint32) []byte {
+	t.Helper()
+	p, err := block.NewHeaderFromBytes(prev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r chainhash.Hash
+	r[0], r[1] = byte(height), 0xc1
+	h := block.Header{Version: 1, PrevHash: p.Hash(), MerkleRoot: r, Timestamp: 1296688602 + 600*height + 1, Bits: 0x207fffff}
+	for {
+		hash := h.Hash()
+		if hash[31] < 0x7f { // under the regtest target (0x7fffff…)
+			return h.Bytes()
 		}
+		h.Nonce++
 	}
-	w.t.Fatalf("%s: the BEEF %s does not carry %s", h, c, txid)
-	return false
 }
 
 // waitFor: ok comes true.
@@ -582,10 +587,11 @@ func (w *world) tellAgain() {
 }
 
 // A PROOF TO EVERY FOLLOWER, ONCE (successor of the status-answer repeat test): a follower's submit
-// asks for nothing (no proof held); the transaction mined, its proof fact's save brings ONE proof
-// message, POST /chain/proof/<txid>/<v> (v: the proof fact's version), taken: the follow fact restated
-// as the transaction's BEEF with its BUMP. Every save told again from the start: each message again
-// is the same path, the same request (no step written, the follow fact unchanged).
+// records the transaction (chain/tx/<txid> = its block) and asks for nothing of it (no proof held);
+// the transaction mined, its proof fact's save brings ONE proof message, POST /chain/proof/<txid>/<v>
+// (v: the proof fact's version), taken: chain/proof/<txid> = the BUMP record, chain/tx untouched.
+// Every save told again from the start: each message again is the same path, the same request (no
+// step written).
 func TestProofToEveryFollowerOnce(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
@@ -594,29 +600,34 @@ func TestProofToEveryFollowerOnce(t *testing.T) {
 		a := w.c.Spend(f, 0, 900, nil)
 		w.submit("ts", a)
 		w.quiet()
-		if ds := w.deliveries("ts", ""); len(ds) != 0 {
+		if ds := w.deliveries("ts", proofPath(*a.TxID())); len(ds) != 0 {
 			t.Fatalf("delivered before a proof: %+v", ds)
 		}
-		if fs := w.follows("ts", *a.TxID()); len(fs) != 1 || w.provenIn("ts", fs[0], *a.TxID()) {
-			t.Fatalf("the submit's follow fact: %v", fs)
+		if fs := w.follows("ts", *a.TxID()); len(fs) != 1 || !fs[0].Equals(chain.TxCID(*a.TxID())) || len(w.proofs("ts", *a.TxID())) != 0 {
+			t.Fatalf("the submit's chain/tx: %v", fs)
 		}
 		w.mine(a)
-		fs := w.waitVersions("ts", FollowName(*a.TxID()), 2)
-		if !w.provenIn("ts", fs[1], *a.TxID()) {
-			t.Fatal("the proof's restatement carries no BUMP")
+		ps := w.waitVersions("ts", proofName(*a.TxID()), 1)
+		if chain.IsZero(ps[0]) || !w.holds("ts", ps[0]) {
+			t.Fatalf("the proof: %v", ps)
 		}
 		w.quiet()
+		if fs := w.follows("ts", *a.TxID()); len(fs) != 1 {
+			t.Fatalf("chain/tx restated by the proof: %v", fs)
+		}
 		pf, err := w.svc.Latest(chain.ProofTxName(*a.TxID()))
 		if err != nil || pf == nil {
 			t.Fatalf("%v %v", pf, err)
 		}
 		want := fmt.Sprintf("%s%d", proofPath(*a.TxID()), pf.Version)
-		ds := w.deliveries("ts", "")
+		ds := w.deliveries("ts", proofPath(*a.TxID()))
 		if len(ds) != 1 || ds[0].path != want || ds[0].code != "" || ds[0].err != nil {
 			t.Fatalf("%+v, want one taken delivery of %s", ds, want)
 		}
-		steps := w.steps("ts")
-		// Every save told again.
+		facts := w.chainFacts("ts")
+		// Every save told again: each message again is the same request; a header message the
+		// instance never had (its height fact stated after the header's save) is new and states
+		// nothing.
 		n := len(w.got)
 		w.tellAgain()
 		again := w.got[n:]
@@ -624,12 +635,12 @@ func TestProofToEveryFollowerOnce(t *testing.T) {
 			t.Fatal("nothing told again")
 		}
 		for _, d := range again {
-			if d.handle != "ts" || d.path != want || d.err != nil || d.code != "" {
-				t.Fatalf("a repeat: %+v, want %s taken as the same request", d, want)
+			if d.handle != "ts" || d.err != nil || d.code != "" {
+				t.Fatalf("a repeat: %+v, want each taken as the same request", d)
 			}
 		}
-		if w.steps("ts") != steps || len(w.follows("ts", *a.TxID())) != 2 {
-			t.Fatal("a repeat wrote")
+		if got := w.chainFacts("ts"); got != facts {
+			t.Fatalf("a repeat stated: %d chain facts, were %d (%+v)", got, facts, again)
 		}
 	})
 }
@@ -662,27 +673,28 @@ func TestRefusedProof(t *testing.T) {
 		if code := w.deliver("ts", message(path, bad)); code != "ERR_PROOF" {
 			t.Fatalf("a BUMP of another root: %q", code)
 		}
-		if fs := w.follows("ts", *a.TxID()); len(fs) != 1 || w.steps("ts") != steps {
-			t.Fatalf("a refused proof wrote: %v", fs)
+		if ps := w.proofs("ts", *a.TxID()); len(ps) != 0 || w.steps("ts") != steps {
+			t.Fatalf("a refused proof wrote: %v", ps)
 		}
 		if code := w.deliver("ts", message(path, bump)); code != "" {
 			t.Fatalf("the chain's BUMP: %q", code)
 		}
-		if fs := w.waitVersions("ts", FollowName(*a.TxID()), 2); !w.provenIn("ts", fs[1], *a.TxID()) {
-			t.Fatalf("the chain's BUMP not taken: %v", fs)
+		if ps := w.waitVersions("ts", proofName(*a.TxID()), 1); chain.IsZero(ps[0]) {
+			t.Fatalf("the chain's BUMP not taken: %v", ps)
 		}
 	})
 }
 
-// SEVERAL FOLLOWERS, A STALE PROOF, A RE-PROOF: three instances follow one transaction (each submits
-// it); a fourth follows the transaction it spends (holding, once it is proven, the spend fact of that
-// output). Mined: each follower takes the proof once, the fourth the spend message. A heavier branch
-// replaces the header it was proven under: the STALE message (its body the header now best at that
-// height) reaches the three followers and the holder of the spend of its input; each follower's follow
-// fact goes back to its first statement (no BUMP), the holder's spend fact to the zero hash. Proven
-// again on the new branch: a RE-PROOF, a new save, so a path whose /<v> differs from the first proof's;
-// each follower takes it, the holder the spend message again.
-func TestSeveralFollowersStaleAndReproof(t *testing.T) {
+// SEVERAL FOLLOWERS, A HEADER REPLACING THE ROOT, A RE-PROOF: three instances submit one transaction;
+// a fourth submits the transaction it spends. Every BEEF carries that parent, so all four hold it.
+// Mined: each of the three takes the proof once; all four take the spend message of the parent's
+// output (chain/spend, chain/root and chain/height stated). A heavier branch replaces the header the
+// proof was under: the HEADER message POST /chain/header/<n>/<v> (its body the header now best at n)
+// reaches every instance holding chain/height/<n>, the four; each states the new root at n, each of
+// the three zeroes its proof — the transaction itself stays (chain/tx untouched) — and all four zero
+// the spend naming it. Proven again on the new branch: a RE-PROOF, a new save, so a path whose /<v>
+// differs from the first proof's; each of the three takes it, all four the spend message again.
+func TestSeveralFollowersHeaderAndReproof(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
 		f := w.funded(1)
@@ -697,18 +709,21 @@ func TestSeveralFollowersStaleAndReproof(t *testing.T) {
 		if got, err := s.Holders(FollowName(*tx.TxID())); err != nil || len(got) != 3 {
 			t.Fatalf("followers %v %v", got, err)
 		}
-		spend := fmt.Sprintf("%s%s.0", store.ChainSpendPrefix, f.TxID())
+		all := append([]string{"s"}, hs...)
 		base := w.c.Height()
+		n := base + 1
 		w.mine(tx)
 		for _, h := range hs {
-			w.waitVersions(h, FollowName(*tx.TxID()), 2)
+			w.waitVersions(h, proofName(*tx.TxID()), 1)
 		}
-		if sp := w.waitVersions("s", spend, 1); !sp[0].Equals(chain.TxCID(*tx.TxID())) {
-			t.Fatalf("the spend fact names %s", sp[0])
+		for _, h := range all {
+			if sp := w.waitVersions(h, spendName(*f.TxID(), 0), 1); !sp[0].Equals(chain.TxCID(*tx.TxID())) {
+				t.Fatalf("%s: the spend fact names %s", h, sp[0])
+			}
 		}
 		w.quiet()
-		if got, err := s.Holders(spend); err != nil || len(got) != 1 || got[0] != "s" {
-			t.Fatalf("holders of %s: %v %v", spend, got, err)
+		if got, err := s.Holders(heightName(n)); err != nil || len(got) != 4 {
+			t.Fatalf("holders of %s: %v %v", heightName(n), got, err)
 		}
 		first := map[string]string{}
 		for _, h := range hs {
@@ -729,19 +744,27 @@ func TestSeveralFollowersStaleAndReproof(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, h := range hs {
-			fs := w.waitVersions(h, FollowName(*tx.TxID()), 3)
-			if !fs[2].Equals(fs[0]) || w.provenIn(h, fs[2], *tx.TxID()) {
-				t.Fatalf("%s: the stale restatement is not the first statement: %v", h, fs)
+			ps := w.waitVersions(h, proofName(*tx.TxID()), 2)
+			if chain.IsZero(ps[0]) || !chain.IsZero(ps[1]) {
+				t.Fatalf("%s: the proof after the header: %v", h, ps)
+			}
+			if fs := w.follows(h, *tx.TxID()); len(fs) != 1 || chain.IsZero(fs[0]) {
+				t.Fatalf("%s: the transaction after the header: %v", h, fs)
 			}
 		}
-		if sp := w.waitVersions("s", spend, 2); !chain.IsZero(sp[1]) {
-			t.Fatalf("the spend fact after the stale proof: %s", sp[1])
+		for _, h := range all {
+			if sp := w.waitVersions(h, spendName(*f.TxID(), 0), 2); !chain.IsZero(sp[1]) {
+				t.Fatalf("%s: the spend fact after the header: %s", h, sp[1])
+			}
+			if hv := w.waitVersions(h, heightName(n), 2); !hv[1].Equals(rootID(t, e)) {
+				t.Fatalf("%s: chain/height after the header: %v", h, hv)
+			}
 		}
 		w.quiet()
-		for _, h := range append(hs, "s") {
-			ds := w.deliveries(h, stalePath(*tx.TxID()))
+		for _, h := range all {
+			ds := w.deliveries(h, headerPath(n))
 			if len(ds) != 1 || taken(ds) != 1 {
-				t.Fatalf("%s's stale messages: %+v", h, ds)
+				t.Fatalf("%s's header messages: %+v", h, ds)
 			}
 		}
 		// Proven again on the new branch.
@@ -749,13 +772,18 @@ func TestSeveralFollowersStaleAndReproof(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, h := range hs {
-			fs := w.waitVersions(h, FollowName(*tx.TxID()), 4)
-			if !w.provenIn(h, fs[3], *tx.TxID()) || fs[3].Equals(fs[1]) {
-				t.Fatalf("%s: the re-proof's restatement: %v", h, fs)
+			ps := w.waitVersions(h, proofName(*tx.TxID()), 3)
+			if chain.IsZero(ps[2]) || ps[2].Equals(ps[0]) {
+				t.Fatalf("%s: the re-proof: %v", h, ps)
+			}
+			if hv := w.waitVersions(h, heightName(base+2), 1); !hv[0].Equals(rootID(t, m)) {
+				t.Fatalf("%s: chain/height at the re-proof: %v", h, hv)
 			}
 		}
-		if sp := w.waitVersions("s", spend, 3); !sp[2].Equals(chain.TxCID(*tx.TxID())) {
-			t.Fatalf("the spend fact after the re-proof: %s", sp[2])
+		for _, h := range all {
+			if sp := w.waitVersions(h, spendName(*f.TxID(), 0), 3); !sp[2].Equals(chain.TxCID(*tx.TxID())) {
+				t.Fatalf("%s: the spend fact after the re-proof: %s", h, sp[2])
+			}
 		}
 		w.quiet()
 		for _, h := range hs {
@@ -770,13 +798,132 @@ func TestSeveralFollowersStaleAndReproof(t *testing.T) {
 	})
 }
 
+// A HEADER REPLACING A ROOT, THE ROOT COMING BACK, A MISSED FLIP, A SUPERSEDED HEADER: tx proven
+// under A at n. A heavier branch B at n: the header message (B) zeroes the proof and the spend naming
+// tx; chain/height/<n> = [A, B]; the transaction stays. A's branch heavier again: the header message
+// (A) states chain/height/<n> = A again and the BUMP under A again (its first version's ID); the
+// spend comes back by the chain's own spend message. Then B → A again while the service does not
+// run (a missed flip): both header messages carry A, which is latest already: nothing stated. B's
+// header delivered now (no longer best at n): refused by the chain, nothing written.
+func TestHeaderRootBackAndMissedFlip(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		f := w.funded(1)
+		w.boot("ts")
+		tx := w.c.Spend(f, 0, 900, nil)
+		w.submit("ts", tx)
+		base := w.c.Height()
+		n := base + 1
+		hA := w.c.Mine(tx)
+		bumpA := tx.MerklePath.Bytes()
+		if _, err := w.svc.TakeHeaders(w.ctx, n, [][]byte{hA}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.svc.OfferProof(w.ctx, *tx.TxID(), bumpA); err != nil {
+			t.Fatal(err)
+		}
+		P := w.waitVersions("ts", proofName(*tx.TxID()), 1)[0]
+		w.waitVersions("ts", spendName(*f.TxID(), 0), 1)
+		w.quiet()
+		A := rootID(t, hA)
+		if hv := w.heights("ts", n); len(hv) != 1 || !hv[0].Equals(A) {
+			t.Fatalf("chain/height at the proof: %v", hv)
+		}
+
+		// B, heavier, at n.
+		w.c.Fork(base)
+		hB, hB2 := w.c.Empty(), w.c.Empty()
+		if _, err := w.svc.TakeHeaders(w.ctx, n, [][]byte{hB, hB2}); err != nil {
+			t.Fatal(err)
+		}
+		if ps := w.waitVersions("ts", proofName(*tx.TxID()), 2); !chain.IsZero(ps[1]) {
+			t.Fatalf("the proof under B: %v", ps)
+		}
+		if sp := w.waitVersions("ts", spendName(*f.TxID(), 0), 2); !chain.IsZero(sp[1]) {
+			t.Fatalf("the spend under B: %v", sp)
+		}
+		w.quiet()
+		if hv := w.heights("ts", n); len(hv) != 2 || !hv[1].Equals(rootID(t, hB)) {
+			t.Fatalf("chain/height under B: %v", hv)
+		}
+		if fs := w.follows("ts", *tx.TxID()); len(fs) != 1 || chain.IsZero(fs[0]) {
+			t.Fatalf("the transaction under B: %v", fs)
+		}
+
+		// A's branch heavier again.
+		a2 := child(t, hA, n+1)
+		a3 := child(t, a2, n+2)
+		if _, err := w.svc.TakeHeaders(w.ctx, n, [][]byte{hA, a2, a3}); err != nil {
+			t.Fatal(err)
+		}
+		if ps := w.waitVersions("ts", proofName(*tx.TxID()), 3); !ps[2].Equals(P) {
+			t.Fatalf("the proof with A back: %v, want its first version %s", ps, P)
+		}
+		if sp := w.waitVersions("ts", spendName(*f.TxID(), 0), 3); !sp[2].Equals(chain.TxCID(*tx.TxID())) {
+			t.Fatalf("the spend with A back: %v", sp)
+		}
+		w.quiet()
+		if hv := w.heights("ts", n); len(hv) != 3 || !hv[2].Equals(A) {
+			t.Fatalf("chain/height with A back: %v", hv)
+		}
+		if ps := w.proofs("ts", *tx.TxID()); len(ps) != 3 {
+			t.Fatalf("the proof restated twice: %v", ps)
+		}
+
+		// A missed flip: B heavier, then A heavier, while the service does not run.
+		steps := w.steps("ts")
+		w.close()
+		w.c.Fork(base)
+		var bs [][]byte
+		for i := 0; i < 4; i++ {
+			bs = append(bs, w.c.Empty())
+		}
+		if _, err := w.svc.TakeHeaders(w.ctx, n, bs); err != nil {
+			t.Fatal(err)
+		}
+		a4 := child(t, a3, n+3)
+		a5 := child(t, a4, n+4)
+		if _, err := w.svc.TakeHeaders(w.ctx, n, [][]byte{hA, a2, a3, a4, a5}); err != nil {
+			t.Fatal(err)
+		}
+		if hd, err := w.svc.HeaderAt(n); err != nil || rootID(t, hd) != A {
+			t.Fatalf("A not best at n: %v", err)
+		}
+		before := len(w.got)
+		w.service()
+		w.quiet()
+		if ds := w.got[before:]; len(ds) == 0 {
+			t.Fatal("nothing delivered after the flips")
+		}
+		for _, d := range w.got[before:] {
+			if d.err != nil || d.code != "" {
+				t.Fatalf("a delivery after the flips: %+v", d)
+			}
+		}
+		if len(w.heights("ts", n)) != 3 || len(w.proofs("ts", *tx.TxID())) != 3 || len(w.spends("ts", *f.TxID(), 0)) != 3 {
+			t.Fatalf("a missed flip stated: heights %v proofs %v", w.heights("ts", n), w.proofs("ts", *tx.TxID()))
+		}
+
+		// B's header now: superseded, refused by the chain; nothing written.
+		steps = w.steps("ts")
+		if code := w.deliver("ts", message(headerPath(n)+"99", hB)); code == "" {
+			t.Fatal("a superseded header taken")
+		}
+		if w.steps("ts") != steps || len(w.heights("ts", n)) != 3 || len(w.proofs("ts", *tx.TxID())) != 3 {
+			t.Fatal("a superseded header wrote")
+		}
+	})
+}
+
 // A HEAVIER BRANCH SHORTER THAN OURS: a transaction proven two blocks above the fork, a branch of one
 // harder header from the fork (more work, a lower tip) — the best chain has no header at the proof's
-// height. The STALE message is sent all the same, its body the new tip's header; the follower's chain
-// app asks the chain about the proof it holds, the chain refuses it (not on the active chain), and the
-// follow fact goes back to its first statement, the spend fact of its input to the zero hash. Before
-// the reorg, a stale message while the proof is still on the active chain states nothing.
-func TestShorterHeavierBranchStale(t *testing.T) {
+// height. The HEADER message for that height is sent all the same, its body the new tip's header; the
+// chain passes it at the tip's height, not n, so the instance's chain app asks the chain again about
+// each proof it holds at n: the follower's proof is refused (not on the active chain) and zeroed, its
+// transaction kept; the holder of the spend of its input (no proof of the spender held) asks with the
+// BUMP its spend message carried: refused, the spend zeroed. Before the reorg, a header message while
+// the proof is still on the active chain states nothing.
+func TestShorterHeavierBranchHeader(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
 		f := w.funded(1)
@@ -785,28 +932,27 @@ func TestShorterHeavierBranchStale(t *testing.T) {
 		w.boot("a")
 		tx := w.c.Spend(f, 0, 900, nil)
 		w.submit("a", tx)
-		spend := fmt.Sprintf("%s%s.0", store.ChainSpendPrefix, f.TxID())
 		base := w.c.Height()
 		if _, err := w.svc.TakeHeaders(w.ctx, base+1, [][]byte{w.c.Empty()}); err != nil {
 			t.Fatal(err)
 		}
 		w.mine(tx) // at base+2
-		w.waitVersions("a", FollowName(*tx.TxID()), 2)
-		w.waitVersions("s", spend, 1)
+		w.waitVersions("a", proofName(*tx.TxID()), 1)
+		w.waitVersions("s", spendName(*f.TxID(), 0), 1)
 		w.quiet()
 
-		// Still on the active chain: a stale message (the tip's header) states nothing.
+		// Still on the active chain: a header message (the tip's) states nothing.
 		tip, err := w.svc.HeaderAt(w.svc.Tip().Height)
 		if err != nil || tip == nil {
 			t.Fatalf("%v %v", tip, err)
 		}
 		steps := w.steps("a")
-		if code := w.deliver("a", message(stalePath(*tx.TxID())+"0", tip)); code != "" {
-			t.Fatalf("a stale message over a proof on the active chain: %q", code)
+		if code := w.deliver("a", message(headerPath(base+2)+"0", tip)); code != "" {
+			t.Fatalf("a header message over a proof on the active chain: %q", code)
 		}
 		w.quiet()
-		if fs := w.follows("a", *tx.TxID()); len(fs) != 2 || !w.provenIn("a", fs[1], *tx.TxID()) || w.steps("a") != steps+2 {
-			t.Fatalf("a proof on the active chain: %v", fs)
+		if ps := w.proofs("a", *tx.TxID()); len(ps) != 1 || chain.IsZero(ps[0]) || w.steps("a") != steps+2 {
+			t.Fatalf("a proof on the active chain: %v", ps)
 		}
 
 		w.c.Fork(base)
@@ -816,18 +962,20 @@ func TestShorterHeavierBranchStale(t *testing.T) {
 		if h, err := w.svc.HeaderAt(base + 2); err != nil || h != nil {
 			t.Fatalf("a header at the proof's height: %v %v", h, err)
 		}
-		fs := w.waitVersions("a", FollowName(*tx.TxID()), 3)
-		if !fs[2].Equals(fs[0]) || w.provenIn("a", fs[2], *tx.TxID()) {
-			t.Fatalf("the stale restatement is not the first statement: %v", fs)
+		if ps := w.waitVersions("a", proofName(*tx.TxID()), 2); !chain.IsZero(ps[1]) {
+			t.Fatalf("the proof after the reorg: %v", ps)
 		}
-		if sp := w.waitVersions("s", spend, 2); !chain.IsZero(sp[1]) {
-			t.Fatalf("the spend fact after the stale proof: %s", sp[1])
+		if fs := w.follows("a", *tx.TxID()); len(fs) != 1 || chain.IsZero(fs[0]) {
+			t.Fatalf("the transaction after the reorg: %v", fs)
+		}
+		if sp := w.waitVersions("s", spendName(*f.TxID(), 0), 2); !chain.IsZero(sp[1]) {
+			t.Fatalf("the spend fact after the reorg: %s", sp[1])
 		}
 		w.quiet()
 		for _, h := range []string{"a", "s"} {
-			ds := w.deliveries(h, stalePath(*tx.TxID()))
+			ds := w.deliveries(h, headerPath(base+2))
 			if len(ds) != 1 || taken(ds) != 1 {
-				t.Fatalf("%s's stale messages: %+v", h, ds)
+				t.Fatalf("%s's header messages: %+v", h, ds)
 			}
 		}
 	})
@@ -835,8 +983,8 @@ func TestShorterHeavierBranchStale(t *testing.T) {
 
 // A PROVEN SPEND (successor of the output-spent test): another instance's submit spends output 0 of a
 // followed transaction; both mined: the follower gets the SPEND message POST /chain/spend/<txid>.0/<v>,
-// its body the spender's BEEF with its BUMP, and its spend fact names the spender's transaction; the
-// follow fact is the proof's restatement, not changed by the spend.
+// its body the spender's BEEF with its BUMP, and its spend fact names the spender's transaction;
+// chain/tx is not changed by the spend.
 func TestProvenSpend(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
@@ -848,12 +996,12 @@ func TestProvenSpend(t *testing.T) {
 		sp := w.c.Spend(tx, 0, 800, nil)
 		w.submit("b", sp)
 		w.quiet()
-		if ds := w.deliveries("a", ""); len(ds) != 0 {
+		if ds := w.deliveries("a", spendPath(*tx.TxID(), 0)); len(ds) != 0 {
 			t.Fatalf("delivered for an unproven spend: %+v", ds)
 		}
 		w.mine(tx)
 		w.mine(sp)
-		got := w.waitVersions("a", fmt.Sprintf("%s%s.0", store.ChainSpendPrefix, tx.TxID()), 1)
+		got := w.waitVersions("a", spendName(*tx.TxID(), 0), 1)
 		if !got[0].Equals(chain.TxCID(*sp.TxID())) {
 			t.Fatalf("the spend fact names %s, want the spender", got[0])
 		}
@@ -863,11 +1011,11 @@ func TestProvenSpend(t *testing.T) {
 			t.Fatalf("%v %v", sf, err)
 		}
 		want := fmt.Sprintf("%s%d", spendPath(*tx.TxID(), 0), sf.Version)
-		if ds := w.deliveries("a", SpendPath); len(ds) != 1 || ds[0].path != want || taken(ds) != 1 {
+		if ds := w.deliveries("a", spendPath(*tx.TxID(), 0)); len(ds) != 1 || ds[0].path != want || taken(ds) != 1 {
 			t.Fatalf("%+v, want one taken %s", ds, want)
 		}
-		if fs := w.follows("a", *tx.TxID()); len(fs) != 2 || !w.provenIn("a", fs[1], *tx.TxID()) {
-			t.Fatalf("a's follow fact: %v", fs)
+		if fs := w.follows("a", *tx.TxID()); len(fs) != 1 || len(w.proofs("a", *tx.TxID())) != 1 {
+			t.Fatalf("a's chain/tx %v, proofs %v", fs, w.proofs("a", *tx.TxID()))
 		}
 		if !w.holds("a", chain.TxCID(*sp.TxID())) {
 			t.Fatal("a holds not the spender's transaction")
@@ -900,13 +1048,13 @@ func TestCrashRedelivers(t *testing.T) {
 	if p := w.tl.Load().Progress(Name); p > mined {
 		t.Fatalf("the progress %d passed the save %d whose delivery did not end", p, mined)
 	}
-	if n := len(w.follows("ts", *tx.TxID())); n != 1 {
+	if n := len(w.proofs("ts", *tx.TxID())); n != 0 {
 		t.Fatalf("taken before the restart: %d versions", n)
 	}
 	w.service()
-	fs := w.waitVersions("ts", FollowName(*tx.TxID()), 2)
+	w.waitVersions("ts", proofName(*tx.TxID()), 1)
 	w.quiet()
-	if !w.provenIn("ts", fs[1], *tx.TxID()) || len(w.follows("ts", *tx.TxID())) != 2 {
+	if len(w.proofs("ts", *tx.TxID())) != 1 {
 		t.Fatal("not taken once")
 	}
 }
@@ -953,7 +1101,7 @@ func TestAppServiceRequestIsNotFollowing(t *testing.T) {
 			t.Fatalf("%v", shown(e))
 		}
 		w.mine(tx)
-		w.waitVersions("ts", FollowName(*tx.TxID()), 2)
+		w.waitVersions("ts", proofName(*tx.TxID()), 1)
 		w.quiet()
 		if got, err := s.Holders(FollowName(*tx.TxID())); err != nil || len(got) != 1 || got[0] != "ts" {
 			t.Fatalf("followers %v %v", got, err)
@@ -1007,53 +1155,114 @@ func (w *world) heard(h string, txid chainhash.Hash) []map[string]any {
 	return out
 }
 
-// An app hears the chain on a transaction it handed to the chain itself: /txstatus/make's handler
-// hands A's BEEF object to the chain app's call function chain.follow (the call states the follow
-// fact; the handler subscribes); /txstatus/submit's check chain.beef hands B's (the ADMITTING step
-// states it; the handler subscribes after). Each proof message is delivered once and taken (its BUMP
-// checked by the chain app's check with the chain), the follow fact restated with the BUMP, and the
-// app's class hears that restatement, once (a BEEF). Nothing here waits on the order the host runs
-// things in: each outcome is waited for.
-func TestSubmitFromAppIsFollowed(t *testing.T) {
+// A PASSING SUBMIT RECORDS, CHECK AND STEP ALIKE, AND EVERY UPDATE FLOWS BACK: /txstatus/make's
+// handler hands A's BEEF object to the chain app's function chain.beef from its STEP; /txstatus/
+// submit's check chain.beef hands B's (the ADMITTING step). Each passing submit records
+// chain/tx/<txid> = the transaction's block for every raw transaction of its BEEF, in that one step
+// (A and its parent F at one tick; B alone, F held already), the blocks held. Then the chain's
+// updates reach the instance as requests to the chain app's routes: each proof message is taken
+// (chain/proof stated); a spend of A's output by another instance, mined: the spend message
+// (chain/spend stated); a rejection of a third transaction C, also submitted from a step: the
+// rejection statement (chain/tx zeros, the app's class hears "zero").
+func TestStepSubmitRecordsAndHearsUpdates(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
-		f := w.funded(2)
-		w.boot("ts")
-		a, b := w.c.Spend(f, 0, 900, nil), w.c.Spend(f, 1, 900, nil)
-		for _, x := range []struct {
-			path string
-			tx   *transaction.Transaction
-		}{{"/txstatus/make", a}, {"/txstatus/submit", b}} {
-			if e := w.commit("ts", x.path, chaintest.BEEF(t, x.tx)); !e.Wrote {
-				t.Fatalf("%s: %v", x.path, shown(e))
-			}
-			w.waitVersions("ts", FollowName(*x.tx.TxID()), 1)
+		bk, err := ec.NewPrivateKey()
+		if err != nil {
+			t.Fatal(err)
 		}
+		w.bootChainInstance(bk)
+		f := w.funded(3)
+		w.boot("ts")
+		a, b, c := w.c.Spend(f, 0, 900, nil), w.c.Spend(f, 1, 900, nil), w.c.Spend(f, 2, 900, nil)
+		if e := w.commit("ts", "/txstatus/make", chaintest.BEEF(t, a)); !e.Wrote {
+			t.Fatalf("make: %v", shown(e))
+		}
+		fa := w.waitVersions("ts", FollowName(*a.TxID()), 1)
+		ff := w.waitVersions("ts", FollowName(*f.TxID()), 1)
+		if !fa[0].Equals(chain.TxCID(*a.TxID())) || !ff[0].Equals(chain.TxCID(*f.TxID())) {
+			t.Fatalf("the step's statements: %v %v", fa, ff)
+		}
+		if ta, tf := w.tickOf("ts", FollowName(*a.TxID())), w.tickOf("ts", FollowName(*f.TxID())); ta != tf {
+			t.Fatalf("A at tick %d, its parent at %d: want one step", ta, tf)
+		}
+		if e := w.commit("ts", "/txstatus/submit", chaintest.BEEF(t, b)); !e.Wrote {
+			t.Fatalf("submit: %v", shown(e))
+		}
+		w.waitVersions("ts", FollowName(*b.TxID()), 1)
 		w.quiet()
-		before := map[*transaction.Transaction]int{a: len(w.heard("ts", *a.TxID())), b: len(w.heard("ts", *b.TxID()))}
+		if ff := w.follows("ts", *f.TxID()); len(ff) != 1 {
+			t.Fatalf("the parent restated: %v", ff)
+		}
+		for _, tx := range []*transaction.Transaction{f, a, b} {
+			if !w.holds("ts", chain.TxCID(*tx.TxID())) {
+				t.Fatalf("%s: not held", tx.TxID())
+			}
+		}
+		// Proofs.
 		for _, tx := range []*transaction.Transaction{a, b} {
 			w.mine(tx)
-			w.waitFor(tx.TxID().String()+" heard", func() bool { return len(w.heard("ts", *tx.TxID())) > before[tx] })
+			w.waitVersions("ts", proofName(*tx.TxID()), 1)
 		}
 		w.quiet()
 		for _, tx := range []*transaction.Transaction{a, b} {
-			ds := w.deliveries("ts", proofPath(*tx.TxID()))
-			if len(ds) != 1 || taken(ds) != 1 {
+			if ds := w.deliveries("ts", proofPath(*tx.TxID())); len(ds) != 1 || taken(ds) != 1 {
 				t.Fatalf("%s: %+v, want one proof message taken", tx.TxID(), ds)
 			}
-			fs := w.follows("ts", *tx.TxID())
-			if len(fs) != 2 || !w.provenIn("ts", fs[1], *tx.TxID()) {
-				t.Fatalf("%s: the follow fact %v", tx.TxID(), fs)
-			}
-			hs := w.heard("ts", *tx.TxID())
-			if len(hs) != before[tx]+1 || hs[len(hs)-1]["status"] != "beef" {
-				t.Fatalf("%s: heard %v (before the proof %d)", tx.TxID(), hs, before[tx])
-			}
-			if got, _ := hs[len(hs)-1]["fact"].(cid.Cid); !got.Equals(fs[1]) {
-				t.Fatalf("%s: heard %v, want the restatement %s", tx.TxID(), hs[len(hs)-1], fs[1])
-			}
 		}
+		// A spend of A's output, by another instance.
+		w.boot("o")
+		sp := w.c.Spend(a, 0, 800, nil)
+		w.submit("o", sp)
+		w.mine(sp)
+		if got := w.waitVersions("ts", spendName(*a.TxID(), 0), 1); !got[0].Equals(chain.TxCID(*sp.TxID())) {
+			t.Fatalf("the spend: %v", got)
+		}
+		// A rejection of C, submitted from a step.
+		if e := w.commit("ts", "/txstatus/make", chaintest.BEEF(t, c)); !e.Wrote {
+			t.Fatalf("make: %v", shown(e))
+		}
+		w.waitVersions("ts", FollowName(*c.TxID()), 1)
+		w.quiet()
+		w.reject(bk, *c.TxID(), "REJECTED")
+		if fs := w.waitVersions("ts", FollowName(*c.TxID()), 2); !chain.IsZero(fs[1]) {
+			t.Fatalf("C after the rejection: %v", fs)
+		}
+		w.waitFor("C's zeros heard", func() bool {
+			hs := w.heard("ts", *c.TxID())
+			return len(hs) > 0 && hs[len(hs)-1]["status"] == "zero"
+		})
 	})
+}
+
+// chainFacts: how many versions of facts under chain/ h holds.
+func (w *world) chainFacts(h string) int {
+	w.t.Helper()
+	v, err := w.s.View(h)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	defer v.Close()
+	fs, err := store.Under(v, "chain/")
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return len(fs)
+}
+
+// tickOf: the tick of h's first version of name.
+func (w *world) tickOf(h, name string) int64 {
+	w.t.Helper()
+	v, err := w.s.View(h)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	defer v.Close()
+	fa, ok, err := store.First(v, name)
+	if err != nil || !ok {
+		w.t.Fatalf("%s: no %s: %v", h, name, err)
+	}
+	return fa.Tick
 }
 
 // hookStore: the store with one hook: before the next Commit of a writer of set `on` (once), fn runs —
@@ -1099,8 +1308,8 @@ func (w *hookWriter) Commit() error {
 // call runs and writes whole; then a's write lands.
 //   - a and b admit (chain.beef) BEEFs that share their parent: both land, each set holds the parent
 //     and its own transaction (one block copy in the database: a block is stored by CID);
-//   - a and b take the same proof message of a transaction both follow: both land, each follow fact
-//     the same BEEF with its BUMP (one CID), held in each set.
+//   - a and b take the same proof message of a transaction both follow: both land, each proof fact
+//     the same BUMP record (one CID), held in each set.
 func TestSharedBlocksTwoWriters(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		hs := &hookStore{Engine: s}
@@ -1137,13 +1346,13 @@ func TestSharedBlocksTwoWriters(t *testing.T) {
 		if code := w.deliver("a", msg); code != "" || codeB != "" {
 			t.Fatalf("a %q, b %q (b's delivery runs inside a's commit)", code, codeB)
 		}
-		fa, fb := w.waitVersions("a", FollowName(*tc.TxID()), 2), w.waitVersions("b", FollowName(*tc.TxID()), 2)
-		if !fa[1].Equals(fb[1]) {
-			t.Fatalf("a %v, b %v: want the same restatement", fa, fb)
+		fa, fb := w.waitVersions("a", proofName(*tc.TxID()), 1), w.waitVersions("b", proofName(*tc.TxID()), 1)
+		if !fa[0].Equals(fb[0]) || chain.IsZero(fa[0]) {
+			t.Fatalf("a %v, b %v: want the same BUMP record", fa, fb)
 		}
 		for _, h := range []string{"a", "b"} {
-			if !w.holds(h, fa[1]) || !w.provenIn(h, fa[1], *tc.TxID()) || !w.holds(h, chain.TxCID(*tc.TxID())) {
-				t.Fatalf("%s holds not the BEEF with its BUMP and the transaction", h)
+			if !w.holds(h, fa[0]) || !w.holds(h, chain.TxCID(*tc.TxID())) {
+				t.Fatalf("%s holds not the BUMP record and the transaction", h)
 			}
 		}
 	})
@@ -1152,10 +1361,11 @@ func TestSharedBlocksTwoWriters(t *testing.T) {
 // A REJECTION: the broadcaster's rejection of a transaction two instances follow, handed to the
 // `chain` instance (its intake POST /chain/reject, signed by the broadcaster's key) is made there into
 // one signed statement, chain/rejected/<txid>; the service delivers it AS IS to each follower once:
-// taken (role chain.status: the `chain` instance's key), each follow fact restated as the zero hash.
+// taken (role chain.status: the `chain` instance's key), each chain/tx restated as the zero hash.
 // The same statement again is refused (409 ERR_REPLAYED), nothing written; every save told again
 // writes nothing. An instance that begins following the transaction after it is rejected is handed
-// the statement by the catch-up.
+// the statement by the catch-up. The transaction mined after all: the proof message shows the
+// rejection wrong, and chain/tx is stated again (the transaction's block) with chain/proof.
 func TestRejection(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
@@ -1191,7 +1401,7 @@ func TestRejection(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, h := range []string{"a", "b"} {
-			if ds := w.deliveries(h, ""); len(ds) != 1 || ds[0].path != path || taken(ds) != 1 {
+			if ds := w.deliveries(h, path); len(ds) != 1 || ds[0].path != path || taken(ds) != 1 {
 				t.Fatalf("%s: %+v, want the statement once", h, ds)
 			}
 		}
@@ -1215,14 +1425,17 @@ func TestRejection(t *testing.T) {
 			t.Fatal("the replay wrote")
 		}
 		n := len(w.got)
+		facts := map[string]int{"a": w.chainFacts("a"), "b": w.chainFacts("b")}
 		w.tellAgain()
 		for _, d := range w.got[n:] {
 			if d.err != nil || (d.code != "" && d.code != "ERR_REPLAYED") {
 				t.Fatalf("a repeat: %+v", d)
 			}
 		}
-		if w.steps("a") != steps || len(w.follows("b", *tx.TxID())) != 2 {
-			t.Fatal("a repeat wrote")
+		for h, was := range facts {
+			if got := w.chainFacts(h); got != was {
+				t.Fatalf("%s: a repeat stated: %d chain facts, were %d (%+v)", h, got, was, w.got[n:])
+			}
 		}
 		// A follower from now on: the catch-up hands it the statement.
 		w.boot("c")
@@ -1231,8 +1444,19 @@ func TestRejection(t *testing.T) {
 			t.Fatalf("c: %v", fs)
 		}
 		w.quiet()
-		if ds := w.deliveries("c", ""); len(ds) != 1 || ds[0].path != path || taken(ds) != 1 {
+		if ds := w.deliveries("c", path); len(ds) != 1 || ds[0].path != path || taken(ds) != 1 {
 			t.Fatalf("c: %+v", ds)
+		}
+		// Mined after all: restored by the proof.
+		w.mine(tx)
+		for _, h := range []string{"a", "b", "c"} {
+			fs := w.waitVersions(h, FollowName(*tx.TxID()), 3)
+			if !fs[2].Equals(chain.TxCID(*tx.TxID())) {
+				t.Fatalf("%s: chain/tx after the proof: %v", h, fs)
+			}
+			if ps := w.waitVersions(h, proofName(*tx.TxID()), 1); chain.IsZero(ps[0]) {
+				t.Fatalf("%s: the proof: %v", h, ps)
+			}
 		}
 	})
 }
@@ -1252,18 +1476,18 @@ func TestStoppedInstanceSkipped(t *testing.T) {
 		w.tl.Load().Stopped("ts")
 		w.mine(tx)
 		w.quiet()
-		if n := len(w.follows("ts", *tx.TxID())); n != 1 {
+		if n := len(w.proofs("ts", *tx.TxID())); n != 0 {
 			t.Fatalf("written while stopped: %d versions", n)
 		}
-		if ds := w.deliveries("ts", ""); taken(ds) != 0 {
+		if ds := w.deliveries("ts", proofPath(*tx.TxID())); taken(ds) != 0 {
 			t.Fatalf("taken while stopped: %+v", ds)
 		}
 		w.stopped.Delete("ts")
 		w.tl.Load().Started("ts")
-		fs := w.waitVersions("ts", FollowName(*tx.TxID()), 2)
+		ps := w.waitVersions("ts", proofName(*tx.TxID()), 1)
 		w.quiet()
-		if !w.provenIn("ts", fs[1], *tx.TxID()) {
-			t.Fatal("the proof's restatement carries no BUMP")
+		if chain.IsZero(ps[0]) {
+			t.Fatal("the proof is zeros")
 		}
 		if ds := w.deliveries("ts", proofPath(*tx.TxID())); taken(ds) != 1 {
 			t.Fatalf("%+v, want the proof taken once", ds)
@@ -1272,10 +1496,10 @@ func TestStoppedInstanceSkipped(t *testing.T) {
 }
 
 // THE CATCH-UP ON A FIRST FOLLOW: a transaction proven, an output of it spent by a proven spender,
-// before any instance follows it. An instance's first statement of the follow fact (its submit) brings
-// it, from the chain as it is, the proof message and the spend message: both taken; its follow fact
-// restated with the BUMP, its spend fact naming the spender. A later statement of the follow fact
-// (the proof's restatement) asks for nothing more.
+// before any instance follows it. An instance's first statement of chain/tx (its submit: the BEEF
+// carries the transaction proven, so no parent) brings it, from the chain as it is, the proof message
+// and the spend message: both taken; its proof fact the BUMP record, its spend fact naming the
+// spender. Nothing more is delivered.
 func TestCatchUpOnFirstFollow(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
@@ -1290,7 +1514,7 @@ func TestCatchUpOnFirstFollow(t *testing.T) {
 		w.quiet()
 		w.boot("ts")
 		w.submit("ts", tx)
-		got := w.waitVersions("ts", fmt.Sprintf("%s%s.0", store.ChainSpendPrefix, tx.TxID()), 1)
+		got := w.waitVersions("ts", spendName(*tx.TxID(), 0), 1)
 		if !got[0].Equals(chain.TxCID(*sp.TxID())) {
 			t.Fatalf("the spend fact names %s", got[0])
 		}
@@ -1305,9 +1529,8 @@ func TestCatchUpOnFirstFollow(t *testing.T) {
 		if ds := w.deliveries("ts", spendPath(*tx.TxID(), 0)); len(ds) != 1 || taken(ds) != 1 {
 			t.Fatalf("the spend: %+v", ds)
 		}
-		fs := w.follows("ts", *tx.TxID())
-		if !w.provenIn("ts", fs[len(fs)-1], *tx.TxID()) {
-			t.Fatalf("the follow fact after the catch-up: %v", fs)
+		if ps := w.waitVersions("ts", proofName(*tx.TxID()), 1); chain.IsZero(ps[0]) {
+			t.Fatalf("the proof fact after the catch-up: %v", ps)
 		}
 		if ds := w.deliveries("ts", ""); len(ds) != 2 {
 			t.Fatalf("%+v, want the proof and the spend only", ds)

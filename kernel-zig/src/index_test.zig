@@ -73,10 +73,7 @@ const Mem = struct {
     fn keyPut(ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void {
         return self(ctx).keys.put(key, value);
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .source = noSource };
-    fn noSource(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
-        return null;
-    }
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut };
     fn backend(m: *Mem) index.Backend {
         return .{ .ctx = m, .vt = &vt };
     }
@@ -312,7 +309,7 @@ fn sameRowsAt(want: []const storem.EventRow, got: []const storem.EventRow, tick:
     try sameRows(w, got);
 }
 
-test "facts rows (kernel-app, heads): a fact whose content is no dag-cbor record (a git tree) is handed by its ID, `record` null — an own lookup and another source's; a record's row as before; an absent content still NotFound" {
+test "facts rows by format: a dag-cbor record decoded; a git tree by its ID, `record` null; a bitcoin-tx block its bytes, null when not held; a zero hash null; an absent record or tree still NotFound" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -338,12 +335,22 @@ test "facts rows (kernel-app, heads): a fact whose content is no dag-cbor record
     try std.testing.expect(own[1].get("record").? == .null);
     try std.testing.expectEqualSlices(u8, tr.cid, Value.cidOf(own[1].get("id")).?);
     try std.testing.expectEqual(@as(usize, 4), own[1].map.len);
-    // Another source's rows (the chain slice's read of this store as that source).
-    const src = (try program.sourceRowsValue(a, try index.Index.sourceRead(a, mem.backend(), .{ .name = "x/", .prefix = true }))).array;
-    try std.testing.expectEqual(@as(usize, 2), src.len);
-    try std.testing.expectEqual(@as(i128, 1), src[0].get("record").?.get("v").?.int);
-    try std.testing.expect(src[1].get("record").? == .null);
-    try std.testing.expectEqualSlices(u8, tr.cid, Value.cidOf(src[1].get("cid")).?);
+    // A transaction (bitcoin-tx) held: its bytes; a merkle root (bitcoin-tx) not held: null; a
+    // zero hash: null.
+    const raw = "a transaction's bytes";
+    const txc = try cidm.ofBitcoin(a, cidm.BITCOIN_TX, raw);
+    try s.putBlock(txc, raw);
+    const root = try cidm.create(a, cidm.BITCOIN_TX, cidm.DBL_SHA2_256, &([_]u8{9} ** 32));
+    const zero = try cidm.create(a, cidm.BITCOIN_TX, cidm.DBL_SHA2_256, &([_]u8{0} ** 32));
+    _ = try step(a, &mem, ix, t, e, &.{ item("y/tx", txc), item("y/root", root), item("y/zero", zero) });
+    const by = (try program.eventsValue(a, s, .{ .name = "y/", .prefix = true })).array;
+    try std.testing.expectEqual(@as(usize, 3), by.len);
+    try std.testing.expectEqualStrings("y/tx", Value.str(by[0].get("name")).?);
+    try std.testing.expectEqualStrings(raw, by[0].get("record").?.bytes);
+    try std.testing.expectEqualStrings("y/root", Value.str(by[1].get("name")).?);
+    try std.testing.expect(by[1].get("record").? == .null);
+    try std.testing.expectEqualSlices(u8, root, Value.cidOf(by[1].get("id")).?);
+    try std.testing.expect(by[2].get("record").? == .null);
     // A content not in the store: NotFound, as before (its codec decides only whether it is decoded).
     const gone = try cidm.create(a, cidm.GIT_RAW, cidm.SHA1, &([_]u8{7} ** 20));
     _ = try step(a, &mem, ix, t, e, &.{item("x/gone", gone)});

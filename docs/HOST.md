@@ -154,9 +154,8 @@ version. Any answer from the kernel ends
 a delivery; a host fault (no answer) is retried after a back-off. Each instance's deliveries are handed
 in one at a time, in the order queued; nothing depends on that order. After a crash between the
 kernel's answer and the service's record of it, the same version is offered again: a taken version is
-refused `409 ERR_NOT_NEWER`, a refused one meets the door and its row's checks again. A subscription
-whose source is `chain` gets `{route}` only, an event row's name, and the kernel reads the chain's fact
-itself.
+refused `409 ERR_NOT_NEWER`, a refused one meets the door and its row's checks again. The source is
+always another instance; the chain's news comes by the chain-status service (CHAIN.md).
 <!-- gohost/follow/follow.go:1-55; kernel-zig/src/scheduler.zig:800-884 enterSub (skein 7b884db) -->
 
 ## Flags

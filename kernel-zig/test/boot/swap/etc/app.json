@@ -33,7 +33,7 @@
       "kind": "request",
       "path": "/amm/enable",
       "role": "user",
-      "type": "bafkreif5ijgiv4vkhr37pl6qx3e67vljxzwou5b3bfeatpsslrcrqapg4y",
+      "type": "bafkreiegzyenq2x2bfynvx3wg5xpnftxvebqkpshrc4pfzz4aaywqyr2ka",
       "checks": [
         "chain.beef",
         "amm.config.enableCheck"

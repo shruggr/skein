@@ -14,7 +14,7 @@ const shim = struct {
     extern "skein_store" fn get(store: u32, cid: [*]const u8, cid_len: usize) i32;
     extern "skein_store" fn take(ptr: [*]u8) void;
     extern "skein_store" fn has(store: u32, cid: [*]const u8, cid_len: usize) i32;
-    /// 0 put (into the host's buffer of the call); < 0 refused (a read-only source).
+    /// 0 put (into the host's buffer of the call); < 0 refused (the host's refusal).
     extern "skein_store" fn put(store: u32, cid: [*]const u8, cid_len: usize, bytes: [*]const u8, len: usize) i32;
     /// The index operations (plan-facts-index R-b). key_get: the value's length, or -1 if absent;
     /// its bytes then come from take.
@@ -23,20 +23,14 @@ const shim = struct {
     /// `limit` (0: all): the rows' length in bytes, each `u32 klen ‖ key ‖ u32 vlen ‖ value`
     /// (little-endian), by take; < 0 a store error.
     extern "skein_store" fn key_range(store: u32, lo: [*]const u8, lo_len: usize, hi: [*]const u8, hi_len: usize, limit: u32, reverse: u32) i32;
-    /// Into the host's buffer of the call: 0, or < 0 (a read-only source).
+    /// Into the host's buffer of the call: 0, or < 0 (the host's refusal).
     extern "skein_store" fn key_put(store: u32, key: [*]const u8, key_len: usize, value: [*]const u8, value_len: usize) i32;
-    /// The chain slice (the one read): a read-only store id over the chain area, `chain` (I-4:
-    /// through its gate; no instance reads another) — read with get, has, key_get, key_range and
-    /// take; < 0: no such source. No close: the host keeps it.
-    extern "skein_store" fn source(name: [*]const u8, name_len: usize) i32;
 };
 
 pub const WasmStore = struct {
     id: u32,
     alloc: std.mem.Allocator,
     ix: *index.Index,
-    /// The chain area's store (sourceFn): its puts are refused.
-    read_only: bool = false,
 
     /// The host's store `id` for one call, its index loaded (its format read).
     pub fn open(alloc: std.mem.Allocator, id: u32) !*WasmStore {
@@ -70,34 +64,7 @@ pub const WasmStore = struct {
         .keyGet = keyGetFn,
         .keyRange = keyRangeFn,
         .keyPut = keyPutFn,
-        .source = sourceFn,
     };
-
-    /// The chain area's store (the chain slice): read only, by the host's id; null: no such source.
-    fn sourceFn(_: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?index.Backend {
-        const n = shim.source(name.ptr, name.len);
-        if (n < 0) return null;
-        const s = try a.create(WasmStore);
-        s.* = .{ .id = @intCast(n), .alloc = a, .ix = undefined, .read_only = true };
-        return .{ .ctx = s, .vt = &source_vt };
-    }
-
-    /// A source's backend: reads only (a write is refused; no source of its own).
-    const source_vt = index.Backend.VT{
-        .get = getFn,
-        .has = hasFn,
-        .put = putFn,
-        .keyGet = keyGetFn,
-        .keyRange = keyRangeFn,
-        .keyPut = refusePutFn,
-        .source = noSourceFn,
-    };
-    fn noSourceFn(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
-        return null;
-    }
-    fn refusePutFn(_: *anyopaque, _: []const u8, _: []const u8) anyerror!void {
-        return error.ReadOnly;
-    }
 
     fn keyGetFn(ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
         const n = shim.key_get(self(ctx).id, key.ptr, key.len);
@@ -152,7 +119,6 @@ pub const WasmStore = struct {
     }
 
     fn putFn(ctx: *anyopaque, cid: []const u8, b: []const u8) anyerror!void {
-        if (self(ctx).read_only) return error.ReadOnly;
         if (shim.put(self(ctx).id, cid.ptr, cid.len, b.ptr, b.len) < 0) return error.Store;
     }
 };

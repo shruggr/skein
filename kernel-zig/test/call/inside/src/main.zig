@@ -10,13 +10,14 @@
 //!         every one the BEEF carries with its bytes, in wire order. For each, one step: the request
 //!         POST <route> whose body is the Subject envelope over ids[0] about it
 //!         (chain.record.Object.subjectEnvelope), then a wait on its thread. A step after the first
-//!         is handed no ids: it reads them again from `chain/tx/<the BEEF's subject>` (stated by
-//!         chain.beef when this row admitted it). Answers 200 dag-cbor {outcomes: [<each outcome as
+//!         is handed no ids: `start` states the BEEF as this app's typed fact `inside/beef` (the BEEF
+//!         type), and a later step reads it back, its ids handed with it. Answers 200 dag-cbor {outcomes: [<each outcome as
 //!         it came: {value: <the done value>} | {failed: {kind, message}}>]}.
 const std = @import("std");
 const cbor = @import("cbor");
 const sk = @import("sk");
 const chain = @import("chain");
+const beef_name = @import("beef_name");
 const Value = cbor.Value;
 
 pub fn main() u8 {
@@ -29,8 +30,6 @@ pub fn main() u8 {
 const Taking = struct {
     to: []const u8 = "",
     topics: ?[]const u8 = null,
-    /// The BEEF's own subject (display hex): `chain/tx/<it>` holds the BEEF for the later steps.
-    subject: []const u8 = "",
     /// The transactions to hand on, internal order.
     txids: []const [32]u8 = &.{},
     done: u32 = 0,
@@ -47,12 +46,6 @@ fn param(q: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn hexId(a: std.mem.Allocator, t: [32]u8) ![]const u8 {
-    var d = t;
-    std.mem.reverse(u8, &d);
-    return a.dupe(u8, &std.fmt.bytesToHex(d, .lower));
-}
-
 fn objectOf(a: std.mem.Allocator, v: Value) !chain.record.Object {
     return chain.record.Object.decode(a, try cbor.encode(a, v));
 }
@@ -66,7 +59,6 @@ fn start(f: *Taking, arr: sk.ArrivalOf(Value), s: *sk.Step) anyerror!sk.Next {
     for (req.headers) |h| if (std.ascii.eqlIgnoreCase(h.name, "x-topics")) {
         f.topics = try a.dupe(u8, h.value);
     };
-    f.subject = try hexId(a, try o.txid(a));
     var ts = std.array_list.Managed([32]u8).init(a);
     if (param(req.query, "txids")) |list| {
         var it = std.mem.splitScalar(u8, list, ',');
@@ -78,6 +70,7 @@ fn start(f: *Taking, arr: sk.ArrivalOf(Value), s: *sk.Step) anyerror!sk.Next {
         }
     } else for (b.entries) |e| if (e.raw != null) try ts.append(e.txid);
     f.txids = ts.items;
+    _ = try s.stateTyped("inside/beef", beef_name.cid, try o.wire(a));
     return hand(f, s, o, req.ids[0].cid());
 }
 
@@ -108,14 +101,14 @@ fn next(f: *Taking, arr: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
         try ans.put("body", .{ .bytes = try cbor.encode(a, body.value()) });
         return s.done(ans.value());
     }
-    // The BEEF again, and its ids, from the fact chain.beef stated over it.
+    // The BEEF again, and its ids, from this app's typed fact `start` stated.
     var q = cbor.MapBuilder.init(a);
-    try q.put("name", cbor.string(try std.mem.concat(a, u8, &.{ "chain/tx/", f.subject })));
+    try q.put("name", cbor.string("inside/beef"));
     try q.put("latest", .{ .bool = true });
     const rows = (try s.facts(q.value())).array;
-    if (rows.len == 0) return sk.report("inside.take: chain/tx of the BEEF's subject is not stated");
+    if (rows.len == 0) return sk.report("inside.take: inside/beef is not stated");
     const row = rows[rows.len - 1];
-    const ids = (row.get("ids") orelse return sk.report("inside.take: the fact is not typed")).array;
+    const ids = (row.get("ids") orelse return sk.report("inside.take: inside/beef is not typed")).array;
     return hand(f, s, try objectOf(a, row.get("record").?), Value.cidOf(ids[0]).?);
 }
 

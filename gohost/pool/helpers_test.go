@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
 	"github.com/shruggr/skein/gohost/store/pebble"
+	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
@@ -639,6 +641,19 @@ func commitOn(t testing.TB, p *Pool, h string, x arrival, e kernel.Entered) (Ent
 func enter(t testing.TB, p *Pool, h string, x arrival) (Entered, error) {
 	t.Helper()
 	return p.Enter(context.Background(), h, x.a, x.at)
+}
+
+// recorded: tx submitted to h (/txstatus/submit) and written: the instance holds it (its
+// chain/tx/<txid>), so a later BEEF carrying it states nothing for it.
+func recorded(t testing.TB, p *Pool, h string, tx *transaction.Transaction) {
+	t.Helper()
+	out, err := enter(t, p, h, request("/txstatus/submit", chaintest.BEEF(t, tx)))
+	if err != nil || !committed(out) {
+		t.Fatalf("not committed: %+v %v %s", out, err, bodyOf(out.Response))
+	}
+	if err := runDue(p, h); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // commit: the front's flow — Pool.Enter of a request of its own (its view pass, then its job), then

@@ -50,7 +50,7 @@
 // it writes one ENTRY per fact version it puts — the set's fact keys in put order, then its chain
 // part's fact keys in order; nothing for a delete, a put the same batch deleted again, or
 // a key that is no fact's — and, for each set fact whose name starts with SrvPrefix, ChainTxPrefix or
-// ChainSpendPrefix (Named), a NAME KEY naming the set (Holders). Entries and name keys are permanent: nothing
+// ChainHeightPrefix (Named), a NAME KEY naming the set (Holders). Entries and name keys are permanent: nothing
 // deletes them, DeleteSet leaves them. Numbers start at 1; an open continues after the highest
 // stored. Taking a number is a short lock on the counter: no save waits on another save's write.
 //
@@ -81,30 +81,22 @@ var (
 	// ErrNotRecord: a host record key that is empty or starts with a block, member, key, chain or
 	// save index tag.
 	ErrNotRecord = errors.New("store: not a host record key")
-	// ErrRefused: a read the write depends on changed — a chain condition, or a read of the chain
-	// area or of the writer's own keys (Range); nothing of the batch was written. The error is a
-	// *Refused naming it.
+	// ErrRefused: a read the write depends on changed — a chain condition, or a read of the
+	// writer's own keys (Range); nothing of the batch was written. The error is a *Refused naming it.
 	ErrRefused = errors.New("store: refused by the chain")
-	// ErrNotOneFact: a commit holds a read of the chain area that is not inside one fact (FactOf):
-	// there is no fact to hold it by. A caller's fault; nothing written.
-	ErrNotOneFact = errors.New("store: a held read of another source is not of one fact")
 	// ErrOneStep: a second step handed to one batch (a batch settles one step).
 	ErrOneStep = errors.New("store: a batch settles one step")
 )
 
 // Refused: the read that changed (errors.Is(err, ErrRefused)).
 type Refused struct {
-	Source string // "" a chain condition, or (Own) the writer's own read; else the Range's source (ChainSource)
-	Own    bool   // a read of the writer's own set (Range.Own)
-	Key    []byte // the chain key whose value was not the one relied on; a Range: its Lo
+	Own bool   // a read of the writer's own keys (a Range); else a chain condition
+	Key []byte // the chain key whose value was not the one relied on; a Range: its Lo
 }
 
 func (r *Refused) Error() string {
 	if r.Own {
 		return fmt.Sprintf("store: a read of the writer's own keys from %q changed", r.Key)
-	}
-	if r.Source != "" {
-		return fmt.Sprintf("store: a read of %s from %q changed", r.Source, r.Key)
 	}
 	return fmt.Sprintf("store: refused by the chain at key %q", r.Key)
 }
@@ -207,20 +199,16 @@ func JoinChain(earlier, later *ChainPart) (*ChainPart, error) {
 
 // Range: a read a write relies on, noted as what it found (design-agreed-2026-12-05 section 2b-2;
 // kernel-app-agreed-2026-12-10 section 3: "its version was x"): the query Keys(Lo, Hi, Limit,
-// Reverse) — of the writer's own set (Own) or of the chain area (Source: ChainSource; any other
-// Source is an error at the commit: no instance reads another) — and Got, the keys it answered, in the order answered: each a fact's key
+// Reverse) of the writer's own set (no instance reads another, nor the chain area) — and Got, the
+// keys it answered, in the order answered: each a fact's key
 // `v ‖ name ‖ 0 ‖ version`, a name and a version (none: nothing was there). A read by name of the
 // newest version (Reverse, Limit 1, inside the fact) is "its newest version was x" or "there was
 // none"; a range or prefix read is the names and versions it returned. At the commit the same Keys
 // are read again from the committed state; another list of keys refuses the write (ErrRefused): a
 // new name under it, a newer version of a name it returned, a name gone. A version of a fact never
 // changes once written, so its value is not compared. A single key's read (Key) is the range
-// [k, k‖0x00) with Limit 1. A read of the chain area must lie inside one fact (FactOf; else
-// ErrNotOneFact): it is held by that fact. An own read may be of any keys: the writer's own set lock
-// holds it.
+// [k, k‖0x00) with Limit 1. It may be of any keys: the writer's own set lock holds it.
 type Range struct {
-	Own     bool // a read of the writer's own set (Source empty)
-	Source  string
 	Lo, Hi  []byte // Hi nil: no upper bound
 	Limit   int    // 0: all
 	Reverse bool
@@ -251,8 +239,8 @@ func (r Range) Holds(rows []KV) bool {
 
 // KeyRange: the range a single key's read (Key) is: [k, k‖0x00), Limit 1; Got the key when it was
 // there (ok), else none.
-func KeyRange(source string, k []byte, ok bool) Range {
-	r := Range{Source: source, Lo: append([]byte(nil), k...), Hi: append(append([]byte(nil), k...), 0), Limit: 1}
+func KeyRange(k []byte, ok bool) Range {
+	r := Range{Lo: append([]byte(nil), k...), Hi: append(append([]byte(nil), k...), 0), Limit: 1}
 	if ok {
 		r.Got = [][]byte{append([]byte(nil), k...)}
 	}
@@ -260,7 +248,7 @@ func KeyRange(source string, k []byte, ok bool) Range {
 }
 
 // Writer is a set writer (Engine.Writer): a Store whose open batch can carry conditions — the chain's
-// part and reads (its own, of other sources) — and the step it settles (step.go). Its Commit takes the commit lock of the
+// part and its own reads — and the step it settles (step.go). Its Commit takes the commit lock of the
 // writer's own set, then its holds (the package comment's FACTS: one per fact, sorted, each once; the
 // step's facts exclusive), then checks every Range (read again from the committed
 // state: its keys), then every chain condition, then SETTLES the step (Settle, after the newest
@@ -377,20 +365,20 @@ type Engine interface {
 // (plan-host-events.md 9.2, `kernel/srv/<service>/<path>`). A set fact under it gets a name key.
 const SrvPrefix = "kernel/srv/"
 
-// ChainTxPrefix: the names of an instance's follow facts, `chain/tx/<txid hex>` (the chain app's
-// fact: a BEEF of the transaction, or zeros). A set fact under it gets a name key, so the chain's
+// ChainTxPrefix: the names of an instance's transactions, `chain/tx/<txid hex>` (the chain app's
+// fact: the transaction's block, or zeros). A set fact under it gets a name key, so the chain's
 // messages find every instance following a transaction.
 const ChainTxPrefix = "chain/tx/"
 
-// ChainSpendPrefix: the names of an instance's proven spends, `chain/spend/<txid hex>.<vout>` (the
-// chain app's fact: the spender's ID, or zeros). A set fact under it gets a name key, so a stale proof
-// of the spender reaches every instance holding the spend.
-const ChainSpendPrefix = "chain/spend/"
+// ChainHeightPrefix: the names of an instance's heights, `chain/height/<n, 10 digits>` (the chain
+// app's fact: the merkle roots it took at n). A set fact under it gets a name key, so a header at n
+// reaches every instance holding a proof there.
+const ChainHeightPrefix = "chain/height/"
 
 // Named: whether a set fact of this name gets a name key (Holders): a service request (SrvPrefix),
-// a follow fact (ChainTxPrefix) or a proven spend (ChainSpendPrefix).
+// a transaction (ChainTxPrefix) or a height (ChainHeightPrefix).
 func Named(name string) bool {
-	return strings.HasPrefix(name, SrvPrefix) || strings.HasPrefix(name, ChainTxPrefix) || strings.HasPrefix(name, ChainSpendPrefix)
+	return strings.HasPrefix(name, SrvPrefix) || strings.HasPrefix(name, ChainTxPrefix) || strings.HasPrefix(name, ChainHeightPrefix)
 }
 
 // Fact: one entry of the save index, a fact version a save put.
@@ -476,19 +464,4 @@ func FactName(k []byte) (string, bool) {
 		return "", false
 	}
 	return string(k[1 : 1+z]), true
-}
-
-// FactOf: the one fact a read lies inside — its Lo inside the fact's keys `v‖name‖0…`, and its Hi
-// inside them too or their end `v‖name‖1` — or false (a read across facts, or unbounded).
-func FactOf(r Range) (string, bool) {
-	name, ok := FactName(r.Lo)
-	if !ok || r.Hi == nil {
-		return "", false
-	}
-	p := FactPrefix(name, true)
-	end := append(FactPrefix(name, false), 1)
-	if bytes.HasPrefix(r.Hi, p) || bytes.Equal(r.Hi, end) {
-		return name, true
-	}
-	return "", false
 }

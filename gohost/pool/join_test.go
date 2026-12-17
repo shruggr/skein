@@ -102,6 +102,9 @@ func TestJoin(t *testing.T) {
 			ctx := context.Background()
 			svc, p, _, c, f := chainEnv(t, e, s, 1, nil, Config{})
 			bootTxstatus(t, p, s, "ts")
+			// The funding transaction recorded first: the two spends' BEEFs both carry it, and a step
+			// states chain/tx/<f> only when it changes (its read a condition of its write).
+			recorded(t, p, "ts", f)
 			a, b, x := c.Spend(f, 0, 900, nil), c.Spend(f, 0, 800, nil), c.Spend(f, 0, 700, nil)
 			ba, bb := chaintest.BEEF(t, a), chaintest.BEEF(t, b)
 			n0 := logLen(t, p, "ts")

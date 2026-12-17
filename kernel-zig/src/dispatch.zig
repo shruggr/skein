@@ -2,27 +2,24 @@
 // that routes. A row says what an arrival may be, who may send it, what checks it before anything
 // is written, and which function handles it. One layer of matching, no transport:
 //
-//   row {kind: "request" | "event" | "read",
-//        path: text,                 request and read rows: matched against a request's payload
-//                                    path — the exact path first, then the longest prefix
-//        name: text,                 event rows: matched against the event's name exactly
-//        prefix?: true,              request and read rows: `path` is a prefix
-//        role: text,                 request and read rows (required: nothing is open by omission):
+//   row {kind: "request" | "read",
+//        path: text,                 matched against a request's payload path — the exact path
+//                                    first, then the longest prefix
+//        prefix?: true,              `path` is a prefix
+//        role: text,                 required (nothing is open by omission):
 //                                    "anyone" (no proven sender required; a request row naming it
 //                                    names at least one check, or a kernel operation, which checks
 //                                    the request itself), "user" (any proven sender), "root",
-//                                    or "<app>.<role>". An event row names none (an event has no
-//                                    principal)
+//                                    or "<app>.<role>"
 //        door?: "kernel.brc104" | "kernel.full" | "<app>.<fn>",
-//                                    request and read rows: the DOOR the kernel runs on the request
+//                                    the DOOR the kernel runs on the request
 //                                    after the row is found — it proves who signed it, if anyone, and
 //                                    builds the request the row goes on with (scheduler.zig openDoor;
 //                                    door.zig). None: `kernel.full`, the default (the request whole;
 //                                    a signature part, when there is one, verified). An app's door is
-//                                    a function of its program, run as a check is. An event row names
-//                                    none
+//                                    a function of its program, run as a check is
 //        type?: "<CID text>",        request rows: the type the request's body is mapped by
-//        checks?: ["<app>.<fn>" …],  request and event rows: run in order before anything is written
+//        checks?: ["<app>.<fn>" …],  request rows: run in order before anything is written
 //        handler: "<app>.<fn>" | "kernel.<op>",
 //                                    the function the admitted thread's step runs (an app's: "<app>.<role>.<fn>"
 //                                    or "<app>.<fn>" for an app with one program, as `on` names one),
@@ -31,16 +28,16 @@
 //                                    — BRC-103's handshake, role "anyone"). Every row names one
 //        …}                          a handler's own settings, carried to it as `row`
 //
-// (The chain slice, 2026-12-05: `callback`, `answer` and `service` are no row fields any more — a
-// submit is an ordinary row with a handler, and every event row is a ping route: scheduler.zig.)
+// (`callback`, `answer` and `service` are no row fields — a submit is an ordinary row with a
+// handler. A subscription's delivery comes in at a request row, its route: scheduler.zig enterSub.)
 //
 // Design 2e: an admitted entry is the fact `kernel/request/<its row's key>` (log.zig requestFactName),
 // stated by its commit step; the row's handler is its thread's next step (scheduler.zig commitStep).
 //
-// A row's key is (`path`, `prefix`) for request and read rows together — one path takes one row —
-// and `name` for event rows. Stage S5: the table is facts a kernel step states, one name per key
-// (log.zig routeFactName) — `kernel/route/path/<path, hex>`, `kernel/route/prefix/<path, hex>`,
-// `kernel/route/event/<name, hex>` — its content the row itself (an entry's `door.row` links the
+// A row's key is (`path`, `prefix`), request and read rows together — one path takes one row.
+// Stage S5: the table is facts a kernel step states, one name per key
+// (log.zig routeFactName) — `kernel/route/path/<path, hex>`, `kernel/route/prefix/<path, hex>` —
+// its content the row itself (an entry's `door.row` links the
 // same block), or `{removed: <the row removed>}`.
 // A change is stated only when it changes the name's latest statement (`set`): an add of the row the
 // name holds already, a remove of a name holding none, state nothing. The table is every statement under `kernel/route/`, in version order, folded by name
@@ -57,7 +54,7 @@ const program = @import("program.zig");
 const Store = @import("store.zig").Store;
 const Value = cbor.Value;
 
-pub const Kind = enum { request, event, read };
+pub const Kind = enum { request, read };
 
 /// The kernel's operations a request row's handler may name (`kernel.<op>`).
 /// `fuel` (kernel-app fuel stage): root declares the instance's fuel compiler (`kernel/fuel`).
@@ -67,10 +64,10 @@ pub const kernel_ops = [_][]const u8{ "objects", "head", "route", "grant", "clai
 
 pub const Row = struct {
     kind: Kind,
-    /// A request or read row's path, an event row's name.
+    /// The row's path.
     key: []const u8,
     prefix: bool,
-    /// The role a request or read row names (null: an event row).
+    /// The role the row names (null only for a row built by hand that names none).
     role: ?[]const u8,
     /// The checks, in order, as stored (each a text value; an empty list when it names none).
     checks: []const Value,
@@ -147,21 +144,15 @@ pub fn isBox(s: []const u8) bool {
 
 /// Why `v` is not a row (JSON.stringify quoting), or null if it is one.
 pub fn problem(a: std.mem.Allocator, v: Value) !?[]u8 {
-    if (v != .map) return try a.dupe(u8, "a row is a map {kind, path | name, role, checks?, handler, …}");
-    const ks = Value.str(v.get("kind")) orelse return try a.dupe(u8, "kind: want request, event or read");
-    const kind = std.meta.stringToEnum(Kind, ks) orelse return try std.fmt.allocPrint(a, "kind {s}: want request, event or read", .{try json.quoted(a, ks)});
+    if (v != .map) return try a.dupe(u8, "a row is a map {kind, path, role, checks?, handler, …}");
+    const ks = Value.str(v.get("kind")) orelse return try a.dupe(u8, "kind: want request or read");
+    const kind = std.meta.stringToEnum(Kind, ks) orelse return try std.fmt.allocPrint(a, "kind {s}: want request or read", .{try json.quoted(a, ks)});
     for ([_][]const u8{ "transport", "address", "filters", "filter", "program", "fn", "sender", "app" }) |k| if (v.get(k) != null) return try std.fmt.allocPrint(a, "{s}: a row has none (skein next: rows by kind, a handler \"<app>.<fn>\", checks)", .{k});
-    // The chain slice: no row hands its arrival on, and no row takes a service's arrivals.
-    for ([_][]const u8{ "callback", "answer", "service" }) |k| if (v.get(k) != null) return try std.fmt.allocPrint(a, "{s}: a row has none (a submit is a row with a handler; every event row is a ping route)", .{k});
+    // No row hands its arrival on, and no row takes a service's arrivals.
+    for ([_][]const u8{ "callback", "answer", "service" }) |k| if (v.get(k) != null) return try std.fmt.allocPrint(a, "{s}: a row has none (a submit is a row with a handler)", .{k});
     // K-5 (design 2b): no recheck — a commit is one conditional write; what a recheck tested is a check.
     if (v.get("recheck") != null) return try a.dupe(u8, "recheck: a row has none (no recheck: the commit's conditions cover what the checks read; name the function among the checks)");
-    if (kind == .event) {
-        const name = Value.str(v.get("name")) orelse return try a.dupe(u8, "name: an event row names the event it takes");
-        if (!isBox(name)) return try std.fmt.allocPrint(a, "name {s}: empty, or has a space or NUL", .{try json.quoted(a, name)});
-        if (v.get("path") != null or v.get("prefix") != null) return try a.dupe(u8, "path, prefix: an event row is matched by its name");
-        if (v.get("role") != null) return try a.dupe(u8, "role: an event row names none (an event has no principal)");
-        if (v.get("door") != null) return try a.dupe(u8, "door: an event row names none (an event has no principal)");
-    } else {
+    {
         const path = Value.str(v.get("path")) orelse return try a.dupe(u8, "path: a request or read row names the path it takes");
         if (!isBox(path)) return try std.fmt.allocPrint(a, "path {s}: empty, or has a space or NUL", .{try json.quoted(a, path)});
         if (v.get("name") != null) return try a.dupe(u8, "name: a request or read row is matched by its path");
@@ -208,7 +199,7 @@ pub fn problem(a: std.mem.Allocator, v: Value) !?[]u8 {
 pub fn rowOf(v: Value) ?Row {
     if (v != .map) return null;
     const kind = std.meta.stringToEnum(Kind, Value.str(v.get("kind")) orelse return null) orelse return null;
-    const key = (if (kind == .event) Value.str(v.get("name")) else Value.str(v.get("path"))) orelse return null;
+    const key = Value.str(v.get("path")) orelse return null;
     const h = Value.str(v.get("handler")) orelse return null;
     var op: ?[]const u8 = null;
     if (std.mem.startsWith(u8, h, "kernel.")) {
@@ -220,13 +211,13 @@ pub fn rowOf(v: Value) ?Row {
     return .{
         .kind = kind,
         .key = key,
-        .prefix = kind != .event and p != null and p.? == .bool and p.?.bool,
-        .role = if (kind == .event) null else Value.str(v.get("role")),
+        .prefix = p != null and p.? == .bool and p.?.bool,
+        .role = Value.str(v.get("role")),
         .checks = checksOf(v),
         .handler = h,
         .op = op,
         .type = if (v.get("type")) |t| (if (t == .null) null else t) else null,
-        .door = if (kind == .event) null else Value.str(v.get("door")),
+        .door = Value.str(v.get("door")),
         .value = v,
     };
 }
@@ -330,19 +321,13 @@ pub fn set(a: std.mem.Allocator, s: Store, said: *program.Said, op: []const u8, 
 
 /// A request's row (request or read): the exact path first, then the longest prefix the path starts with.
 pub fn forPath(rows: []const Row, path: []const u8) ?Row {
-    for (rows) |r| if (r.kind != .event and !r.prefix and std.mem.eql(u8, r.key, path)) return r;
+    for (rows) |r| if (!r.prefix and std.mem.eql(u8, r.key, path)) return r;
     var best: ?Row = null;
     for (rows) |r| {
-        if (r.kind == .event or !r.prefix or !std.mem.startsWith(u8, path, r.key)) continue;
+        if (!r.prefix or !std.mem.startsWith(u8, path, r.key)) continue;
         if (best == null or r.key.len > best.?.key.len) best = r;
     }
     return best;
-}
-
-/// An event's row: the event row at its name exactly.
-pub fn forName(rows: []const Row, name: []const u8) ?Row {
-    for (rows) |r| if (r.kind == .event and std.mem.eql(u8, r.key, name)) return r;
-    return null;
 }
 
 // ---------------------------------------------------------------- tests
@@ -380,21 +365,19 @@ test "rows: kinds, roles on every request and read row, anyone needs a check, ke
     // An open read; a read has no checks.
     try std.testing.expect(try ok(a, try testRow(a, &.{ .{ "kind", S("read") }, .{ "path", S("/lookup") }, .{ "prefix", .{ .bool = true } }, .{ "role", S("anyone") }, .{ "handler", S("overlay.lookup") } })));
     try std.testing.expect(!try ok(a, try testRow(a, &.{ .{ "kind", S("read") }, .{ "path", S("/lookup") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"a.b"}) }, .{ "handler", S("overlay.lookup") } })));
-    // An event row names no role; its checks are allowed.
-    try std.testing.expect(try ok(a, try testRow(a, &.{ .{ "kind", S("event") }, .{ "name", S("chain/proof") }, .{ "checks", try strs(a, &.{"chain.proof"}) }, .{ "handler", S("chain.proof") } })));
-    try std.testing.expect(!try ok(a, try testRow(a, &.{ .{ "kind", S("event") }, .{ "name", S("chain") }, .{ "role", S("anyone") }, .{ "handler", S("chain.pointer") } })));
+    // No event row: a row is a request's or a read's.
+    try std.testing.expectEqualStrings("kind \"event\": want request or read", (try problem(a, try testRow(a, &.{ .{ "kind", S("event") }, .{ "name", S("chain/proof") }, .{ "checks", try strs(a, &.{"chain.proof"}) }, .{ "handler", S("chain.proof") } }))).?);
     // Kernel rows: request rows, root-gated; the claim user-gated; no checks.
     try std.testing.expect(try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/route") }, .{ "role", S("root") }, .{ "handler", S("kernel.route") } })));
     try std.testing.expect(!try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/route") }, .{ "role", S("user") }, .{ "handler", S("kernel.route") } })));
     try std.testing.expect(try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/claim") }, .{ "role", S("user") }, .{ "handler", S("kernel.claim") } })));
     try std.testing.expect(!try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/claim") }, .{ "role", S("root") }, .{ "handler", S("kernel.claim") } })));
-    try std.testing.expect(!try ok(a, try testRow(a, &.{ .{ "kind", S("event") }, .{ "name", S("x") }, .{ "handler", S("kernel.objects") } })));
     try std.testing.expect(!try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/k") }, .{ "role", S("root") }, .{ "handler", S("kernel.peers") } })));
     // The old shape is no row.
     try std.testing.expect(!try ok(a, try testRow(a, &.{ .{ "transport", S("http") }, .{ "address", S("/x") }, .{ "role", S("user") }, .{ "handler", S("x.y") } })));
 }
 
-test "rows: fold by name — a path takes one row, request or read; events by name; a removal deletes; the match exact first, then the longest prefix; the names" {
+test "rows: fold by name — a path takes one row, request or read; a removal deletes; the match exact first, then the longest prefix; the names" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -412,29 +395,24 @@ test "rows: fold by name — a path takes one row, request or read; events by na
     const req = try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/site/x") }, .{ "role", S("user") }, .{ "handler", S("site.x") }, .{ "id", S("exact") } });
     const read = try testRow(a, &.{ .{ "kind", S("read") }, .{ "path", S("/site/") }, .{ "prefix", .{ .bool = true } }, .{ "role", S("anyone") }, .{ "handler", S("site.get") }, .{ "id", S("read") } });
     const deeper = try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/site/deep/") }, .{ "prefix", .{ .bool = true } }, .{ "role", S("root") }, .{ "handler", S("site.put") }, .{ "id", S("deeper") } });
-    const ev = try testRow(a, &.{ .{ "kind", S("event") }, .{ "name", S("/site/x") }, .{ "handler", S("site.ev") }, .{ "id", S("event") } });
     // A read row at the request row's path replaces it (one path, one row).
     const read_x = try testRow(a, &.{ .{ "kind", S("read") }, .{ "path", S("/site/x") }, .{ "role", S("anyone") }, .{ "handler", S("site.x") }, .{ "id", S("read-x") } });
-    const rows = try fold(a, &.{ try up.add(a, req), try up.add(a, read), try up.add(a, deeper), try up.add(a, ev) });
-    try std.testing.expectEqual(@as(usize, 4), rows.len);
+    const rows = try fold(a, &.{ try up.add(a, req), try up.add(a, read), try up.add(a, deeper) });
+    try std.testing.expectEqual(@as(usize, 3), rows.len);
     try std.testing.expectEqualStrings("exact", Value.str(forPath(rows, "/site/x").?.value.get("id")).?);
     try std.testing.expectEqualStrings("read", Value.str(forPath(rows, "/site/y").?.value.get("id")).?);
     try std.testing.expectEqualStrings("deeper", Value.str(forPath(rows, "/site/deep/z").?.value.get("id")).?);
     try std.testing.expect(forPath(rows, "/other") == null);
-    // An event row is never a request's, a request row never an event's.
-    try std.testing.expectEqualStrings("event", Value.str(forName(rows, "/site/x").?.value.get("id")).?);
-    try std.testing.expect(forName(rows, "/site/y") == null);
-    const rows2 = try fold(a, &.{ try up.add(a, req), try up.add(a, read_x), try up.add(a, ev), try up.remove(a, read) });
+    const rows2 = try fold(a, &.{ try up.add(a, req), try up.add(a, read_x), try up.add(a, deeper), try up.remove(a, read) });
     try std.testing.expectEqual(@as(usize, 2), rows2.len);
     try std.testing.expect(forPath(rows2, "/site/x").?.isRead());
-    // The read row replaced the request row in its place (first); the event row after it.
-    try std.testing.expect(rows2[0].isRead() and rows2[1].kind == .event);
+    // The read row replaced the request row in its place (first); the deeper row after it.
+    try std.testing.expect(rows2[0].isRead() and rows2[1].kind == .request);
     // A content neither a row nor a removal: error.BadIndex.
     try std.testing.expectError(error.BadIndex, fold(a, &.{.{ .name = "kernel/route/path/2f", .content = .{ .map = &.{} } }}));
     // The names: the key hex, under its family.
     try std.testing.expectEqualStrings("kernel/route/path/2f736974652f78", try logm.routeFactName(a, rowOf(req).?));
     try std.testing.expectEqualStrings("kernel/route/prefix/2f736974652f", try logm.routeFactName(a, rowOf(read).?));
-    try std.testing.expectEqualStrings("kernel/route/event/2f736974652f78", try logm.routeFactName(a, rowOf(ev).?));
     // The handler split: app and function; a kernel row's operation.
     const r = rowOf(deeper).?;
     try std.testing.expectEqualStrings("site", fnRef(r.handler).?.app);
@@ -448,7 +426,7 @@ test "rows: fold by name — a path takes one row, request or read; events by na
     try std.testing.expect(fnRef("amm.a.b.c") == null);
 }
 
-test "rows (the chain slice): every row names a handler; callback, answer and service are no row fields" {
+test "rows: every row names a handler; callback, answer and service are no row fields" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -466,7 +444,6 @@ test "rows (the chain slice): every row names a handler; callback, answer and se
     for ([_][]const u8{ "callback", "answer", "service", "recheck" }) |k| for ([_]Value{
         try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/s") }, .{ "role", S("anyone") }, .{ "checks", checks }, .{ k, S("x/heard") } }),
         try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/s") }, .{ "role", S("user") }, .{ k, S("x/heard") }, .{ "handler", S("x.h") } }),
-        try testRow(a, &.{ .{ "kind", S("event") }, .{ "name", S("x/e") }, .{ k, S("chain") }, .{ "handler", S("x.h") } }),
         try testRow(a, &.{ .{ "kind", S("read") }, .{ "path", S("/x/r") }, .{ "role", S("anyone") }, .{ k, S("/x/done") }, .{ "handler", S("x.h") } }),
     }) |v| {
         const why = (try problem(a, v)).?;

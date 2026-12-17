@@ -2,10 +2,11 @@
 // (gohost/tell), named `chain-status`, that brings the chain's messages to every instance following a
 // transaction, as requests to the chain app's rows there.
 //
-// FOLLOWING: an instance follows a transaction by the chain app's fact `chain/tx/<txid hex>`
-// (store.ChainTxPrefix: a BEEF of the transaction, or zeros), and holds a proven spend by
-// `chain/spend/<txid hex>.<vout>` (store.ChainSpendPrefix). The store keeps a name key for every such
-// fact of a set (store.Named, store.Engine.Holders): who follows a transaction, who holds a spend.
+// FOLLOWING: an instance's chain app states `chain/tx/<txid hex>` for every transaction of a BEEF
+// it submitted (store.ChainTxPrefix: the transaction's block, or zeros once rejected), and
+// `chain/height/<n>` for every height it holds a proof at (store.ChainHeightPrefix: the merkle
+// roots it took there). The store keeps a name key for every such fact of a set (store.Named,
+// store.Engine.Holders): who follows a transaction, who holds a proof at a height.
 // (A package of its own, beside gohost/chain: it drives instances through the pool, which the chain
 // package's own users' tests import.)
 //
@@ -16,13 +17,11 @@
 //   - the chain's `chain/spend/<txid>.<vout>` naming a spender: each follower of txid gets the SPEND
 //     message, POST /chain/spend/<txid hex>.<vout>/<v>, its body the spender's BEEF with its BUMP
 //     (chain.Service.SpendBeef);
-//   - the chain's `chain/header/height/<n>` replacing a header (a reorg): each transaction proven
-//     under the replaced header's merkle root (`chain/proof/root/<old root>/`, the version before
-//     read: every version is kept) gets the STALE message, POST /chain/stale/<txid hex>/<v>, its
-//     body a header on the active chain — the 80-byte header now best at that height, or the tip's
-//     when the best chain has none there (a heavier branch shorter than ours) (chain.Service.HeaderAt)
-//     — to each follower of the transaction and each holder of a spend of one of its inputs; the
-//     follower's chain app asks the chain again about the proof it holds;
+//   - the chain's `chain/header/height/<n>` (a header taken or replaced at n): each instance holding
+//     `chain/height/<n>` gets the HEADER message, POST /chain/header/<n>/<v>, its body the 80-byte
+//     header best at n now, or the tip's when the best chain has none there (a heavier branch
+//     shorter than ours) (chain.Service.HeaderAt); the instance's chain app asks the chain about it
+//     and moves its proofs at n to the header's root;
 //   - the `chain` instance's `chain/rejected/<txid>` (the signed rejection statement the chain app
 //     made there): the stated record AS IS, to each follower of the transaction;
 //   - an instance's FIRST version of `chain/tx/<txid>` (it began following): to that instance, the
@@ -33,7 +32,7 @@
 // same for a redelivery of the same save, another for a new save. The chain app does not read it.
 //
 // A DELIVERY enters the request at the follower — {request: {record, base: 0}}, the record unsigned
-// {kind: request, payload: {method: POST, path, query: "", headers, body}} for a proof, stale or spend
+// {kind: request, payload: {method: POST, path, query: "", headers, body}} for a proof, header or spend
 // message, the stated record for a rejection — one call and its write in a job (pool.Writer.Enter).
 // The follower's chain app checks every proof and header with the chain itself, so nothing the
 // service says is trusted; a delivery too many is the same request (the same thread) or one refused
@@ -78,9 +77,9 @@ const ChainInstance = store.ChainSource
 
 // The chain app's message paths.
 const (
-	ProofPath = "/chain/proof/"
-	StalePath = "/chain/stale/"
-	SpendPath = "/chain/spend/"
+	ProofPath  = "/chain/proof/"
+	HeaderPath = "/chain/header/"
+	SpendPath  = "/chain/spend/"
 )
 
 // Config of a Service. Pool, Store and Chain are required.
@@ -96,13 +95,13 @@ type kind uint8
 
 const (
 	kProof kind = iota + 1
-	kStale
+	kHeader
 	kSpend
 	kReject
 )
 
-// job: one message to an instance: its kind, its transaction (and output, for a spend; height, for
-// a stale proof), the version of the chain fact that caused it, the rejection record's CID.
+// job: one message to an instance: its kind, its transaction (and output, for a spend) or its height
+// (a header), the version of the chain fact that caused it, the rejection record's CID.
 type job struct {
 	kind   kind
 	txid   chainhash.Hash
@@ -153,7 +152,7 @@ func New(c Config) (*Service, error) {
 }
 
 // Service: the status service as the tool takes it: durable; the chain's proof, spend and height
-// facts, the `chain` instance's rejections, and every instance's follow facts.
+// facts, the `chain` instance's rejections, and every instance's chain/tx facts.
 func (s *Service) Service() tell.Service {
 	return tell.Service{Name: Name, Durable: true, Handle: s.told, Patterns: []tell.Pattern{
 		{Chain: true, Prefix: chain.ProofTxPrefix}, {Chain: true, Prefix: chain.SpendPrefix}, {Chain: true, Prefix: chain.HeightPrefix},
@@ -304,7 +303,7 @@ func (s *Service) targets(w *tell.Work) ([]target, error) {
 				return nil, err
 			}
 			if chain.IsZero(c) {
-				continue // gone stale: the height fact's save brings the stale message
+				continue // no longer best: the height fact's save brings the header message
 			}
 			if err := to(FollowName(txid), job{kind: kProof, txid: txid, ver: verOf(fa)}); err != nil {
 				return nil, err
@@ -319,18 +318,19 @@ func (s *Service) targets(w *tell.Work) ([]target, error) {
 				return nil, err
 			}
 			if chain.IsZero(c) {
-				continue // the spender's proof went stale: the height fact's save brings the stale message
+				continue // the spender's proof no longer best: the height fact's save brings the header message
 			}
 			if err := to(FollowName(txid), job{kind: kSpend, txid: txid, vout: vout, ver: verOf(fa)}); err != nil {
 				return nil, err
 			}
 		case fa.Chain && strings.HasPrefix(fa.Name, chain.HeightPrefix):
-			ts, err := s.stale(fa)
+			digits := strings.TrimPrefix(fa.Name, chain.HeightPrefix)
+			height, err := strconv.ParseUint(digits, 10, 32)
 			if err != nil {
-				return nil, err
+				continue
 			}
-			for _, t := range ts {
-				add(t)
+			if err := to(store.ChainHeightPrefix+digits, job{kind: kHeader, height: uint32(height), ver: verOf(fa)}); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -406,71 +406,7 @@ func (s *Service) rejection(txid chainhash.Hash) (cid.Cid, error) {
 	return f.Record, nil
 }
 
-// stale: the stale messages a told height fact asks for: the header it replaced (the version before)
-// had a merkle root; each transaction proven under it, to its followers and the holders of a spend
-// of one of its inputs.
-func (s *Service) stale(fa store.Fact) ([]target, error) {
-	height, err := strconv.ParseUint(strings.TrimPrefix(fa.Name, chain.HeightPrefix), 10, 32)
-	if err != nil {
-		return nil, nil
-	}
-	ver := verOf(fa)
-	vs, err := s.c.Chain.Versions(fa.Name)
-	if err != nil {
-		return nil, err
-	}
-	var before *chain.Record
-	for _, r := range vs {
-		if r.Version < ver {
-			before = r
-		}
-	}
-	if before == nil || chain.IsZero(before.CID) {
-		return nil, nil
-	}
-	old, err := s.c.Chain.Block(before.CID)
-	if err != nil {
-		return nil, err
-	}
-	if len(old) != 80 {
-		return nil, fmt.Errorf("chain-status: %s version %d: no header block held", fa.Name, before.Version)
-	}
-	var root chainhash.Hash
-	copy(root[:], old[36:68])
-	proven, err := s.c.Chain.Under(chain.App + "/proof/root/" + root.String() + "/")
-	if err != nil {
-		return nil, err
-	}
-	var out []target
-	for _, p := range proven {
-		i := strings.LastIndexByte(p.Name, '/')
-		txid, ok := hashOf(p.Name[i+1:])
-		if !ok {
-			continue
-		}
-		j := job{kind: kStale, txid: txid, height: uint32(height), ver: ver}
-		names := []string{FollowName(txid)}
-		if tx, err := s.c.Chain.Tx(s.ctx, txid); err == nil {
-			for _, in := range tx.Inputs {
-				names = append(names, store.ChainSpendPrefix+fmt.Sprintf("%s.%d", in.SourceTXID, in.SourceTxOutIndex))
-			}
-		} else if !errors.Is(err, chain.ErrUnknown) {
-			return nil, err
-		}
-		for _, n := range names {
-			hs, err := s.c.Store.Holders(n)
-			if err != nil {
-				return nil, err
-			}
-			for _, h := range hs {
-				out = append(out, target{h, j})
-			}
-		}
-	}
-	return out, nil
-}
-
-// FollowName: a transaction's follow fact, `chain/tx/<txid hex>`.
+// FollowName: an instance's fact of a transaction, `chain/tx/<txid hex>`.
 func FollowName(txid chainhash.Hash) string { return store.ChainTxPrefix + txid.String() }
 
 // verOf: a chain fact version's counter (its 8 bytes, big-endian).
@@ -557,7 +493,7 @@ func (s *Service) pass(handle string, order []job, works map[job][]*tell.Work) b
 			s.ended(ws)
 			continue
 		} else if s.ctx.Err() == nil {
-			s.log.Warn("chain-status: a delivery not ended; again later", "instance", handle, "txid", j.txid.String(), "error", err)
+			s.log.Warn("chain-status: a delivery not ended; again later", "instance", handle, "txid", j.txid.String(), "height", j.height, "error", err)
 		}
 		s.mu.Lock()
 		q := s.queues[handle]
@@ -621,10 +557,9 @@ func (s *Service) record(j job) (any, string, error) {
 			return nil, "", err
 		}
 		return msg(fmt.Sprintf("%s%s.%d%s", SpendPath, j.txid, j.vout, v), b)
-	case kStale:
+	case kHeader:
 		// A header on the active chain: the best chain's at that height, or — a reorg to a heavier
-		// branch shorter than ours left none there — the tip's. It only makes the follower's chain
-		// app ask the chain again about the proof it holds.
+		// branch shorter than ours left none there — the tip's.
 		b, err := s.c.Chain.HeaderAt(j.height)
 		if err == nil && b == nil {
 			b, err = s.c.Chain.HeaderAt(s.c.Chain.Tip().Height)
@@ -632,7 +567,7 @@ func (s *Service) record(j job) (any, string, error) {
 		if err != nil || b == nil {
 			return nil, "", err
 		}
-		return msg(StalePath+j.txid.String()+v, b)
+		return msg(HeaderPath+strconv.FormatUint(uint64(j.height), 10)+v, b)
 	case kReject:
 		c, err := cid.Cast([]byte(j.rec))
 		if err != nil {

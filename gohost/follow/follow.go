@@ -5,19 +5,18 @@
 // A subscription is a service request of the kernel's general call (kernel-zig/src/log.zig srvFact,
 // subOf): the subscriber instance states `kernel/srv/sub/<source>/<fact name>` with the record
 // {from: <the app that asked>, request: {route}}; a statement {route, end: true} ends that route's.
-// <source> is an instance's handle, or `chain` (the chain area's facts); the rest the fact's full
-// name. Each statement is a subscription of its own: no app or instance is in the name, two apps of
+// <source> is an instance's handle; the rest the fact's full name. Each statement is a subscription of its own: no app or instance is in the name, two apps of
 // one instance following one fact are two statements under one name, and the latest statement of each
 // (from, route) decides whether it is live, as the kernel's own check of a delivery reads them
 // (scheduler.zig enterSub). The store keeps a name key for every `kernel/srv/` fact of a set
 // (store.Engine.Holders): who has stated a name.
 //
 // TOLD A SAVE, the service works each of its facts:
-//   - a fact of a source (an instance's, or the chain area's): the instances holding
-//     `kernel/srv/sub/<source>/<name>` (Holders); in each, every statement under that name read from
-//     the store and folded per (from, route), the latest deciding; each live route gets a DELIVERY. The
-//     chain instance's own facts (the set named `chain`) are followed by no one (plan 6g): a subscriber's
-//     source `chain` is the chain area.
+//   - a fact of an instance: the instances holding `kernel/srv/sub/<source>/<name>` (Holders); in
+//     each, every statement under that name read from the store and folded per (from, route), the
+//     latest deciding; each live route gets a DELIVERY. The chain instance's own facts (the set
+//     named `chain`) are followed by no one (plan 6g); the chain area is followed by no one (an
+//     instance's chain facts are its own: the chain app's, gohost/chain/status).
 //   - a `kernel/srv/sub/…` statement of an instance that does not end its route: one delivery to that
 //     route of the fact's latest version.
 //
@@ -35,11 +34,6 @@
 // 401, a check's): an actual rejection is terminal, as a web request's; nothing is offered again. Nothing to hand (the
 // source holds no such version, or its record is no dag-cbor record) ends it too.
 //
-// A DELIVERY FROM THE CHAIN AREA (source `chain`) is the `sub` answer {…, body: {route}}: the host's
-// word only wakes the route, and the kernel reads the chain's fact itself — one version a time, the
-// latest when the route took none, else the one after the version it took — so it is repeated, each in
-// its own job, until the kernel answers that no version is newer (ERR_NOT_NEWER).
-//
 // EACH INSTANCE HAS ITS OWN QUEUE: one instance's deliveries are handed in one at a time, in the order
 // they were first queued; deliveries to different instances never wait on each other. A delivery
 // waiting is queued once; a save told while it waits joins it. That order is this host's choice and
@@ -55,10 +49,9 @@
 // Nothing is kept in memory but the deliveries waiting; nothing is read at a start but the saves
 // since the service's progress (the tool's catch-up).
 //
-// A transaction's status is not followed here: an instance follows a transaction by the kernel's own
-// follow fact `kernel/chain/tx/<txid hex>`, and the chain status service (gohost/chain/status) hands
-// it the chain's status with its proof. A subscription to a chain fact stays a subscription like any
-// other (its source `chain`).
+// A transaction's updates are not delivered here: a passing submit of a BEEF states the instance's
+// `chain/tx/<txid hex>`, and the chain status service (gohost/chain/status) hands the chain's
+// messages about it to the chain app's routes.
 package follow
 
 import (
@@ -96,8 +89,8 @@ type Config struct {
 
 type fact struct{ source, name string }
 
-// job: one delivery to an instance: its route, the fact and, from an instance, the version to hand
-// (its key tail; "": the fact's latest). A delivery from the chain area names no version.
+// job: one delivery to an instance: its route, the fact and the version to hand (its key tail; "":
+// the fact's latest).
 type job struct {
 	route   string
 	at      fact
@@ -147,11 +140,9 @@ func New(c Config) (*Follower, error) {
 	return &Follower{c: c, log: log, ctx: ctx, cancel: cancel, queues: map[string]*queue{}, owed: map[*tell.Work]int{}}, nil
 }
 
-// Service: the delivery service as the tool takes it: durable, every fact of every instance and of
-// the chain area.
+// Service: the delivery service as the tool takes it: durable, every fact of every instance.
 func (f *Follower) Service() tell.Service {
-	return tell.Service{Name: Name, Durable: true, Handle: f.told,
-		Patterns: []tell.Pattern{{}, {Chain: true}}}
+	return tell.Service{Name: Name, Durable: true, Handle: f.told, Patterns: []tell.Pattern{{}}}
 }
 
 // Close: every queue's goroutine stopped and waited for. Call it before the tool's and the pool's
@@ -251,7 +242,10 @@ func (f *Follower) targets(w *tell.Work) ([]target, error) {
 		}
 	}
 	for _, fa := range w.Facts {
-		if !fa.Chain && strings.HasPrefix(fa.Name, SubFacts) && (w.For == "" || w.For == fa.Source) {
+		if fa.Chain {
+			continue // the chain area: followed by no one
+		}
+		if strings.HasPrefix(fa.Name, SubFacts) && (w.For == "" || w.For == fa.Source) {
 			f.read("statement")
 			rec, err := w.Record(fa)
 			if err != nil {
@@ -262,7 +256,7 @@ func (f *Follower) targets(w *tell.Work) ([]target, error) {
 				add(target{fa.Source, job{route: s.route, at: at}})
 			}
 		}
-		if !fa.Chain && fa.Source == store.ChainSource {
+		if fa.Source == store.ChainSource {
 			continue // the chain instance's own facts: nobody's source (plan 6g)
 		}
 		f.read("holders")
@@ -278,12 +272,8 @@ func (f *Follower) targets(w *tell.Work) ([]target, error) {
 			if err != nil {
 				return nil, err
 			}
-			var version string
-			if !fa.Chain {
-				version = string(fa.Version)
-			}
 			for _, r := range routes {
-				add(target{h, job{route: r, at: fact{fa.Source, fa.Name}, version: version}})
+				add(target{h, job{route: r, at: fact{fa.Source, fa.Name}, version: string(fa.Version)}})
 			}
 		}
 	}
@@ -492,13 +482,7 @@ func (f *Follower) ended(ws []*tell.Work) {
 // deliver: j delivered to handle (the package comment). → the kernel's refusal code ("" taken;
 // nothingToHand: there was no fact to hand); an error is the host's (tried again).
 func (f *Follower) deliver(handle string, j job) (string, error) {
-	var code string
-	var err error
-	if j.at.source == store.ChainSource {
-		code, err = f.ping(handle, j)
-	} else {
-		code, err = f.hand(handle, j)
-	}
+	code, err := f.hand(handle, j)
 	if err != nil {
 		return "", err
 	}
@@ -582,50 +566,6 @@ func (f *Follower) factOf(at fact, version string) ([]byte, []byte, bool, error)
 		return nil, nil, false, err
 	}
 	return bytes.Clone(key[len(p):]), b, true, nil
-}
-
-// ping: a delivery from the chain area, each version its own job (D-13: the stock host writes one
-// step per instance at a time, and a loop holding the queue across versions would keep other requests
-// waiting), again until the kernel answers that no version is newer. → the kernel's refusal code (""
-// at least one version taken and the last answer ERR_NOT_NEWER).
-func (f *Follower) ping(handle string, j job) (string, error) {
-	var code string
-	taken := false
-	for {
-		var c string
-		err := f.c.Pool.Job(f.ctx, handle, func(w *pool.Writer) error {
-			var err error
-			c, err = f.pingOne(w, j)
-			return err
-		})
-		if err != nil {
-			return "", err
-		}
-		if c != "" {
-			code = c
-			if c == "ERR_NOT_NEWER" && taken {
-				code = ""
-			}
-			break
-		}
-		taken = true
-	}
-	return code, nil
-}
-
-// pingOne: one ping of j's route on w — the `sub` answer {from: "sub", name:
-// "kernel/srv/sub/chain/<fact>", body: {route}} (plan-ka-stage5 B-1). → the refusal's code ("" when
-// a version was taken).
-func (f *Follower) pingOne(w *pool.Writer, j job) (string, error) {
-	arrival := map[string]any{"answer": map[string]any{"from": "sub", "name": SubFacts + j.at.source + "/" + j.at.name, "body": map[string]any{"route": j.route}}}
-	e, err := w.Enter(arrival, time.Now())
-	if err != nil {
-		return "", err
-	}
-	if e.Response != nil {
-		return refusalCode(*e.Response), nil
-	}
-	return "", nil
 }
 
 // refusalCode: a refusal's code, read from the kernel's JSON body ("?": a response with none).

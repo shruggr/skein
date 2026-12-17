@@ -28,11 +28,6 @@ type Peers struct {
 	// call's half so far (pending), and its own half is joined to it (store.JoinChain) — one half,
 	// the call's, written with the call's step or dropped with it (plan-ka-chain 8).
 	ChainCheck func(v []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error)
-	// Source answers skein_store.source (the one read): a read-only view of the committed
-	// state of the chain area (store.ChainSource); a nil view: no such source (no instance reads
-	// another: the kernel asks for no other name). The Kernel closes it when the call that opened it
-	// returns (there is no close import). Nil: no source.
-	Source func(name string) (store.View, error)
 	// Notify: say and panic (text). The kernel hands the host no fact: the store reports every save.
 	Notify func(op string, v []byte)
 	// BRC104: the host's signer of the kernel's answers to brc104 requests, the kernel's named call
@@ -66,16 +61,14 @@ type Kernel struct {
 	code []byte // the kernel's code: its raw CID bytes (Code)
 
 	// THE CALL'S NOTES (plan-ka-stage5 section 5), set by Enter for its one call and handed out with
-	// its answer (Entered): the store it reads (id 1) and the sources it opened, the reads it made, the
+	// its answer (Entered): the store it reads (id 1), the reads it made, the
 	// chain's half, the write buffer (what it put), the given read side.
-	st      store.Store       // the call's store (kernel store id 1); bound by Enter, cleared after it
-	sources []*noted          // skein_store.source's views, ids firstSource…; closed when the outermost export call returns
-	depth   int               // export calls in progress: >1 while one re-enters the kernel from an import
-	half    *store.ChainPart  // the chain's half of the call running (Peers.ChainCheck; Entered.Half)
-	reads   []store.Range     // the reads the call made (Entered.Reads): of its own store's keys and of other sources
-	buf     buffer            // what the call put (Entered.Writes)
-	given   map[string][]byte // the call's given read side (blocks by CID bytes): readable, never written
-	peers   Peers
+	st    store.Store       // the call's store (kernel store id 1); bound by Enter, cleared after it
+	half  *store.ChainPart  // the chain's half of the call running (Peers.ChainCheck; Entered.Half)
+	reads []store.Range     // the reads the call made (Entered.Reads): of its own store's keys
+	buf   buffer            // what the call put (Entered.Writes)
+	given map[string][]byte // the call's given read side (blocks by CID bytes): readable, never written
+	peers Peers
 
 	held      []byte // what `take` writes (store, peer and engine answers)
 	engineErr string // what error_len / error_take give
@@ -141,25 +134,13 @@ func (k *Kernel) Discard() {
 	k.unbind()
 }
 
-// firstSource: the kernel store id of the first view skein_store.source opens (1 is the call's store).
-const firstSource = 4
-
 func (k *Kernel) bind(p Peers, st store.Store) {
 	k.st, k.peers = st, p
 }
 
 func (k *Kernel) unbind() {
-	k.release()
 	k.st, k.peers = nil, Peers{}
 	k.reads, k.half, k.buf, k.given = nil, nil, buffer{}, nil
-}
-
-// release: every source the kernel bound in the call just ended, closed.
-func (k *Kernel) release() {
-	for _, v := range k.sources {
-		v.Store.(store.View).Close()
-	}
-	k.sources = nil
 }
 
 // ------------------------------------------------------------------ calling the kernel's exports
@@ -190,15 +171,7 @@ func (k *Kernel) x(name string, args ...int32) (int32, error) {
 	for i, v := range args {
 		a[i] = uint64(uint32(v))
 	}
-	k.depth++
 	r, err := k.inst.Call(name, a...)
-	k.depth--
-	if k.depth == 0 {
-		// A source is bound for the rest of the op only: released when the outermost call returns,
-		// never by one that re-enters the kernel while an op is in progress (a program's import, the
-		// wallet's draw).
-		k.release()
-	}
 	if err != nil {
 		if k.fault != nil {
 			return 0, k.die(k.fault)

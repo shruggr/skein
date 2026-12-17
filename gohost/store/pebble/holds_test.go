@@ -118,26 +118,20 @@ func (h *heldWAL) chainKey(k []byte) []byte {
 	return x
 }
 
-// factRead: every version of the chain area's fact name, as a check reads it by name and the host
-// notes it (no instance reads another: the chain area is the one source).
-func factRead(t *testing.T, e store.Engine, name string) store.Range {
-	t.Helper()
-	v, err := e.ChainView()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer v.Close()
-	lo, hi := []byte("v"+name+"\x00"), []byte("v"+name+"\x01")
-	rows, err := v.Keys(lo, hi, 0, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return store.Range{Source: store.ChainSource, Lo: lo, Hi: hi, Got: store.Found(rows)}
+// relying: the chain condition a write relying on chain fact name's version ver holding v carries
+// (a chain half's reliance: the chain area is read by no instance).
+func relying(name, ver, v string) store.ChainPart {
+	return store.ChainPart{Conds: []store.Cond{{Key: fk(name, ver), Want: []byte(v)}, {Key: fk(name, ver+"+"), Absent: true}}}
 }
 
 // commitSet: a batch of set moving its tip (from the tip it holds now) to a block of body, putting
 // keys kv (k, v, k, v…), holding rs. → the block's CID and the commit's answer.
 func commitSet(e store.Engine, set string, body string, kv [][]byte, rs ...store.Range) ([]byte, error) {
+	return commitSetOn(e, set, body, kv, store.ChainPart{}, rs...)
+}
+
+// commitSetOn: commitSet whose batch also carries the chain part p.
+func commitSetOn(e store.Engine, set string, body string, kv [][]byte, p store.ChainPart, rs ...store.Range) ([]byte, error) {
 	w, err := e.Writer(set)
 	if err != nil {
 		return nil, err
@@ -154,6 +148,9 @@ func commitSet(e store.Engine, set string, body string, kv [][]byte, rs ...store
 		w.PutKey(kv[i], kv[i+1])
 	}
 	storetest.MoveTip(w, storetest.StreamTip, c, from)
+	if !p.Empty() {
+		w.Chain(p)
+	}
 	w.Hold(rs...)
 	return c, w.Commit()
 }
@@ -222,14 +219,14 @@ func TestHoldsAreFactsOnly(t *testing.T) {
 		if err := h.e.ChainCommit(store.ChainPart{Puts: []store.KV{{Key: fk("chain/b", "1"), Value: []byte("b1")}}}); err != nil {
 			t.Fatal(err)
 		}
-		rb := factRead(t, h.e, "chain/b")
+		rb := relying("chain/b", "1", "b1")
 		done := h.held(t, func() error {
 			return h.e.ChainCommit(store.ChainPart{Conds: []store.Cond{{Key: fk("chain/a", "1"), Absent: true}},
 				Puts: []store.KV{{Key: fk("chain/a", "1"), Value: []byte("a1")}}})
 		})
 		zc := storetest.RawCID([]byte("z one"))
 		zdone := make(chan error, 1)
-		go func() { _, err := commitSet(h.e, "z", "z one", nil, rb); zdone <- err }()
+		go func() { _, err := commitSetOn(h.e, "z", "z one", nil, rb); zdone <- err }()
 		if !h.within(soon, func() bool { return bytes.Equal(h.at("z"), zc) }) {
 			t.Fatal("a commit relying on chain fact B was not applied while a chain write of fact A was held")
 		}
@@ -284,8 +281,7 @@ func TestCompareAndWriteIsOneStep(t *testing.T) {
 		}
 		// Its own read of fact y (absent), as the host files it: the instance's own.
 		k := fk("y", "1")
-		r := store.KeyRange("", k, false)
-		r.Own = true
+		r := store.KeyRange(k, false)
 		_, err = commitSet(h.e, set, "own two", [][]byte{k, []byte("now here")}) // another commit of the set writes it
 		if err != nil {
 			t.Fatal(err)
@@ -298,8 +294,7 @@ func TestCompareAndWriteIsOneStep(t *testing.T) {
 		v, _ := h.e.View(set)
 		_, ok, _ := v.Key(fk("x", "1"))
 		v.Close()
-		r2 := store.KeyRange("", fk("x", "1"), ok)
-		r2.Own = true
+		r2 := store.KeyRange(fk("x", "1"), ok)
 		if err := h.e.ChainCommit(store.ChainPart{Puts: []store.KV{{Key: fk("x", "2"), Value: []byte("chain's next")}}}); err != nil {
 			t.Fatal(err)
 		}
@@ -312,13 +307,13 @@ func TestCompareAndWriteIsOneStep(t *testing.T) {
 		if err := h.e.ChainCommit(store.ChainPart{Puts: []store.KV{{Key: fk("chain/a", "1"), Value: []byte("a1")}}}); err != nil {
 			t.Fatal(err)
 		}
-		ra := factRead(t, h.e, "chain/a")
+		ra := store.ChainPart{Conds: []store.Cond{{Key: fk("chain/a", "2"), Absent: true}}}
 		done := h.held(t, func() error {
 			return h.e.ChainCommit(store.ChainPart{Puts: []store.KV{{Key: fk("chain/a", "2"), Value: []byte("a2")}}})
 		})
 		yc := storetest.RawCID([]byte("y one"))
 		ydone := make(chan error, 1)
-		go func() { _, err := commitSet(h.e, "y", "y one", nil, ra); ydone <- err }()
+		go func() { _, err := commitSetOn(h.e, "y", "y one", nil, ra); ydone <- err }()
 		if h.within(300*time.Millisecond, func() bool { return bytes.Equal(h.at("y"), yc) }) {
 			t.Fatal("a commit relying on chain fact A was applied while the chain's write of A was held")
 		}

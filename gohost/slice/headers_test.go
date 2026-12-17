@@ -129,11 +129,11 @@ func TestHeaderFollower(t *testing.T) {
 	})
 }
 
-// TestHeaderFollowerWatcher: the same follower with an instance of the fixture app following a
+// TestHeaderFollowerWatcher: the same follower with an instance of the fixture app holding a
 // transaction submitted with its proof: when a heavier branch from below its block comes, the chain's
 // proof fact is zeroed, the chain-status service hands the instance the header now at that height, and
-// the instance's chain app restates its follow fact with the zero hash (its first statement proved
-// it); the instance's subscription is pinged.
+// the instance's chain app states its chain/proof zeros; the transaction stays (chain/tx untouched:
+// it arrived proven and waits for the chain to prove it again).
 func TestHeaderFollowerWatcher(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := newEnv(t, b, opts{app: tsApp, chain: true})
@@ -172,7 +172,7 @@ func TestHeaderFollowerWatcher(t *testing.T) {
 		tokHeight := e.c.Height()
 		e.send(tok)
 		e.waitProven(tok, uint64(tokHeight))
-		eventually(t, time.Minute, "ts follows tok", func() bool { return e.recorded(tok)["followed"] == "beef" })
+		eventually(t, time.Minute, "ts holds tok proven", func() bool { return e.recordedAs(tok) == proven })
 
 		// 3. A tip whose event is lost (no Notify): the interval's fill takes it.
 		f.Close()
@@ -182,8 +182,8 @@ func TestHeaderFollowerWatcher(t *testing.T) {
 
 		// 4. A reorg: a heavier branch from below the token's block (three empty blocks against our
 		// two), announced as a reorg; the chain takes it; the transaction is no longer proven there (its
-		// proof fact zeroed) and the instance, handed the stale header, zeroes its follow fact; its
-		// subscription is pinged.
+		// proof fact zeroed) and the instance, handed the header now at that height, zeroes its proof;
+		// the transaction stays.
 		e.c.Fork(tokHeight - 1)
 		for i := 0; i < 3; i++ {
 			e.put(tracks, e.c.Empty())
@@ -193,7 +193,7 @@ func TestHeaderFollowerWatcher(t *testing.T) {
 		if p, _, n := e.proof(tok); p || n != 2 || !e.held(tok) {
 			t.Fatalf("the reorg: proven %v, %d versions of the proof fact, held %v", p, n, e.held(tok))
 		}
-		e.waitRecorded(tok, zeroed)
+		e.waitRecorded(tok, unprovenAgain)
 
 		// 5. A stop and a start: the holder's tip stands; a fill asks only for what is new.
 		f.Close()

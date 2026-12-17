@@ -10,16 +10,15 @@
 //            {principal?: bytes(33), scheme?: text, base?: uint, row: <link to the matched row's
 //            block, the block its `kernel/route/…` statement links>, checks: [<names that ran>],
 //            passed: [<what each check passed on>], blocks?: [<cids the checks stored>], type?:
-//            <cid>, read?: <link to {source, name, version: bytes, cid}>, relied?: [{source, name,
-//            version: bytes, cid}], unique?: <cid>}. `principal`: the key the row's door proved;
+//            <cid>, read?: <link to {source, name, version: bytes, cid}>, unique?: <cid>}. `principal`: the key the row's door proved;
 //            `scheme`: that door's name (`kernel.brc104`, `kernel.full`, `<app>.<fn>`), with it.
 //            `unique`: a proven request's replay key, the CID of what its signature covers (the
 //            kernel's doors, door.zig brc104ReplayKey / fullReplayKey). `blocks`: every
 //            block written for the arrival. `type`: the type the request's body was mapped by. A
 //            check's `submit` that passed a BEEF: the admitting step's write carried the chain's half
-//            and states the follow fact `<app>/tx/<txid hex>`. `read`: a ping's — the version after
-//            the one taken. `relied`: the fact rows a check read of another source (the chain's own
-//            reliances are its half's conditions, not named here). `base` (a request's; absent when
+//            and states `<app>/tx/<txid hex>` = the transaction (its `bitcoin-tx` block) for each raw
+//            transaction of the BEEF (a step's submit: that step states them alike). `read`: a subscription delivery's — the
+//            version it took (the chain's reliances are its half's conditions). `base` (a request's; absent when
 //            0): the bytes of the signed `path` before the route — the host names it with the
 //            arrival, the route is path[base..]. The admitting step's `request` names the STORED
 //            record: the request its row's door built, its body as the row's type mapped it (the
@@ -304,13 +303,13 @@ pub fn onFactName(a: std.mem.Allocator, name: []const u8, app: []const u8, role:
 
 /// Stage S5: the route table is facts a kernel step states (dispatch.zig), one name per row's key —
 /// `kernel/route/path/<path, hex>` (a request or read row, not a prefix), `kernel/route/prefix/<path,
-/// hex>` (a prefix row), `kernel/route/event/<name, hex>` (an event row) — its content the row itself,
-/// or `{removed: <the row removed>}`. The path or name hex: it may hold a `/` and empty segments.
+/// hex>` (a prefix row) — its content the row itself, or `{removed: <the row removed>}`. The path
+/// hex: it may hold a `/` and empty segments.
 pub const ROUTE_FACTS = "kernel/route/";
 
 /// The name of `r`'s key.
 pub fn routeFactName(a: std.mem.Allocator, r: dispatch.Row) ![]u8 {
-    const family: []const u8 = if (r.kind == .event) "event/" else if (r.prefix) "prefix/" else "path/";
+    const family: []const u8 = if (r.prefix) "prefix/" else "path/";
     return std.mem.concat(a, u8, &.{ ROUTE_FACTS, family, try hexOf(a, r.key) });
 }
 
@@ -327,10 +326,9 @@ fn hexOf(a: std.mem.Allocator, b: []const u8) ![]u8 {
 /// Design 2e: the facts of admitted entries: `kernel/request/<the route's address>`.
 pub const REQUEST_FACTS = "kernel/request/";
 
-/// Design 2e: an admitted arrival is a fact named by its route's address — a request or read row's
-/// `path`, an event row's `name` (dispatch.zig Row.key) — after `kernel/request/`, one leading `/`
-/// of the address dropped (a path begins with one): `/txstatus/say` → `kernel/request/txstatus/say`,
-/// the event row `txstatus/status` → `kernel/request/txstatus/status`. A prefix row is named by its
+/// Design 2e: an admitted arrival is a fact named by its route's address — its row's `path`
+/// (dispatch.zig Row.key) — after `kernel/request/`, one leading `/` of the address dropped (a path
+/// begins with one): `/txstatus/say` → `kernel/request/txstatus/say`. A prefix row is named by its
 /// key, as any row. Null when the result is no fact's name (an address `/`, one ending in `/`, or
 /// holding `//`: isEventName).
 pub fn requestFactName(a: std.mem.Allocator, address: []const u8) !?[]u8 {
@@ -408,9 +406,9 @@ test "plan-host-events 9: a service request's fact — kernel/srv/<service>/<pat
     const a = arena.allocator();
     var r = cbor.MapBuilder.init(a);
     try r.put("route", cbor.string("txstatus/status"));
-    const f = (try srvFact(a, "sub", "chain/chain/proof/tx/ab", "txstatus", r.value())).ok;
-    try std.testing.expectEqualStrings("kernel/srv/sub/chain/chain/proof/tx/ab", f.name);
-    try std.testing.expectEqualStrings(f.name, try subFactName(a, "chain", "chain/proof/tx/ab"));
+    const f = (try srvFact(a, "sub", "acme/opns/name/ab", "txstatus", r.value())).ok;
+    try std.testing.expectEqualStrings("kernel/srv/sub/acme/opns/name/ab", f.name);
+    try std.testing.expectEqualStrings(f.name, try subFactName(a, "acme", "opns/name/ab"));
     // Runtime stage B (objects): the content {from, request}; the name is not in it.
     try std.testing.expectEqual(@as(usize, 2), f.record.map.len);
     try std.testing.expect(f.record.get("event") == null and f.record.get("kind") == null and f.record.get("app") == null);
