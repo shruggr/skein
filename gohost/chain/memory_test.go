@@ -107,8 +107,8 @@ func TestMemoryUnchangedWhenWriteRefused(t *testing.T) {
 }
 
 // A header write whose outcome is unknown (it landed; the engine said it failed) leaves memory
-// stale: the next write reloads it from the store; the write that landed stated what the reorg moved
-// (a transaction proven under the header it replaced: its proof and its spend the zero hash).
+// stale: the next write reloads it from the store; the write that landed replaced the header a
+// transaction was proven under (its proof and its spend stay stored and no longer stand).
 func TestMemoryReloadedAfterWriteError(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(1)
@@ -130,8 +130,8 @@ func TestMemoryReloadedAfterWriteError(t *testing.T) {
 		if e.s.Tip().Height != base+3 {
 			t.Fatalf("tip %+v", e.s.Tip())
 		}
-		e.wantStale(g)
-		e.wantSpendZero(f, 0)
+		e.wantNotStanding(g)
+		e.wantSpenderNotStanding(f, 0)
 	})
 }
 

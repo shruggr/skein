@@ -21,9 +21,10 @@ import (
 // every save of an instance's `chain/proof/<txid>` (ProofPrefix) whose value IS the zero hash (the
 // proof it held is no longer our best chain's: the transaction may need sending again), it walks the
 // transaction and its inputs' transactions the chain holds, parents first — each one the chain holds
-// no proof of gets a row (and a send); told every save of the chain's
-// `chain/proof/tx/<txid>` naming a BUMP record, the row is settled (taken) and its waits released; a
-// rejection settles its row when the `chain` instance's intake answers 200 (intake.go). A start reads
+// no proof of gets a row (and a send); told every save of the chain's `chain/proof/tx/<txid>` (a proof
+// given) and `chain/header/height/<n>` (a header taken or replaced), each transaction that save makes
+// proven now (chain.Service.ProvenBy: a stored proof of it has the root of our header at its height)
+// has its row settled (taken) and its waits released; a rejection settles its row when the `chain` instance's intake answers 200 (intake.go). A start reads
 // the list, then the tool tells the saves since the service's progress: no start reads every
 // transaction the chain holds. A repeat finds the row there (keyed by txid). Rows are kept in the
 // order told, parents first; across saves no order is promised. What is told before Start is kept
@@ -37,10 +38,10 @@ const Name = "broadcast"
 const ProofPrefix = "chain/proof/"
 
 // Service: the broadcaster as the host's tool takes it (host.Config.Services): durable, every
-// instance's chain/tx and chain/proof facts and the chain area's proof facts.
+// instance's chain/tx and chain/proof facts and the chain area's proof and header-at-a-height facts.
 func (s *Service) Service() tell.Service {
 	return tell.Service{Name: Name, Durable: true, Handle: s.told,
-		Patterns: []tell.Pattern{{Prefix: store.ChainTxPrefix}, {Prefix: ProofPrefix}, {Chain: true, Prefix: chain.ProofTxPrefix}}}
+		Patterns: []tell.Pattern{{Prefix: store.ChainTxPrefix}, {Prefix: ProofPrefix}, {Chain: true, Prefix: chain.ProofTxPrefix}, {Chain: true, Prefix: chain.HeightPrefix}}}
 }
 
 // told: the tool's handler: before Start, w kept for Start; else every fact of w taken (take), then
@@ -74,17 +75,35 @@ func (s *Service) takeDone(w *tell.Work) {
 }
 
 // take: each fact of w in order: an instance's chain/tx not zero, or its chain/proof zero → the rows
-// of its transaction and its unproven ancestors (stored, then in memory); the chain's proof fact
-// naming a BUMP record → its row settled (removed, its waits released).
+// of its transaction and its unproven ancestors (stored, then in memory); the chain's proof or
+// header-at-a-height fact → the row of each transaction it makes proven settled (removed, its waits
+// released).
 func (s *Service) take(w *tell.Work) error {
 	sent, settled := false, false
 	st := s.h.Store()
 	for _, f := range w.Facts {
+		if f.Chain {
+			ids, err := s.h.Chain().ProvenBy(s.ctx, f.Name)
+			if err != nil {
+				return err
+			}
+			for _, id := range ids {
+				t := id.String()
+				s.mu.Lock()
+				if err := w.List().Delete([]byte(t)); err != nil {
+					s.mu.Unlock()
+					return err
+				}
+				s.releaseLocked(t, Taken{Taken: true})
+				s.dropLocked(t)
+				s.mu.Unlock()
+				settled = true
+			}
+			continue
+		}
 		var t string
 		var ok, lost bool
 		switch {
-		case f.Chain:
-			t, ok = strings.CutPrefix(f.Name, chain.ProofTxPrefix)
 		case strings.HasPrefix(f.Name, ProofPrefix):
 			t, ok, lost = strings.TrimPrefix(f.Name, ProofPrefix), true, true
 		default:
@@ -98,29 +117,6 @@ func (s *Service) take(w *tell.Work) error {
 			return err
 		}
 		if chain.IsZero(c) != lost {
-			continue
-		}
-		if f.Chain {
-			id, err := chainhash.NewHashFromHex(t)
-			if err != nil {
-				return err
-			}
-			proven, err := s.h.Chain().Proven(s.ctx, *id)
-			if err != nil {
-				return err
-			}
-			if !proven {
-				continue
-			}
-			s.mu.Lock()
-			if err := w.List().Delete([]byte(t)); err != nil {
-				s.mu.Unlock()
-				return err
-			}
-			s.releaseLocked(t, Taken{Taken: true})
-			s.dropLocked(t)
-			s.mu.Unlock()
-			settled = true
 			continue
 		}
 		ts, err := s.unproven(t)

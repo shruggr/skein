@@ -655,7 +655,7 @@ const ChainHost = struct {
             break :blk .{ .map = try a.dupe(CE, &.{ .{ .key = "height", .value = .{ .uint = 1 } }, .{ .key = "hash", .value = .{ .bytes = &HASH1 } }, .{ .key = "version", .value = .{ .uint = 1 } }, .{ .key = "cid", .value = .{ .cid = try a.dupe(u8, &tc) } } }) };
         } else if (std.mem.eql(u8, op, "latest") or std.mem.eql(u8, op, "get"))
             .null
-        else if (std.mem.eql(u8, op, "under"))
+        else if (std.mem.eql(u8, op, "under") or std.mem.eql(u8, op, "versions"))
             .{ .array = &.{} }
         else if (std.mem.eql(u8, op, "validated"))
             .{ .boolean = c.validated.contains((q.getBytes("txid") orelse return .{ .failed = "no txid" })[0..32].*) }

@@ -49,7 +49,7 @@
 // the fact's key prefix, each once — exclusive for a fact it writes (a set key `v‖name‖0…` it puts
 // or deletes; a chain key its part puts or deletes), shared for one it only relied on (a Range of
 // another source inside one fact; a chain condition it does not write); a chain key that is no fact
-// (an owed note) is its own unit. It compares, writes, Syncs, and only then lets go: no write of a
+// is its own unit. It compares, writes, Syncs, and only then lets go: no write of a
 // fact it compared lands between its compare and its write. A ChainCommit takes (2) only. A batch
 // carrying a chain part always takes this synced path.
 //
@@ -564,7 +564,6 @@ func (w *writer) Chain(p store.ChainPart) error {
 	}
 	w.chain.Conds = append(w.chain.Conds, cloneConds(p.Conds)...)
 	w.chain.Puts = append(w.chain.Puts, cloneKVs(p.Puts)...)
-	w.chain.Dels = append(w.chain.Dels, cloneKeys(p.Dels)...)
 	w.chain.Blocks = append(w.chain.Blocks, cloneKVs(p.Blocks)...)
 	return nil
 }
@@ -637,8 +636,8 @@ type unit struct {
 	excl bool
 }
 
-// chainUnit: the lock name of a chain key: a chain fact `c‖x‖v‖name‖0`; a chain key that is no fact
-// (an owed note): its whole key.
+// chainUnit: the lock name of a chain key: a chain fact `c‖x‖v‖name‖0`; a chain key that is no fact:
+// its whole key.
 func chainUnit(k []byte) string {
 	if name, ok := store.FactName(k); ok {
 		return string(chainKey(store.FactPrefix(name, true)))
@@ -654,9 +653,6 @@ func unitsOf(p store.ChainPart) []unit {
 	mode := map[string]bool{}
 	for _, kv := range p.Puts {
 		mode[chainUnit(kv.Key)] = true
-	}
-	for _, k := range p.Dels {
-		mode[chainUnit(k)] = true
 	}
 	for _, c := range p.Conds {
 		if n := chainUnit(c.Key); !mode[n] {
@@ -742,11 +738,6 @@ func (e *Engine) addChain(b *pebble.Batch, p store.ChainPart) error {
 			return err
 		}
 	}
-	for _, k := range p.Dels {
-		if err := b.Delete(chainKey(k), nil); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
@@ -755,7 +746,7 @@ func (e *Engine) ChainCommit(p store.ChainPart) error {
 	if p.Empty() {
 		return nil
 	}
-	p = store.ChainPart{Conds: cloneConds(p.Conds), Puts: cloneKVs(p.Puts), Dels: cloneKeys(p.Dels), Blocks: cloneKVs(p.Blocks)}
+	p = store.ChainPart{Conds: cloneConds(p.Conds), Puts: cloneKVs(p.Puts), Blocks: cloneKVs(p.Blocks)}
 	defer e.lockUnits(unitsOf(p))()
 	b := e.db.NewBatch()
 	defer b.Close()
@@ -769,14 +760,6 @@ func cloneConds(cs []store.Cond) []store.Cond {
 	out := make([]store.Cond, len(cs))
 	for i, c := range cs {
 		out[i] = store.Cond{Key: append([]byte(nil), c.Key...), Want: append([]byte(nil), c.Want...), Absent: c.Absent}
-	}
-	return out
-}
-
-func cloneKeys(ks [][]byte) [][]byte {
-	out := make([][]byte, len(ks))
-	for i, k := range ks {
-		out[i] = append([]byte(nil), k...)
 	}
 	return out
 }
@@ -964,7 +947,7 @@ type fact struct {
 }
 
 // factsOf: a save's facts in put order: the set's fact keys (puts), then the chain part's puts that
-// are fact keys (an owed note is none).
+// are fact keys.
 func factsOf(set string, puts, chain []store.KV) []fact {
 	var out []fact
 	add := func(isChain bool, source string, kv store.KV) {

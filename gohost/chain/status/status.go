@@ -10,18 +10,23 @@
 // (A package of its own, beside gohost/chain: it drives instances through the pool, which the chain
 // package's own users' tests import.)
 //
+// PROVEN is never stored: a transaction is proven while a proof of it the chain holds has the root of
+// our header at that proof's height. The service asks the chain which transactions a save makes
+// proven (chain.Service.ProvenBy), after the save landed, from the chain as it is then.
+//
 // TOLD A SAVE, the service works each of its facts:
-//   - the chain's `chain/proof/tx/<txid>` naming a BUMP record (the transaction proven on our best
-//     chain): each follower of the transaction gets the PROOF message, POST
-//     /chain/proof/<txid hex>/<v>, its body the BUMP the chain holds (chain.Service.Bump);
-//   - the chain's `chain/spend/<txid>.<vout>` naming a spender: each follower of txid gets the SPEND
-//     message, POST /chain/spend/<txid hex>.<vout>/<v>, its body the spender's BEEF with its BUMP
-//     (chain.Service.SpendBeef);
+//   - the chain's `chain/proof/tx/<txid>` (a proof given): when the transaction is proven now, each
+//     follower of it gets the PROOF message, POST /chain/proof/<txid hex>/<v>, its body the BUMP that
+//     proves it (chain.Service.Bump), and each follower of a transaction it spends an output of gets
+//     the SPEND message, POST /chain/spend/<txid hex>.<vout>/<v>, its body the BEEF of the output's
+//     proven spender with its BUMP (chain.Service.SpendBeef);
 //   - the chain's `chain/header/height/<n>` (a header taken or replaced at n): each instance holding
 //     `chain/height/<n>` gets the HEADER message, POST /chain/header/<n>/<v>, its body the 80-byte
 //     header best at n now, or the tip's when the best chain has none there (a heavier branch
 //     shorter than ours) (chain.Service.HeaderAt); the instance's chain app asks the chain about it
-//     and moves its proofs at n to the header's root;
+//     and moves its proofs at n to the header's root. And each transaction with a proof stored under
+//     that header's root, proven now, is worked as a proof given: its PROOF message and the SPEND
+//     messages of the outputs it spends (a proof given before its header reaches the followers here);
 //   - the `chain` instance's `chain/rejected/<txid>` (the signed rejection statement the chain app
 //     made there): the stated record AS IS, to each follower of the transaction;
 //   - an instance's FIRST version of `chain/tx/<txid>` (it began following): to that instance, the
@@ -151,11 +156,10 @@ func New(c Config) (*Service, error) {
 	return &Service{c: c, log: log, ctx: ctx, cancel: cancel, queues: map[string]*queue{}, owed: map[*tell.Work]int{}}, nil
 }
 
-// Service: the status service as the tool takes it: durable; the chain's proof, spend and height
-// facts, the `chain` instance's rejections, and every instance's chain/tx facts.
+// Service: the status service as the tool takes it: durable; the chain's proof and height facts, the `chain` instance's rejections, and every instance's chain/tx facts.
 func (s *Service) Service() tell.Service {
 	return tell.Service{Name: Name, Durable: true, Handle: s.told, Patterns: []tell.Pattern{
-		{Chain: true, Prefix: chain.ProofTxPrefix}, {Chain: true, Prefix: chain.SpendPrefix}, {Chain: true, Prefix: chain.HeightPrefix},
+		{Chain: true, Prefix: chain.ProofTxPrefix}, {Chain: true, Prefix: chain.HeightPrefix},
 		{Source: ChainInstance, Prefix: RejectedPrefix}, {Prefix: store.ChainTxPrefix}}}
 }
 
@@ -260,6 +264,33 @@ func (s *Service) targets(w *tell.Work) ([]target, error) {
 		}
 		return nil
 	}
+	// proven: each transaction the chain save fa makes proven now (chain.Service.ProvenBy): the
+	// PROOF message to its followers, the SPEND message of each output it spends to theirs.
+	proven := func(fa store.Fact) error {
+		ids, err := s.c.Chain.ProvenBy(s.ctx, fa.Name)
+		if err != nil {
+			return err
+		}
+		ver := verOf(fa)
+		for _, txid := range ids {
+			if err := to(FollowName(txid), job{kind: kProof, txid: txid, ver: ver}); err != nil {
+				return err
+			}
+			tx, err := s.c.Chain.Tx(s.ctx, txid)
+			if err != nil {
+				return err
+			}
+			for _, in := range tx.Inputs {
+				if in.SourceTXID == nil || (in.SourceTXID.IsEqual(&chainhash.Hash{}) && in.SourceTxOutIndex == 0xffffffff) {
+					continue // a coinbase's input spends nothing
+				}
+				if err := to(FollowName(*in.SourceTXID), job{kind: kSpend, txid: *in.SourceTXID, vout: in.SourceTxOutIndex, ver: ver}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
 	for _, fa := range w.Facts {
 		switch {
 		case !fa.Chain && fa.Source == ChainInstance && strings.HasPrefix(fa.Name, RejectedPrefix):
@@ -294,33 +325,7 @@ func (s *Service) targets(w *tell.Work) ([]target, error) {
 				add(target{fa.Source, j})
 			}
 		case fa.Chain && strings.HasPrefix(fa.Name, chain.ProofTxPrefix):
-			txid, ok := hashOf(strings.TrimPrefix(fa.Name, chain.ProofTxPrefix))
-			if !ok {
-				continue
-			}
-			c, err := s.factCID(w, fa)
-			if err != nil {
-				return nil, err
-			}
-			if chain.IsZero(c) {
-				continue // no longer best: the height fact's save brings the header message
-			}
-			if err := to(FollowName(txid), job{kind: kProof, txid: txid, ver: verOf(fa)}); err != nil {
-				return nil, err
-			}
-		case fa.Chain && strings.HasPrefix(fa.Name, chain.SpendPrefix):
-			txid, vout, ok := outpointOf(strings.TrimPrefix(fa.Name, chain.SpendPrefix))
-			if !ok {
-				continue
-			}
-			c, err := s.factCID(w, fa)
-			if err != nil {
-				return nil, err
-			}
-			if chain.IsZero(c) {
-				continue // the spender's proof no longer best: the height fact's save brings the header message
-			}
-			if err := to(FollowName(txid), job{kind: kSpend, txid: txid, vout: vout, ver: verOf(fa)}); err != nil {
+			if err := proven(fa); err != nil {
 				return nil, err
 			}
 		case fa.Chain && strings.HasPrefix(fa.Name, chain.HeightPrefix):
@@ -330,6 +335,9 @@ func (s *Service) targets(w *tell.Work) ([]target, error) {
 				continue
 			}
 			if err := to(store.ChainHeightPrefix+digits, job{kind: kHeader, height: uint32(height), ver: verOf(fa)}); err != nil {
+				return nil, err
+			}
+			if err := proven(fa); err != nil {
 				return nil, err
 			}
 		}

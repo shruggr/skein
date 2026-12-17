@@ -111,7 +111,7 @@ func eachEnv(t *testing.T, f func(t *testing.T, e *env)) {
 
 // hooked: the install's store with hooks: on an instance's save (the commit of an admitting step: the
 // job's write, kernel-app stage 4), on the
-// chain area's own writes (Engine.ChainCommit: the service's header writes, follow-ons, proofs), and
+// chain area's own writes (Engine.ChainCommit: the service's header writes and proofs), and
 // a count of the chain views' reads of header facts, the tip and header blocks.
 type hooked struct {
 	store.Engine
@@ -526,7 +526,8 @@ func (e *env) funded(n int) *transaction.Transaction {
 	return f
 }
 
-// proven: whether tx is proven on our best chain (chain/proof/tx/<txid> names a BUMP record).
+// proven: whether tx is proven on our best chain (a proof of it the chain holds has the root of our
+// header at that proof's height).
 func (e *env) proven(tx *transaction.Transaction) bool {
 	e.t.Helper()
 	ok, err := e.s.Proven(e.ctx, *tx.TxID())
@@ -536,28 +537,51 @@ func (e *env) proven(tx *transaction.Transaction) bool {
 	return ok
 }
 
-// wantProven: tx proven on our best chain: chain/proof/tx/<txid> names the BUMP record that
-// chain/proof/root/<root>/<txid> names under the root of tx's path, the record held, at height.
+// chainVersions: how many versions a chain fact has.
+func (e *env) chainVersions(name string) int {
+	e.t.Helper()
+	vs, err := e.s.Versions(name)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return len(vs)
+}
+
+// wantProven: tx proven on our best chain at height: the BUMP the chain gives for it (its proof that
+// stands) is at height, and the BUMP record chain/proof/root/<root>/<txid> names under the root of
+// tx's path is a version of chain/proof/tx/<txid>.
 func (e *env) wantProven(tx *transaction.Transaction, height uint32) {
 	e.t.Helper()
-	r, err := e.s.Latest(chain.ProofTxName(*tx.TxID()))
-	if err != nil || r == nil || chain.IsZero(r.CID) {
-		e.t.Fatalf("%s: not proven (%v %v)", tx.TxID(), r, err)
+	b, err := e.s.Bump(e.ctx, *tx.TxID())
+	if err != nil || b == nil {
+		e.t.Fatalf("%s: not proven (%v)", tx.TxID(), err)
 	}
-	if h, ok := r.Uint("height"); !ok || h != uint64(height) {
-		e.t.Fatalf("%s: proven at %v, want %d", tx.TxID(), r.Fields["height"], height)
+	mp, err := transaction.NewMerklePathFromBinary(b)
+	if err != nil || mp.BlockHeight != height {
+		e.t.Fatalf("%s: proven by %v %v, want at %d", tx.TxID(), mp, err, height)
 	}
 	root, err := tx.MerklePath.ComputeRoot(tx.TxID())
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	u, err := e.s.Latest(proofRootName(*root, *tx.TxID()))
-	if err != nil || u == nil || !u.CID.Equals(r.CID) {
-		e.t.Fatalf("%s: the proof under its root %v %v, want %s", tx.TxID(), u, err, r.CID)
+	if err != nil || u == nil {
+		e.t.Fatalf("%s: no proof under its root %v", tx.TxID(), err)
 	}
+	vs, err := e.s.Versions(chain.ProofTxName(*tx.TxID()))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	for _, v := range vs {
+		if v.CID.Equals(u.CID) {
+			return
+		}
+	}
+	e.t.Fatalf("%s: the proof under its root %s is no version of its proof fact %v", tx.TxID(), u.CID, vs)
 }
 
-// wantUnproven: tx is not proven on our best chain: no chain/proof/tx/<txid>, or the zero hash.
+// wantUnproven: tx is not proven on our best chain: no proof of it the chain holds has the root of
+// our header at its height.
 func (e *env) wantUnproven(tx *transaction.Transaction) {
 	e.t.Helper()
 	if e.proven(tx) {
@@ -565,17 +589,14 @@ func (e *env) wantUnproven(tx *transaction.Transaction) {
 	}
 }
 
-// wantStale: tx's proof went stale: chain/proof/tx/<txid> was a BUMP record and is now the dag-cbor
-// zero hash.
-func (e *env) wantStale(tx *transaction.Transaction) {
+// wantNotStanding: a proof of tx is stored (chain/proof/tx/<txid> has a version) and none stands: its
+// root is not our header's at its height now (a reorg replaced it).
+func (e *env) wantNotStanding(tx *transaction.Transaction) {
 	e.t.Helper()
-	vs, err := e.s.Versions(chain.ProofTxName(*tx.TxID()))
-	if err != nil || len(vs) < 2 {
-		e.t.Fatalf("%s: %d versions of its proof fact %v", tx.TxID(), len(vs), err)
+	if e.chainVersions(chain.ProofTxName(*tx.TxID())) == 0 {
+		e.t.Fatalf("%s: no proof stored", tx.TxID())
 	}
-	if last := vs[len(vs)-1]; !last.CID.Equals(chain.ZeroDagCbor) || chain.IsZero(vs[len(vs)-2].CID) {
-		e.t.Fatalf("%s: its proof fact %s after %s, want the dag-cbor zero after a BUMP record", tx.TxID(), last.CID, vs[len(vs)-2].CID)
-	}
+	e.wantUnproven(tx)
 }
 
 // proofRootName: chain/proof/root/<root>/<txid>.
@@ -583,8 +604,8 @@ func proofRootName(root, txid chainhash.Hash) string {
 	return fmt.Sprintf("%s/proof/root/%s/%s", chain.App, root, txid)
 }
 
-// wantSpend: chain/spend/<src>.<vout>: by nil — no such fact; else the bitcoin-tx CID of by (by
-// proven on our best chain spends it).
+// wantSpend: chain/spend/<src>.<vout>: by nil — no such fact; else its latest version the bitcoin-tx
+// CID of by (a spender whose proof is stored).
 func (e *env) wantSpend(src *transaction.Transaction, vout uint32, by *transaction.Transaction) {
 	e.t.Helper()
 	r, err := e.s.Latest(chain.SpendName(*src.TxID(), vout))
@@ -599,13 +620,15 @@ func (e *env) wantSpend(src *transaction.Transaction, vout uint32, by *transacti
 	}
 }
 
-// wantSpendZero: chain/spend/<src>.<vout> named a spender and is now the bitcoin-tx zero hash (that
-// spender's proof went stale).
-func (e *env) wantSpendZero(src *transaction.Transaction, vout uint32) {
+// wantSpenderNotStanding: chain/spend/<src>.<vout> names a spender, and no spender of it is proven on
+// our best chain now (the module's spendBeef gives none).
+func (e *env) wantSpenderNotStanding(src *transaction.Transaction, vout uint32) {
 	e.t.Helper()
-	vs, err := e.s.Versions(chain.SpendName(*src.TxID(), vout))
-	if err != nil || len(vs) < 2 || !vs[len(vs)-1].CID.Equals(chain.ZeroTx) || chain.IsZero(vs[len(vs)-2].CID) {
-		e.t.Fatalf("output %s.%d: %v %v, want a spender then the bitcoin-tx zero", src.TxID(), vout, vs, err)
+	if e.chainVersions(chain.SpendName(*src.TxID(), vout)) == 0 {
+		e.t.Fatalf("output %s.%d: no spender stated", src.TxID(), vout)
+	}
+	if b, err := e.s.SpendBeef(e.ctx, *src.TxID(), vout); err != nil || b != nil {
+		e.t.Fatalf("output %s.%d: a spender stands (%d bytes) %v", src.TxID(), vout, len(b), err)
 	}
 }
 

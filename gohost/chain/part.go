@@ -181,59 +181,9 @@ type takenHeader struct {
 	time, bits uint32
 }
 
-type rootAt struct {
-	height uint32
-	root   chainhash.Hash
-}
-
-// owed: the follow-on a header write owes (the roots replaced and taken).
-type owed struct{ replaced, taken []rootAt }
-
-func (o owed) empty() bool { return len(o.replaced) == 0 && len(o.taken) == 0 }
-
-func rootsValue(rs []rootAt) []any {
-	out := make([]any, len(rs))
-	for i, r := range rs {
-		out[i] = map[string]any{"height": uint64(r.height), "root": append([]byte(nil), r.root[:]...)}
-	}
-	return out
-}
-
-func (o owed) value() map[string]any {
-	return map[string]any{"replaced": rootsValue(o.replaced), "taken": rootsValue(o.taken)}
-}
-
-func rootsOf(x any) ([]rootAt, error) {
-	var out []rootAt
-	for _, r := range asList(x) {
-		f, _ := r.(map[string]any)
-		h, ok1 := asUint(f["height"])
-		root, ok2 := asHash(f["root"])
-		if !ok1 || !ok2 || h > 1<<32-1 {
-			return nil, bad("a root", r)
-		}
-		out = append(out, rootAt{uint32(h), root})
-	}
-	return out, nil
-}
-
-func owedOf(x any) (owed, error) {
-	m, ok := x.(map[string]any)
-	if !ok {
-		return owed{}, bad("owed", x)
-	}
-	r, err := rootsOf(m["replaced"])
-	if err != nil {
-		return owed{}, err
-	}
-	t, err := rootsOf(m["taken"])
-	return owed{r, t}, err
-}
-
 type headersAnswer struct {
 	result  HeadersResult
 	part    *part
-	owed    owed
 	headers []takenHeader
 }
 
@@ -279,9 +229,6 @@ func headersOf(ok map[string]any) (*headersAnswer, error) {
 	a := &headersAnswer{result: HeadersResult{Added: n("added"), Replaced: n("replaced"), Known: n("known"), Ignored: n("ignored"), Tip: uint32(tip)}}
 	var err error
 	if a.part, err = partOf(ok["part"]); err != nil {
-		return nil, err
-	}
-	if a.owed, err = owedOf(ok["owed"]); err != nil {
 		return nil, err
 	}
 	for _, h := range asList(ok["headers"]) {

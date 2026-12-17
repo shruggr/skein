@@ -144,23 +144,27 @@ func (e *env) held(tx *transaction.Transaction) bool {
 	return true
 }
 
-// proof: the chain's proof fact of tx (chain/proof/tx/<txid>): whether it proves tx on our best
-// chain now, the BUMP's height, and the versions it has (0: never stated).
+// proof: whether tx is proven on our best chain now (a proof of it the chain holds has the root of our
+// header at its height), that proof's height, and how many proofs of it are stored (the versions of
+// chain/proof/tx/<txid>; 0: none).
 func (e *env) proof(tx *transaction.Transaction) (proven bool, height uint64, versions int) {
 	e.t.Helper()
 	vs, err := e.h.Chain().Versions(chain.ProofTxName(*tx.TxID()))
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if len(vs) == 0 {
-		return false, 0, 0
+	b, err := e.h.Chain().Bump(context.Background(), *tx.TxID())
+	if err != nil {
+		e.t.Fatal(err)
 	}
-	last := vs[len(vs)-1]
-	if chain.IsZero(last.CID) {
+	if b == nil {
 		return false, 0, len(vs)
 	}
-	h, _ := last.Uint("height")
-	return true, h, len(vs)
+	mp, err := transaction.NewMerklePathFromBinary(b)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return true, uint64(mp.BlockHeight), len(vs)
 }
 
 // unproven: the chain holds tx and proves it nowhere on our best chain.
@@ -173,7 +177,7 @@ func (e *env) unproven(tx *transaction.Transaction) bool {
 // waitProven: the chain proves tx on our best chain (at height; 0: any).
 func (e *env) waitProven(tx *transaction.Transaction, height uint64) {
 	e.t.Helper()
-	eventually(e.t, time.Minute, "chain/proof/tx/"+hexID(tx)+" proven", func() bool {
+	eventually(e.t, time.Minute, hexID(tx)+" proven", func() bool {
 		p, h, _ := e.proof(tx)
 		return p && (height == 0 || h == height)
 	})
@@ -286,10 +290,12 @@ func postsOf(a *arctest.Arcade, tx *transaction.Transaction) []arctest.Post {
 }
 
 // plan-facts-index step 4: MINED before its block's header — the proof is offered to the chain once
-// and taken (recorded under its own root: `chain/proof/root/<root>/<txid>`), the chain proves nothing
-// on our best chain yet and the instance's record stays as submitted; the header run then states its
-// proof fact, and the chain-status service delivers the proof: the instance's chain app takes it (its
-// proof checked by the chain) and restates the follow fact, and its handler hears it.
+// and stored at once (`chain/proof/root/<root>/<txid>`, `chain/proof/tx/<txid>`), counting for nothing
+// yet: the transaction is not proven, the instance's record stays as submitted, the broadcaster's row
+// stays. The header's save makes it proven (the proof's root is our header's at its height): on that
+// save the chain-status service delivers the proof — the instance's chain app takes it (its proof
+// checked by the chain) and restates the follow fact, and its handler hears it — and the broadcaster
+// settles the row.
 func TestBroadcastMinedBeforeHeader(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := tsEnv(t, b)
@@ -324,6 +330,11 @@ func TestBroadcastMinedBeforeHeader(t *testing.T) {
 		e.delivered()
 		if r := e.recordedAs(tk); r != followed {
 			t.Fatalf("the instance before the header: %v", e.recorded(tk))
+		}
+		low := e.h.Store().Low()
+		eventually(t, time.Minute, "the broadcaster's progress", func() bool { return e.h.Tool().Progress(broadcast.Name) >= low })
+		if q := svc.Queued(); !slices.Contains(q, hexID(tk)) {
+			t.Fatalf("settled before its header: queued %v", q)
 		}
 
 		e.headers(h2)
@@ -755,9 +766,9 @@ func TestBroadcastQueueFromChain(t *testing.T) {
 	})
 }
 
-// N1: a reorg turns a proven transaction back: the chain's proof fact is zeroed (its root no longer
-// our best chain's at its height); the chain-status service hands the instance the header now at that
-// height, and its chain app states chain/proof/<txid> zeros (the transaction kept); the broadcaster is
+// N1: a reorg turns a proven transaction back: its proof no longer stands (its root no longer our
+// header's at its height; nothing written about it); the chain-status service hands the instance the
+// header now at that height, and its chain app states chain/proof/<txid> zeros (the transaction kept); the broadcaster is
 // told that version, the chain holding no proof, and posts it again; the broadcaster's re-anchored
 // MINED proves it again from the new block and the instance takes the proof.
 func TestBroadcastReorg(t *testing.T) {
@@ -783,7 +794,7 @@ func TestBroadcastReorg(t *testing.T) {
 		h2b := e.c.Empty()
 		h3b := e.c.Mine(tk)
 		e.headersFrom(2, h2b, h3b)
-		if p, _, n := e.proof(tk); p || n != 2 || !e.held(tk) {
+		if p, _, n := e.proof(tk); p || n != 1 || !e.held(tk) {
 			t.Fatalf("the reorged proof fact: proven %v, %d versions, held %v", p, n, e.held(tk))
 		}
 		e.waitRecorded(tk, unprovenAgain)

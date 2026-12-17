@@ -49,8 +49,8 @@ func keysText(rows []store.KV) string {
 }
 
 // The pending read (A-11): the committed keys with the frame's pending half on top — a pending put in
-// place of the committed value of its key, a pending delete hiding it, new keys in their order; reverse
-// and limit kept; a pending block found before the committed ones.
+// place of the committed value of its key, new keys in their order; reverse and limit kept; a pending
+// block found before the committed ones.
 func TestPendingView(t *testing.T) {
 	v := &fixedView{
 		keys:   []store.KV{{Key: []byte("a1"), Value: []byte("c")}, {Key: []byte("a2"), Value: []byte("c")}, {Key: []byte("a4"), Value: []byte("c")}, {Key: []byte("b1"), Value: []byte("c")}},
@@ -58,7 +58,6 @@ func TestPendingView(t *testing.T) {
 	}
 	o := over(v, &store.ChainPart{
 		Puts:   []store.KV{{Key: []byte("a2"), Value: []byte("p")}, {Key: []byte("a3"), Value: []byte("p")}, {Key: []byte("a5"), Value: []byte("p")}},
-		Dels:   [][]byte{[]byte("a4")},
 		Blocks: []store.KV{{Key: []byte("y"), Value: []byte("new")}},
 	})
 	for _, c := range []struct {
@@ -66,8 +65,8 @@ func TestPendingView(t *testing.T) {
 		reverse bool
 		want    string
 	}{
-		{0, false, "a1=c a2=p a3=p a5=p "},
-		{0, true, "a5=p a3=p a2=p a1=c "},
+		{0, false, "a1=c a2=p a3=p a4=c a5=p "},
+		{0, true, "a5=p a4=c a3=p a2=p a1=c "},
 		{1, true, "a5=p "},
 		{2, false, "a1=c a2=p "},
 	} {
@@ -79,8 +78,8 @@ func TestPendingView(t *testing.T) {
 			t.Fatalf("limit %d reverse %v: %q, want %q", c.limit, c.reverse, got, c.want)
 		}
 	}
-	if x, ok, _ := o.Key([]byte("a4")); ok {
-		t.Fatalf("a deleted key: %s", x)
+	if x, ok, _ := o.Key([]byte("a4")); !ok || string(x) != "c" {
+		t.Fatalf("a committed key: %s", x)
 	}
 	if x, ok, _ := o.Key([]byte("a2")); !ok || string(x) != "p" {
 		t.Fatalf("a put key: %s", x)

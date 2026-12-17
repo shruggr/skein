@@ -125,19 +125,17 @@ func (c Cond) Holds(cur []byte, ok bool) bool {
 }
 
 // ChainPart: what a write commits to the chain area: the conditions it relies on, the keys it puts
-// (Puts: chain keys and values), the keys it deletes (Dels: the chain's owed follow-on notes,
-// plan-chain-module.md Q-C1; a delete of an absent key is nothing) and the blocks it adds (Blocks:
-// Key = the CID, Value = the bytes).
+// (Puts: chain keys and values) and the blocks it adds (Blocks: Key = the CID, Value = the bytes).
+// Nothing in the chain area is ever deleted.
 type ChainPart struct {
 	Conds  []Cond
 	Puts   []KV
-	Dels   [][]byte
 	Blocks []KV
 }
 
-// Empty: no conditions, no puts, no deletes, no blocks.
+// Empty: no conditions, no puts, no blocks.
 func (p ChainPart) Empty() bool {
-	return len(p.Conds) == 0 && len(p.Puts) == 0 && len(p.Dels) == 0 && len(p.Blocks) == 0
+	return len(p.Conds) == 0 && len(p.Puts) == 0 && len(p.Blocks) == 0
 }
 
 // ErrJoin: a later chain half of a frame has a condition on a key an earlier half of the same frame
@@ -162,23 +160,15 @@ func JoinChain(earlier, later *ChainPart) (*ChainPart, error) {
 	out := &ChainPart{
 		Conds: append([]Cond(nil), earlier.Conds...),
 		Puts:  append([]KV(nil), earlier.Puts...),
-		Dels:  append([][]byte(nil), earlier.Dels...),
 	}
-	// What the earlier half leaves each key it writes holding (absent: deleted).
-	type after struct {
-		v  []byte
-		ok bool
-	}
-	wrote := map[string]after{}
+	// What the earlier half leaves each key it writes holding.
+	wrote := map[string][]byte{}
 	for _, kv := range earlier.Puts {
-		wrote[string(kv.Key)] = after{kv.Value, true}
-	}
-	for _, k := range earlier.Dels {
-		wrote[string(k)] = after{nil, false}
+		wrote[string(kv.Key)] = kv.Value
 	}
 	for _, c := range later.Conds {
 		if w, ok := wrote[string(c.Key)]; ok {
-			if !c.Holds(w.v, w.ok) {
+			if !c.Holds(w, true) {
 				return nil, fmt.Errorf("%w: key %x", ErrJoin, c.Key)
 			}
 			continue
@@ -186,7 +176,6 @@ func JoinChain(earlier, later *ChainPart) (*ChainPart, error) {
 		out.Conds = append(out.Conds, c)
 	}
 	out.Puts = append(out.Puts, later.Puts...)
-	out.Dels = append(out.Dels, later.Dels...)
 	seen := map[string]bool{}
 	for _, b := range append(append([]KV(nil), earlier.Blocks...), later.Blocks...) {
 		if !seen[string(b.Key)] {

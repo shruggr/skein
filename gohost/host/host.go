@@ -287,8 +287,7 @@ func (h *Host) start(ctx context.Context) error {
 		return err
 	}
 	// 5b. The chain started: a new chain's block 0 written, a stored chain's network compared with
-	// Config.Network (refused: nothing else is written), and the follow-on of every owed note a stop
-	// left written (plan-chain-module.md 5.2.8).
+	// Config.Network (refused: nothing else is written).
 	if err := h.svc.Start(ctx); err != nil {
 		return err
 	}

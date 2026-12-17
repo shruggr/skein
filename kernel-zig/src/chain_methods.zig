@@ -8,13 +8,14 @@
 // and the tip from its memory and every other read from ONE chain view it opens at the frame's first
 // chain read and closes when the export returns (these reads are never Ranges: the module states
 // what it relied on itself). Hashes are 32 bytes in internal order; versions are counters from 1; a
-// fact's value is a CID (a block's, or a codec's zero hash: nothing there).
+// fact's value is a CID (a block's, or the `bitcoin-block` zero hash: no header at a height).
 //
 //   {op: "header", height}   → null | {version, cid, header?: {hash, root, time, bits}} (no `header`:
 //                              the zero hash, no header there now)
 //   {op: "height", hash}     → null | uint (the height of a header our best chain has)
 //   {op: "tip"}              → null | {height, hash, version, cid}
 //   {op: "latest", name}     → null | {name, version, cid}
+//   {op: "versions", name}   → [{name, version, cid}] (every version of the fact, oldest first)
 //   {op: "under", prefix}    → [{name, version, cid}] (each fact's latest, name order)
 //   {op: "get", cid}         → null | bytes (a chain-area block)
 //   {op: "validated", txid}  → bool (the host's set of txids whose scripts this host's module passed)
@@ -23,25 +24,22 @@
 //
 // THE PUBLIC METHODS (chain_module.zig `skein_call(frame)`): a frame {op, v} →
 //   headers {from?, raws: [bytes(80)], network?: "main" | "test" | "regtest"} →
-//       {ok: {result: {added, replaced, known, ignored, tip}, part, owed: {replaced, taken: [{height,
-//       root}]}, headers: [{height, hash, root, time, bits}]}} | {refused: {status: 400, code, reason}}
-//       (the proofs under the roots it takes proven, those under the roots it replaces stated stale, in
-//       the same part; `owed` the roots its follow-on reads again)
-//   follow {replaced, taken: [{height, root}]} → {ok: {part}} (the follow-on of a header write that
-//       landed: the proofs recorded under those roots stated as headers states them)
+//       {ok: {result: {added, replaced, known, ignored, tip}, part, headers: [{height, hash, root,
+//       time, bits}]}} | {refused: {status: 400, code, reason}} (the part states header facts and the
+//       tip only: no proof or spend)
 //   network {} → {ok: {network: "main" | "test" | "regtest" | null}} (the chain's, its block 0's;
 //       null: no chain yet)
 //   THE SUBMISSIONS (the host's `chain.check`: the kernel's submit hands {beef} | {proof} | {header}):
 //   beef {beef: <the BEEF object>} → {ok: {pass: {txid: bytes(32) (internal order)}, part}} | {refused}
 //       (module.checkBeef over the object, the SDK's record.zig shape; not a BEEF object: refused 400
 //       ERR_BEEF; the scripts that passed told to the host's validated set, `verified`)
-//   proof {txid, path: bytes (BRC-74)} (the host's: recorded under its own root) | {txid, bump: <the
-//       BUMP type's object>} (a check's: passed only on our best chain) → {ok: {pass: {txid, height},
-//       part}} | {refused}
+//   proof {txid, path: bytes (BRC-74)} (the host's: stored whatever our headers say) | {txid, bump:
+//       <the BUMP type's object>} (a check's: passed only when its root is our header's at its height)
+//       → {ok: {pass: {txid, height}, part}} | {refused}
 //   header {header: bytes(80)} → {ok: {pass: {height}, part}} (our best chain's header at that height;
 //       the part empty) | {refused}
 //   THE READS THE HOST'S MESSAGES TAKE:
-//   bump {txid} → {ok: {bump: null | bytes (BRC-74)}} (its proof on our best chain)
+//   bump {txid} → {ok: {bump: null | bytes (BRC-74)}} (its proof that stands on our best chain)
 //   spendBeef {txid, vout} → {ok: {beef: null | bytes (Atomic BEEF)}} (the proven spender of the output)
 // The host keeps a submission's `part` with the call and hands the kernel `{pass}` (or `{refused}`) as
 // it is. A part (module.Part, the half the host adds to the write of the step that carries it, or
@@ -76,7 +74,7 @@ pub const Reads = struct {
         return .{ .ptr = r, .vt = &vt };
     }
 
-    const vt = read.Reader.VTable{ .header = header, .height = heightOf, .tip = tip, .latest = latest, .under = under, .get = get, .validated = validated };
+    const vt = read.Reader.VTable{ .header = header, .height = heightOf, .tip = tip, .latest = latest, .versions = versions, .under = under, .get = get, .validated = validated };
 
     fn self(p: *anyopaque) *Reads {
         return @ptrCast(@alignCast(p));
@@ -133,6 +131,14 @@ pub const Reads = struct {
         const v = try self(p).request(a, &.{ .{ .key = "op", .value = .{ .text = "latest" } }, .{ .key = "name", .value = .{ .text = name } } });
         if (v == .null) return null;
         return try factOf(v);
+    }
+
+    fn versions(p: *anyopaque, a: Allocator, name: []const u8) anyerror![]const read.Fact {
+        const v = try self(p).request(a, &.{ .{ .key = "op", .value = .{ .text = "versions" } }, .{ .key = "name", .value = .{ .text = name } } });
+        if (v != .array) return error.BadAnswer;
+        const out = try a.alloc(read.Fact, v.array.len);
+        for (v.array, out) |x, *o| o.* = try factOf(x);
+        return out;
     }
 
     fn under(p: *anyopaque, a: Allocator, prefix: []const u8) anyerror![]const read.Fact {
@@ -208,24 +214,6 @@ fn refusedValue(a: Allocator, r: module.Refusal) !V {
     }) } }}) };
 }
 
-fn rootsValue(a: Allocator, xs: []const module.RootAt) !V {
-    const out = try a.alloc(V, xs.len);
-    for (xs, out) |x, *o| o.* = .{ .map = try a.dupe(E, &.{ .{ .key = "height", .value = .{ .uint = x.height } }, .{ .key = "root", .value = .{ .bytes = try a.dupe(u8, &x.root) } } }) };
-    return .{ .array = out };
-}
-
-fn rootsOf(a: Allocator, v: ?V) ![]const module.RootAt {
-    const xs = (v orelse return &.{});
-    if (xs != .array) return error.BadFrame;
-    const out = try a.alloc(module.RootAt, xs.array.len);
-    for (xs.array, out) |x, *o| {
-        const r = x.getBytes("root") orelse return error.BadFrame;
-        if (r.len != 32) return error.BadFrame;
-        o.* = .{ .height = std.math.cast(u32, x.getUint("height") orelse return error.BadFrame) orelse return error.BadFrame, .root = r[0..32].* };
-    }
-    return out;
-}
-
 fn okValue(a: Allocator, v: V) !V {
     return .{ .map = try a.dupe(E, &.{.{ .key = "ok", .value = v }}) };
 }
@@ -281,18 +269,10 @@ pub fn handle(a: Allocator, reads: *Reads, frame: []const u8) !V {
                         .{ .key = "tip", .value = .{ .uint = res.tip } },
                     }) } },
                     .{ .key = "part", .value = try partValue(a, o.part) },
-                    .{ .key = "owed", .value = .{ .map = try a.dupe(E, &.{
-                        .{ .key = "replaced", .value = try rootsValue(a, o.owed.replaced) },
-                        .{ .key = "taken", .value = try rootsValue(a, o.owed.taken) },
-                    }) } },
                     .{ .key = "headers", .value = .{ .array = hs } },
                 }) });
             },
         };
-    }
-    if (std.mem.eql(u8, op, "follow")) {
-        const p = try module.follow(a, r, .{ .replaced = try rootsOf(a, v.get("replaced")), .taken = try rootsOf(a, v.get("taken")) });
-        return okValue(a, .{ .map = try a.dupe(E, &.{.{ .key = "part", .value = try partValue(a, p) }}) });
     }
     if (std.mem.eql(u8, op, "network")) {
         const n: V = if (try read.network(r, a)) |x| .{ .text = @tagName(x) } else .null;

@@ -181,13 +181,22 @@ func (w *world) service() {
 	}
 }
 
-// deliveries: those run to h whose path starts with prefix, in order.
+// deliveries: those run to h whose path starts with prefix, in order; a path taken again counted once.
+// A transaction proven by a save is told from each save that finds it proven when worked (its proof
+// given, the header its root is, each read after both landed), so one message may run twice under one
+// path: the same request, one thread at the instance.
 func (w *world) deliveries(h, prefix string) []delivered {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	var out []delivered
+	took := map[string]bool{}
 	for _, d := range w.got {
 		if d.handle == h && d.path != "" && strings.HasPrefix(d.path, prefix) {
+			ok := d.err == nil && d.code == ""
+			if ok && took[d.path] {
+				continue
+			}
+			took[d.path] = took[d.path] || ok
 			out = append(out, d)
 		}
 	}
@@ -641,6 +650,57 @@ func TestProofToEveryFollowerOnce(t *testing.T) {
 		}
 		if got := w.chainFacts("ts"); got != facts {
 			t.Fatalf("a repeat stated: %d chain facts, were %d (%+v)", got, facts, again)
+		}
+	})
+}
+
+// A PROOF GIVEN BEFORE ITS HEADER: stored at once, it counts for nothing yet: no message. The header's
+// save makes it proven: the follower gets the PROOF message it never had (its path the header fact's
+// version), taken; the follower of the parent the SPEND message of the output it spends.
+func TestProofBeforeItsHeader(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		f := w.funded(1)
+		w.boot("s")
+		w.submit("s", f)
+		w.boot("ts")
+		tx := w.c.Spend(f, 0, 900, nil)
+		w.submit("ts", tx)
+		raw := w.c.Mine(tx) // its header not taken yet
+		n := w.c.Height()
+		if err := w.svc.OfferProof(w.ctx, *tx.TxID(), tx.MerklePath.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		w.quiet()
+		if ds := w.deliveries("ts", proofPath(*tx.TxID())); len(ds) != 0 {
+			t.Fatalf("a proof message before its header: %+v", ds)
+		}
+		if ds := w.deliveries("s", spendPath(*f.TxID(), 0)); len(ds) != 0 {
+			t.Fatalf("a spend message before its spender's header: %+v", ds)
+		}
+		if ps := w.proofs("ts", *tx.TxID()); len(ps) != 0 {
+			t.Fatalf("a proof stated before its header: %v", ps)
+		}
+		if _, err := w.svc.TakeHeaders(w.ctx, n, [][]byte{raw}); err != nil {
+			t.Fatal(err)
+		}
+		if ps := w.waitVersions("ts", proofName(*tx.TxID()), 1); chain.IsZero(ps[0]) || !w.holds("ts", ps[0]) {
+			t.Fatalf("the proof: %v", ps)
+		}
+		if sp := w.waitVersions("s", spendName(*f.TxID(), 0), 1); !sp[0].Equals(chain.TxCID(*tx.TxID())) {
+			t.Fatalf("the spend fact names %s", sp[0])
+		}
+		w.quiet()
+		hv, err := w.svc.Latest(chain.HeightName(n))
+		if err != nil || hv == nil {
+			t.Fatalf("%v %v", hv, err)
+		}
+		want := fmt.Sprintf("%s%d", proofPath(*tx.TxID()), hv.Version)
+		if ds := w.deliveries("ts", proofPath(*tx.TxID())); len(ds) != 1 || ds[0].path != want || taken(ds) != 1 {
+			t.Fatalf("%+v, want one taken delivery of %s", ds, want)
+		}
+		if ds := w.deliveries("s", spendPath(*f.TxID(), 0)); len(ds) != 1 || taken(ds) != 1 {
+			t.Fatalf("s: %+v", ds)
 		}
 	})
 }

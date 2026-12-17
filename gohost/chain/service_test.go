@@ -561,7 +561,7 @@ func TestCommitSameTransactionRace(t *testing.T) {
 
 // A proof (the proof half of the old TestRejectAndProof; a rejection is the chain instance's, tested
 // in the host): a child named with its held parent by txid alone is taken; a merkle path of the
-// parent, once its header is ours, proves it (chain/proof/tx/<txid> and its spends); the child stays
+// parent under our header proves it (chain/proof/tx/<txid> and its spends stated); the child stays
 // unproven (no spend fact of the parent's output); a proof of one not held is ErrUnknown, a bad path
 // ErrProof.
 func TestOfferProof(t *testing.T) {
@@ -598,11 +598,11 @@ func TestOfferProof(t *testing.T) {
 	})
 }
 
-// A header write's save is reported with memory moved: s's proof recorded under its root first, the
-// header's write states chain/proof/tx/<s>; the store reports that save on the committing goroutine,
-// before the write returns. At that moment memory either holds the header or is held for the write
-// (a reader waits), never readable without it; and the BUMP a reader told of the save asks for then
-// (the chain-status service's proof message) is s's.
+// A header write's save is reported with memory moved: s's proof given before its header (stored at
+// once, counting for nothing yet); the header's write states the header fact at its height only; the
+// store reports that save on the committing goroutine, before the write returns. At that moment memory
+// either holds the header or is held for the write (a reader waits), never readable without it; and
+// the BUMP a reader told of the save asks for then (the chain-status service's proof message) is s's.
 func TestHeaderSaveReportedWithMemoryMoved(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(1)
@@ -614,7 +614,8 @@ func TestHeaderSaveReportedWithMemoryMoved(t *testing.T) {
 			t.Fatal(err)
 		}
 		e.wantUnproven(s)
-		name := chain.ProofTxName(*s.TxID())
+		proofs := e.chainVersions(chain.ProofTxName(*s.TxID()))
+		name := chain.HeightName(height)
 		bumped := make(chan []byte, 1)
 		var once sync.Once
 		e.base.OnSave(func(sv store.Save) {
@@ -641,6 +642,9 @@ func TestHeaderSaveReportedWithMemoryMoved(t *testing.T) {
 			t.Fatalf("the BUMP asked for at the save's report: %x", b)
 		}
 		e.wantProven(s, height)
+		if n := e.chainVersions(chain.ProofTxName(*s.TxID())); n != proofs || n != 1 {
+			t.Fatalf("s's proof fact: %d versions, %d before the header", n, proofs)
+		}
 	})
 }
 
@@ -669,10 +673,10 @@ func TestProvenDoubleSpend(t *testing.T) {
 	})
 }
 
-// A reorg: what was proven under a replaced header goes stale (its chain/proof/tx/<txid> and the spend
-// it proved the zero hash, in the header write itself); a commit whose part relied on a header replaced
-// before it landed loses that condition at the store (one rerun) and its view pass again refuses its
-// BEEF (its BUMP's root is no longer ours).
+// A reorg: what was proven under a replaced header no longer stands (its proof and the spend it proved
+// stay stored, no version written: their root is not our header's at that height now); a commit whose
+// part relied on a header replaced before it landed loses that condition at the store (one rerun) and
+// its view pass again refuses its BEEF (its BUMP's root is no longer ours).
 func TestReorg(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(2)
@@ -703,8 +707,11 @@ func TestReorg(t *testing.T) {
 		if e.holds(g) || e.proven(g) || len(e.follows("b", g)) != 0 {
 			t.Fatal("g was written")
 		}
-		e.wantStale(s)
-		e.wantSpendZero(f, 0)
+		e.wantNotStanding(s)
+		e.wantSpenderNotStanding(f, 0)
+		if n, m := e.chainVersions(chain.ProofTxName(*s.TxID())), e.chainVersions(chain.SpendName(*f.TxID(), 0)); n != 1 || m != 1 {
+			t.Fatalf("after the reorg: %d versions of s's proof, %d of the spend", n, m)
+		}
 		if !e.holds(s) {
 			t.Fatal("s is no longer held")
 		}
@@ -749,15 +756,15 @@ func TestCommitMinedOnHeldProofReliesOnItsHeader(t *testing.T) {
 		if e.holds(g) || e.proven(g) {
 			t.Fatal("g was written")
 		}
-		e.wantStale(s)
+		e.wantNotStanding(s)
 	})
 }
 
 // A held transaction's proof from another's path, and its header: whichever lands first, it ends
 // proven once both are ours. s and g are held unproven (BEEFs naming their parent by txid alone); s's
-// path covers g. The proof first: each held transaction it covers recorded under its root, not ours
-// yet (neither proven); the header's write then proves both. The header first: the proof's write
-// proves both at once. A part made meanwhile (k, spending g's output, its check before the header and
+// path covers g. The proof first: each held transaction it covers stored under its root, not ours
+// yet (neither proven); once the header is ours both are (the header's write states only the header).
+// The header first: both are proven once the proof is stored. A part made meanwhile (k, spending g's output, its check before the header and
 // its save after) relies on no header: it lands first time, unproven, and g ends proven.
 func TestPartBeforeHeaderNeverLeavesProvenPending(t *testing.T) {
 	for _, proofFirst := range []bool{true, false} {
@@ -818,12 +825,12 @@ func TestPartBeforeHeaderNeverLeavesProvenPending(t *testing.T) {
 	}
 }
 
-// The reorg's guarantee: a save that proves a transaction relies on its header, so it lands before the
-// header write — and that write states its proof stale — or not at all (its half made at the view pass,
-// before the header write, saved after: the store refuses it, one rerun, and the view pass again reads
-// the chain as it stands and never proves it under the replaced header).
+// The reorg's guarantee: a BEEF's save that records a proof relies on its header, so it lands before
+// the header write — its proof then stands no more once the write lands — or not at all (its half made
+// at the view pass, before the header write, saved after: the store refuses it, one rerun, and the
+// view pass again reads the chain as it stands and refuses its BUMP under the replaced header).
 func TestReorgRevertsCommitLandedDuringIt(t *testing.T) {
-	for _, when := range []string{"before the header write", "part before, save after", "between the write and its follow-on"} {
+	for _, when := range []string{"before the header write", "part before, save after"} {
 		t.Run(when, func(t *testing.T) {
 			eachEnv(t, func(t *testing.T, e *env) {
 				f := e.funded(2)
@@ -846,8 +853,6 @@ func TestReorgRevertsCommitLandedDuringIt(t *testing.T) {
 				switch when {
 				case "before the header write":
 					e.st.at(1, commit, nil)
-				case "between the write and its follow-on":
-					e.st.at(2, commit, nil)
 				case "part before, save after":
 					e.st.saveOnce("a", func() {
 						if res := reorg(); res.Replaced != 1 || res.Tip != base+3 {
@@ -872,8 +877,8 @@ func TestReorgRevertsCommitLandedDuringIt(t *testing.T) {
 						t.Fatalf("a save before the header write: %d reruns", r.c.Reruns)
 					}
 					e.wantFollows("a", g)
-					e.wantStale(g)
-					e.wantSpendZero(f, 1)
+					e.wantNotStanding(g)
+					e.wantSpenderNotStanding(f, 1)
 				default:
 					// The half was made at the view pass, before the header write; its save, after it,
 					// relies on the replaced header: refused, one rerun, and the view pass again, from the
@@ -895,141 +900,50 @@ func TestReorgRevertsCommitLandedDuringIt(t *testing.T) {
 	}
 }
 
-// A follow-on that fails (the header write landed) stays owed: in this process it is written before the
-// next header write; a stop there leaves it to the next start. k's proof under the fork's root is
-// recorded between the header method's reads and its write (so the write does not prove it); g's
-// proof under the replaced root, recorded before, the write itself states stale. The owed follow-on
-// proves k.
-func TestOwedFollowOnIsWritten(t *testing.T) {
-	for _, restart := range []bool{false, true} {
-		t.Run(fmt.Sprintf("restart %v", restart), func(t *testing.T) {
-			eachEnv(t, func(t *testing.T, e *env) {
-				f := e.funded(2)
-				e.mustCommit("a", beefOf(t, f), f)
-				base := e.c.Height()
-				g := e.c.Spend(f, 0, 900, nil)
-				k := e.c.Spend(f, 1, 900, nil)
-				e.headers(base+1, e.c.Mine(g))
-				e.mustCommit("a", beefOf(t, g), g) // g proven at base+1
-				e.mustCommit("a", txidOnly(t, k, f), k)
-				e.c.Fork(base)
-				forkRaw := e.c.Mine(k)
-				e.wantProven(g, base+1)
-				e.wantUnproven(k)
-				ctx := chain.AfterOp(e.ctx, "headers", func() {
-					// between the header method's reads and its write: k's proof, under the fork's root
-					// at base+1 (not ours yet: recorded under it only); then, after the header write,
-					// the follow-on's write fails
-					if err := e.s.OfferProof(e.ctx, *k.TxID(), k.MerklePath.Bytes()); err != nil {
-						t.Error(err)
-					}
-					e.st.at(2, nil, errHooked)
-				})
-				if _, err := e.s.TakeHeaders(ctx, base+1, [][]byte{forkRaw, e.c.Empty()}); !errors.Is(err, errHooked) {
-					t.Fatalf("the reorg: %v", err)
-				}
-				if tp := e.s.Tip(); tp.Height != base+2 {
-					t.Fatalf("the headers were not taken: %+v", tp)
-				}
-				e.wantStale(g)
-				e.wantUnproven(k) // owed
-				if n, _ := e.s.Owed(); n != 1 {
-					t.Fatalf("%d owed notes", n)
-				}
-				if restart {
-					e.s = e.service()
-				} else {
-					e.headers(base+3, e.c.Empty())
-				}
-				e.wantStale(g)
-				e.wantProven(k, base+1)
-				e.wantSpend(f, 1, k)
-				if n, _ := e.s.Owed(); n != 0 {
-					t.Fatalf("%d owed notes", n)
-				}
-			})
-		})
-	}
-}
-
-// G9: a header write whose follow-on did not run leaves the owed note in the chain area — o ‖
-// "follow" ‖ 0 ‖ the tip fact's new version → {replaced, taken: [{height, root}]} — and a new service
-// over the same store (a stop, then a start) writes the follow-on at Start and deletes the note.
-func TestOwedNoteSurvivesStop(t *testing.T) {
+// A proof given while a header write is being made (between the header method's reads and its write)
+// counts once both have landed: the header write reads no proof, so none is missed. g proven at base+1;
+// a heavier branch from base whose first block holds k; k's proof under that branch's root given
+// between the header method's reads and its write (stored at once, not ours yet). After the write: g's
+// proof no longer stands, k's does, k's spend counts; no proof or spend version was written by it.
+func TestProofDuringHeaderWrite(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
-		f := e.funded(1)
+		f := e.funded(2)
+		e.mustCommit("a", beefOf(t, f), f)
 		base := e.c.Height()
 		g := e.c.Spend(f, 0, 900, nil)
+		k := e.c.Spend(f, 1, 900, nil)
 		e.headers(base+1, e.c.Mine(g))
-		e.mustCommit("a", beefOf(t, g), g)
-		e.wantProven(g, base+1)
-		gRoot, _ := g.MerklePath.ComputeRoot(g.TxID())
+		e.mustCommit("a", beefOf(t, g), g) // g proven at base+1
+		e.mustCommit("a", txidOnly(t, k, f), k)
 		e.c.Fork(base)
-		r1, r2 := e.c.Empty(), e.c.Empty()
-		e.st.at(2, nil, errHooked) // the follow-on's write fails: a stop before it
-		if _, err := e.s.TakeHeaders(e.ctx, base+1, [][]byte{r1, r2}); !errors.Is(err, errHooked) {
+		forkRaw := e.c.Mine(k)
+		e.wantProven(g, base+1)
+		e.wantUnproven(k)
+		names := []string{chain.ProofTxName(*g.TxID()), chain.ProofTxName(*k.TxID()), chain.SpendName(*f.TxID(), 0), chain.SpendName(*f.TxID(), 1)}
+		var before []int
+		ctx := chain.AfterOp(e.ctx, "headers", func() {
+			if err := e.s.OfferProof(e.ctx, *k.TxID(), k.MerklePath.Bytes()); err != nil {
+				t.Error(err)
+			}
+			e.wantUnproven(k)
+			for _, n := range names {
+				before = append(before, e.chainVersions(n))
+			}
+		})
+		if _, err := e.s.TakeHeaders(ctx, base+1, [][]byte{forkRaw, e.c.Empty()}); err != nil {
 			t.Fatalf("the reorg: %v", err)
 		}
-		if n, err := e.s.Owed(); err != nil || n != 1 {
-			t.Fatalf("%d owed notes %v", n, err)
+		if tp := e.s.Tip(); tp.Height != base+2 {
+			t.Fatalf("the headers were not taken: %+v", tp)
 		}
-		tips, _ := e.s.Versions(chain.TipName)
-		key := chain.OwedKey(tips[len(tips)-1].Version)
-		if want := binary.BigEndian.AppendUint64(append([]byte{'o'}, "follow\x00"...), tips[len(tips)-1].Version); !bytes.Equal(key, want) {
-			t.Fatalf("the note's key %x, want %x", key, want)
-		}
-		note := func() ([]byte, bool) {
-			v, err := e.base.ChainView()
-			if err != nil {
-				t.Fatal(err)
+		for i, n := range names {
+			if got := e.chainVersions(n); got != before[i] {
+				t.Fatalf("%s: %d versions after the header write, %d before it", n, got, before[i])
 			}
-			defer v.Close()
-			b, ok, err := v.Key(key)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return b, ok
 		}
-		b, ok := note()
-		if !ok {
-			t.Fatal("no note at its key")
-		}
-		m, err := dagcbor.Map(b)
-		if err != nil {
-			t.Fatal(err)
-		}
-		rep, _ := m["replaced"].([]any)
-		tak, _ := m["taken"].([]any)
-		if len(rep) != 1 || len(tak) != 2 {
-			t.Fatalf("the note %v", m)
-		}
-		at := func(x any) (int64, []byte) {
-			y, _ := x.(map[string]any)
-			h, _ := y["height"].(int64)
-			r, _ := y["root"].([]byte)
-			return h, r
-		}
-		if h, r := at(rep[0]); h != int64(base+1) || !bytes.Equal(r, gRoot[:]) {
-			t.Fatalf("replaced %v", rep)
-		}
-		hd1, _ := block.NewHeaderFromBytes(r1)
-		hd2, _ := block.NewHeaderFromBytes(r2)
-		if h, r := at(tak[0]); h != int64(base+1) || !bytes.Equal(r, hd1.MerkleRoot[:]) {
-			t.Fatalf("taken %v", tak)
-		}
-		if h, r := at(tak[1]); h != int64(base+2) || !bytes.Equal(r, hd2.MerkleRoot[:]) {
-			t.Fatalf("taken %v", tak)
-		}
-		e.wantStale(g) // the header write's own
-		// The stop: a new service over the same store; its Start writes the follow-on.
-		e.s = e.service()
-		if n, err := e.s.Owed(); err != nil || n != 0 {
-			t.Fatalf("%d owed notes after the start %v", n, err)
-		}
-		if _, ok := note(); ok {
-			t.Fatal("the note was not deleted")
-		}
-		e.wantStale(g)
+		e.wantNotStanding(g)
+		e.wantProven(k, base+1)
+		e.wantSpend(f, 1, k)
 	})
 }
 
@@ -1076,8 +990,8 @@ func TestNewBlockDoesNotRefuseInFlightCommit(t *testing.T) {
 
 // A heavier but shorter branch leaves our chain with no header above its tip (the bitcoin-block zero
 // hash at those heights): a commit that relied on a header there is refused (one rerun; its BUMP then
-// proves nothing on our chain), a transaction proven there goes stale in the same write, memory equals
-// the store (and after a restart), and the chain grows back over those heights.
+// proves nothing on our chain), a transaction proven there no longer is, memory equals the store (and
+// after a restart), and the chain grows back over those heights.
 func TestShorterBranchDropsHeadersAboveItsTip(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(2)
@@ -1103,8 +1017,8 @@ func TestShorterBranchDropsHeadersAboveItsTip(t *testing.T) {
 		if e.holds(k) || len(e.follows("b", k)) != 0 {
 			t.Fatal("k was written")
 		}
-		e.wantStale(g)
-		e.wantSpendZero(f, 0)
+		e.wantNotStanding(g)
+		e.wantSpenderNotStanding(f, 0)
 		if r, err := e.s.Latest(chain.HeightName(base + 3)); err != nil || r == nil || !r.CID.Equals(chain.ZeroBlock) {
 			t.Fatalf("the fact above the new tip: %v %v, want the bitcoin-block zero hash", r, err)
 		}

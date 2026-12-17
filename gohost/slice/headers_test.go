@@ -130,8 +130,8 @@ func TestHeaderFollower(t *testing.T) {
 }
 
 // TestHeaderFollowerWatcher: the same follower with an instance of the fixture app holding a
-// transaction submitted with its proof: when a heavier branch from below its block comes, the chain's
-// proof fact is zeroed, the chain-status service hands the instance the header now at that height, and
+// transaction submitted with its proof: when a heavier branch from below its block comes, its proof no
+// longer stands (nothing written about it), the chain-status service hands the instance the header now at that height, and
 // the instance's chain app states its chain/proof zeros; the transaction stays (chain/tx untouched:
 // it arrived proven and waits for the chain to prove it again).
 func TestHeaderFollowerWatcher(t *testing.T) {
@@ -182,7 +182,7 @@ func TestHeaderFollowerWatcher(t *testing.T) {
 
 		// 4. A reorg: a heavier branch from below the token's block (three empty blocks against our
 		// two), announced as a reorg; the chain takes it; the transaction is no longer proven there (its
-		// proof fact zeroed) and the instance, handed the header now at that height, zeroes its proof;
+		// one proof stored, its root not our header's now) and the instance, handed the header now at that height, zeroes its proof;
 		// the transaction stays.
 		e.c.Fork(tokHeight - 1)
 		for i := 0; i < 3; i++ {
@@ -190,7 +190,7 @@ func TestHeaderFollowerWatcher(t *testing.T) {
 		}
 		tracks.NotifyReorg(tokHeight-1, 2)
 		e.level(tracks, 30*time.Second)
-		if p, _, n := e.proof(tok); p || n != 2 || !e.held(tok) {
+		if p, _, n := e.proof(tok); p || n != 1 || !e.held(tok) {
 			t.Fatalf("the reorg: proven %v, %d versions of the proof fact, held %v", p, n, e.held(tok))
 		}
 		e.waitRecorded(tok, unprovenAgain)

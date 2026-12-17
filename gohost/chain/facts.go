@@ -15,20 +15,19 @@
 //
 // version: an 8-byte big-endian counter per fact, from 1; every version kept; the latest is the
 // greatest. A fact's value is a CID of any codec — a header block (bitcoin-block), a transaction
-// (bitcoin-tx), a dag-cbor record — or a codec's ZERO HASH (its CID with the digest all zero:
-// nothing is there now). The facts are the module's (chain/src/facts.zig): chain/header/hash/<hash>,
-// chain/header/root/<root>, chain/header/height/<h> (the header block; the zero hash above a
-// shorter branch's tip), chain/tip (its record), chain/proof/root/<root>/<txid> (a BUMP record),
-// chain/proof/tx/<txid> (the BUMP record proving it on our best chain; the dag-cbor zero hash: its
-// proof went stale), chain/spend/<txid>.<vout> (the proven spender; the bitcoin-tx zero hash). The
-// host reads a few by name: the heights and the tip (memory's load), a transaction's proof (Proven).
-// Beside the facts, the host's own FOLLOW-ON NOTES (`o‖follow‖0‖<tip version>`: the roots a header
-// write replaced and took, written with it, deleted with its follow-on).
+// (bitcoin-tx), a dag-cbor record. The facts are the module's (chain/src/facts.zig):
+// chain/header/hash/<hash>, chain/header/root/<root>, chain/header/height/<h> (each version the
+// header best at h when stated; the bitcoin-block zero hash above a shorter heavier branch's tip),
+// chain/tip (its record), chain/proof/root/<root>/<txid> (a BUMP record), chain/proof/tx/<txid> (each
+// version a proof given for the transaction, its BUMP record, which carries its root and height),
+// chain/spend/<txid>.<vout> (each version a spender, stated when a proof of it is stored). No fact
+// says a transaction is proven: it is proven while some stored proof of it has the root of our header
+// at that proof's height, a comparison every reader makes (the module's `bump`, Service.Proven). The
+// host reads a few by name: the heights and the tip (memory's load), a transaction's proofs.
 package chain
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"fmt"
 
@@ -51,6 +50,9 @@ const HeightPrefix = App + "/header/height/"
 
 // ProofTxPrefix: every transaction's proof fact.
 const ProofTxPrefix = App + "/proof/tx/"
+
+// ProofRootPrefix: every proof stored under a merkle root, chain/proof/root/<root>/<txid>.
+const ProofRootPrefix = App + "/proof/root/"
 
 // SpendPrefix: every output's spend fact.
 const SpendPrefix = App + "/spend/"
@@ -78,19 +80,6 @@ func SpendName(txid chainhash.Hash, vout uint32) string {
 	return fmt.Sprintf("%s%s.%d", SpendPrefix, txid, vout)
 }
 
-// The owed notes' tag is the chain's own (the facts' keys are the store's: store.FactKey,
-// store.FactPrefix, store.ParseFactKey).
-const tagOwed = 'o'
-
-// owedPrefix: every follow-on note.
-var owedPrefix = []byte{tagOwed, 'f', 'o', 'l', 'l', 'o', 'w', 0}
-
-// owedKey: the follow-on note a header write that moved the tip fact to version v leaves.
-func owedKey(v uint64) []byte {
-	return binary.BigEndian.AppendUint64(append([]byte(nil), owedPrefix...), v)
-}
-
-// succ: the least key after every key with prefix p.
 func succ(p []byte) []byte {
 	out := append([]byte(nil), p...)
 	for i := len(out) - 1; i >= 0; i-- {
@@ -126,18 +115,9 @@ func HeaderCID(hash chainhash.Hash) cid.Cid { return hashCID(codecBitcoinBlock, 
 // NodeCID: the CID of a merkle node (and of a block's root node) under its hash.
 func NodeCID(hash chainhash.Hash) cid.Cid { return hashCID(codecBitcoinTx, hash) }
 
-// The zero hashes (a fact's value saying nothing is there): a codec's CID with the digest all zero.
-var (
-	ZeroBlock   = hashCID(codecBitcoinBlock, chainhash.Hash{})
-	ZeroTx      = hashCID(codecBitcoinTx, chainhash.Hash{})
-	ZeroDagCbor = func() cid.Cid {
-		m, err := mh.Encode(make([]byte, 32), mh.SHA2_256)
-		if err != nil {
-			panic(err)
-		}
-		return cid.NewCidV1(cid.DagCBOR, m)
-	}()
-)
+// ZeroBlock: the bitcoin-block zero hash (its digest all zero): no header at a height (above a
+// shorter heavier branch's tip).
+var ZeroBlock = hashCID(codecBitcoinBlock, chainhash.Hash{})
 
 // IsZero: whether a CID is a zero hash (its digest all zero).
 func IsZero(c cid.Cid) bool {
@@ -224,6 +204,28 @@ func latestOf(v store.View, name string) (*Record, error) {
 		return nil, err
 	}
 	return readRecord(v, n, ver, rows[0].Value)
+}
+
+// versionsOf: every version of one fact through v, oldest first.
+func versionsOf(v store.View, name string) ([]*Record, error) {
+	p := store.FactPrefix(name, true)
+	rows, err := v.Keys(p, succ(p), 0, false)
+	if err != nil {
+		return nil, err
+	}
+	var out []*Record
+	for _, row := range rows {
+		_, ver, err := store.ParseFactKey(row.Key)
+		if err != nil {
+			return nil, err
+		}
+		r, err := readRecord(v, name, ver, row.Value)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, nil
 }
 
 // underOf: every fact's latest version under a name prefix through v, in name order.

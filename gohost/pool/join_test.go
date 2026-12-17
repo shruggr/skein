@@ -77,7 +77,8 @@ func heldBy(t testing.TB, svc *chain.Service, tx *transaction.Transaction) bool 
 	return true
 }
 
-// provenOn: whether tx is proven on the chain's best chain (chain/proof/tx/<txid> names a BUMP).
+// provenOn: whether tx is proven on the chain's best chain (a stored proof of it has the root of our
+// header at its height).
 func provenOn(t testing.TB, svc *chain.Service, tx *transaction.Transaction) bool {
 	t.Helper()
 	ok, err := svc.Proven(context.Background(), *tx.TxID())

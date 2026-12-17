@@ -13,7 +13,7 @@ import (
 )
 
 // Read: the module's reads (plan-chain-module.md 5.2.0; kernel-zig/src/chain_methods.zig): a dag-cbor
-// request {op, …} → its answer. `header`, `height` and `tip` from memory; `latest`, `under` and `get` from the
+// request {op, …} → its answer. `header`, `height` and `tip` from memory; `latest`, `versions`, `under` and `get` from the
 // one chain view of the module's call (view: opened at its first read, closed when the call
 // returns); `validated` and `verified` the host's validated set (Q-F: only ever a reason to skip
 // running scripts again, never a fact). None of these reads is a Range: the module states what it
@@ -81,6 +81,21 @@ func (s *Service) read(view func() (store.View, error), v []byte, note *store.Pa
 			return dagcbor.Encode(nil)
 		}
 		return dagcbor.Encode(factValue(r))
+	case "versions":
+		name, _ := m["name"].(string)
+		cv, err := view()
+		if err != nil {
+			return nil, err
+		}
+		fs, err := versionsOf(cv, name)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]any, len(fs))
+		for i, f := range fs {
+			out[i] = factValue(f)
+		}
+		return dagcbor.Encode(out)
 	case "under":
 		prefix, _ := m["prefix"].(string)
 		cv, err := view()

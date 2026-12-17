@@ -7,7 +7,7 @@ package broadcast
 //
 //   - taken: the broadcaster answered a post of it with success, or reported any status of it that is
 //     not a rejection (the stream, a reconcile's or a stream event's GetStatus, a Take), or the chain
-//     holds it proven (`chain/proof/tx/<txid>` names a BUMP record);
+//     holds it proven (a proof of it stored whose root is our header's at its height);
 //   - refused: a rejection word (REJECTED, INVALID, MALFORMED: isRejection) taken for it, or the
 //     `chain` instance's rejection statement of it (`chain/rejected/<txid>`); Reason is the word.
 //

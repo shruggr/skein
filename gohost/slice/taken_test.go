@@ -44,7 +44,7 @@ func takenOf(t *testing.T, ch <-chan takenAnswer) takenAnswer {
 
 // H4: a wait on this host's broadcast of a transaction. Accepted by the (stand-in) Arc → taken;
 // refused as invalid → the refusal and its word; asked again once known → answered at once (from the
-// row, then from the chain's proof fact; a rejection from the chain instance's rejection statement); a broadcaster that never takes it and the caller gone → the wait
+// row, then from the chain: proven; a rejection from the chain instance's rejection statement); a broadcaster that never takes it and the caller gone → the wait
 // ends with the caller's error and nothing is kept.
 func TestBroadcastTaken(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
@@ -66,7 +66,7 @@ func TestBroadcastTaken(t *testing.T) {
 		if out, err := svc.WaitTaken(ctx, hexID(good)); err != nil || !out.Taken {
 			t.Fatalf("asked again: %+v %v", out, err)
 		}
-		// Mined: the row is gone; the chain's proof fact answers.
+		// Mined: the row is gone; the chain answers (proven).
 		e.headers(e.mine(good))
 		a.Mined(hexID(good), good.MerklePath.Bytes(), e.c.Height(), "")
 		e.waitProven(good, 0)

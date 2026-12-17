@@ -1,11 +1,12 @@
 package chain
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -151,8 +152,7 @@ func (s *Service) callWith(frame []byte, read func(view func() (store.View, erro
 }
 
 // Start: a new chain's block 0 is written — the header method's first run, block 0 stated as every
-// header is — and a stored chain's network compared with Config.Network; then the follow-on of every
-// owed note a stop left is written (plan 5.2.8, G9).
+// header is — and a stored chain's network compared with Config.Network.
 func (s *Service) Start(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -176,9 +176,6 @@ func (s *Service) Start(ctx context.Context) error {
 		return fmt.Errorf("%w: the chain is %s (its block 0); %s was named (a chain is one network for good)", ErrNetwork, n, s.c.Network)
 	}
 	s.net = Network(n)
-	if err := s.settleOwed(ctx); err != nil {
-		return fmt.Errorf("chain: the follow-on owed at start: %w", err)
-	}
 	return nil
 }
 
@@ -191,8 +188,8 @@ func (s *Service) Tip() Tip {
 	return tp
 }
 
-// retries: how often one of the host's own chain writes (a proof, a follow-on) is made again — the
-// module called again from a fresh read — when a commit changed a fact it relied on.
+// retries: how often one of the host's own chain writes (a proof) is made again — the module called
+// again from a fresh read — when a commit changed a fact it relied on.
 const retries = 16
 
 // Check: THE CHAIN'S ONE HOST FUNCTION, `chain.check` (kernel-app section 6; the kernel's
@@ -265,11 +262,10 @@ func (s *Service) Check(ctx context.Context, req []byte, pending *store.ChainPar
 	return ans, &cp, nil
 }
 
-// write: one of the host's own writes made from a public method (a proof, a follow-on): the method
-// over the chain as it stands, its part committed alone (Engine.ChainCommit) under its conditions
-// plus extra; on store.ErrRefused the method is called again (retries). → the module's refusal, if
-// any.
-func (s *Service) write(ctx context.Context, op string, v map[string]any, extra func(*store.ChainPart)) (*Refusal, error) {
+// write: one of the host's own writes made from a public method (a proof): the method over the chain
+// as it stands, its part committed alone (Engine.ChainCommit) under its conditions; on
+// store.ErrRefused the method is called again (retries). → the module's refusal, if any.
+func (s *Service) write(ctx context.Context, op string, v map[string]any) (*Refusal, error) {
 	for i := 0; ; i++ {
 		ok, r, err := call(ctx, s.mod, op, v)
 		if err != nil || r != nil {
@@ -279,11 +275,7 @@ func (s *Service) write(ctx context.Context, op string, v map[string]any, extra 
 		if err != nil {
 			return nil, err
 		}
-		cp := p.chainPart()
-		if extra != nil {
-			extra(&cp)
-		}
-		err = s.st.ChainCommit(cp)
+		err = s.st.ChainCommit(p.chainPart())
 		if err == nil {
 			return nil, nil
 		}
@@ -296,19 +288,13 @@ func (s *Service) write(ctx context.Context, op string, v map[string]any, extra 
 // TakeHeaders: a run of raw headers from the header source, parents first, the first at height from
 // (0: following our tip, or block 0 itself, known). ErrUnconnected: it does not attach to our best
 // chain (the follower steps back); ErrHeader: a bad header. A run no heavier than what it would
-// replace is ignored. The sequence (plan 5.2.1, 5.2.6): every follow-on still owed first; the module's
-// header method over memory; its header facts, tip and the proof and spend facts the run moves
-// committed with the follow-on's owed note in one write; memory applied; the module's follow-on (the
-// proofs under the roots the write replaced and took, read again: one recorded between the header
-// method's reads and its write) committed with the note's delete (a failed follow-on stays owed:
-// written before the next header write, and at the next start).
+// replace is ignored. The module's header method over memory; its header facts and tip committed in
+// one write (it states no proof and no spend: a proof counts while its root is our header's at its
+// height, a comparison every reader makes); memory applied.
 func (s *Service) TakeHeaders(ctx context.Context, from uint32, raws [][]byte) (HeadersResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.fresh(); err != nil {
-		return HeadersResult{}, err
-	}
-	if err := s.settleOwed(ctx); err != nil {
 		return HeadersResult{}, err
 	}
 	rs := make([]any, len(raws))
@@ -318,7 +304,7 @@ func (s *Service) TakeHeaders(ctx context.Context, from uint32, raws [][]byte) (
 	return s.takeLocked(ctx, map[string]any{"from": uint64(from), "raws": rs})
 }
 
-// takeLocked: the header method, its write with the owed note, memory, the follow-on. With mu held.
+// takeLocked: the header method, its write, memory. With mu held.
 func (s *Service) takeLocked(ctx context.Context, v map[string]any) (HeadersResult, error) {
 	ok, r, err := call(ctx, s.mod, "headers", v)
 	if err != nil {
@@ -335,32 +321,12 @@ func (s *Service) takeLocked(ctx context.Context, v map[string]any) (HeadersResu
 		return a.result, nil // nothing taken
 	}
 	cp := a.part.chainPart()
-	var key, note []byte
-	if !a.owed.empty() {
-		tv := uint64(0)
-		for _, w := range a.part.writes {
-			if w.name == TipName {
-				tv = w.base + 1
-			}
-		}
-		key, note = owedKey(tv), dagcbor.MustEncode(a.owed.value())
-		cp.Conds = append(cp.Conds, store.Cond{Key: key, Absent: true})
-		cp.Puts = append(cp.Puts, store.KV{Key: key, Value: note})
-	}
 	// Only the module's header method writes header facts and the tip, and only under mu: a refusal
 	// means memory and the store are apart, and any error leaves the outcome unknown; either way
 	// memory is reloaded from the store before the next header write (fresh). Readers wait from the
 	// commit until memory is applied or marked stale (memory.write).
-	if err := s.mem.write(func() error { return s.st.ChainCommit(cp) }, a); err != nil {
-		return a.result, err
-	}
-	if key == nil {
-		return a.result, nil
-	}
-	if err := s.followOn(ctx, key, note, a.owed); err != nil {
-		return a.result, fmt.Errorf("chain: the follow-on of headers taken is owed: %w", err)
-	}
-	return a.result, nil
+	err = s.mem.write(func() error { return s.st.ChainCommit(cp) }, a)
+	return a.result, err
 }
 
 func headerRefusal(r *Refusal) error {
@@ -377,66 +343,6 @@ func headerRefusal(r *Refusal) error {
 	return r
 }
 
-// followOn: the module's follow-on of a header write (its owed lists), committed with the delete of
-// the note the header write left, conditioned on the note still holding what it wrote. A note already
-// gone was written by another follow-on: nothing to do.
-func (s *Service) followOn(ctx context.Context, key, note []byte, o owed) error {
-	gone := false
-	r, err := s.write(ctx, "follow", o.value(), func(cp *store.ChainPart) {
-		cp.Conds = append(cp.Conds, store.Cond{Key: key, Want: note})
-		cp.Dels = append(cp.Dels, key)
-	})
-	var ref *store.Refused
-	if errors.As(err, &ref) && bytes.Equal(ref.Key, key) {
-		gone, err = true, nil
-	}
-	if err == nil && r != nil {
-		err = r
-	}
-	if gone {
-		s.log.Debug("chain: an owed follow-on was written already", "note", fmt.Sprintf("%x", key))
-	}
-	return err
-}
-
-// settleOwed: the follow-on of every note left in the chain area, oldest first. With mu held.
-func (s *Service) settleOwed(ctx context.Context) error {
-	v, err := s.st.ChainView()
-	if err != nil {
-		return err
-	}
-	rows, err := v.Keys(owedPrefix, succ(owedPrefix), 0, false)
-	v.Close()
-	if err != nil {
-		return err
-	}
-	for _, row := range rows {
-		x, err := dagcbor.Decode(row.Value)
-		if err != nil {
-			return fmt.Errorf("%w: an owed note: %v", ErrBadArea, err)
-		}
-		o, err := owedOf(x)
-		if err != nil {
-			return err
-		}
-		if err := s.followOn(ctx, row.Key, row.Value, o); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// Owed: how many follow-on notes the chain area holds (tests, and an operator's look).
-func (s *Service) Owed() (int, error) {
-	v, err := s.st.ChainView()
-	if err != nil {
-		return 0, err
-	}
-	defer v.Close()
-	rows, err := v.Keys(owedPrefix, succ(owedPrefix), 0, false)
-	return len(rows), err
-}
-
 // fresh: memory reloaded from the store if a header write left it stale. With mu held.
 func (s *Service) fresh() error {
 	if !s.mem.stale {
@@ -449,12 +355,13 @@ func (s *Service) fresh() error {
 }
 
 // OfferProof: a merkle path (BRC-74) for a transaction we hold (from the broadcaster, or other
-// propagation): the module's proof method — recorded under its own root whatever our headers say;
-// when that root is our best chain's (relying on its header fact) it states chain/proof/tx/<txid> and
-// the spends the transaction makes. ErrUnknown: not held; ErrProof: a bad path. It runs at once with any other commit:
-// the header facts it compared are its conditions (no lock).
+// propagation): the module's proof method — stored whatever our headers say, when it is new: under its
+// root (chain/proof/root/<root>/<txid>), a new version of chain/proof/tx/<txid>, and a new version of
+// chain/spend/<outpoint> for each output the transaction spends. It counts while its root is our
+// header's at its height (a comparison, never stored). ErrUnknown: not held; ErrProof: a bad path.
+// It runs at once with any other commit (no lock): it reads no header.
 func (s *Service) OfferProof(ctx context.Context, txid chainhash.Hash, path []byte) error {
-	r, err := s.write(ctx, "proof", map[string]any{"txid": append([]byte(nil), txid[:]...), "path": path}, nil)
+	r, err := s.write(ctx, "proof", map[string]any{"txid": append([]byte(nil), txid[:]...), "path": path})
 	if err != nil {
 		return err
 	}
@@ -472,6 +379,54 @@ func (s *Service) OfferProof(ctx context.Context, txid chainhash.Hash, path []by
 func (s *Service) Proven(ctx context.Context, txid chainhash.Hash) (bool, error) {
 	b, err := s.Bump(ctx, txid)
 	return b != nil, err
+}
+
+// ProvenBy: the transactions a saved chain fact makes proven now. A save of chain/proof/tx/<txid>
+// (a proof given): that transaction, when it is proven now. A save of chain/header/height/<n> (a
+// header taken or replaced at n): every transaction with a proof stored under the root of our header
+// at n now (chain/proof/root/<root>/), when it is proven now. Any other name: none. Read after the save
+// landed, from the chain as it is now: a later save is worked the same way.
+func (s *Service) ProvenBy(ctx context.Context, name string) ([]chainhash.Hash, error) {
+	var ids []chainhash.Hash
+	if t, ok := strings.CutPrefix(name, ProofTxPrefix); ok {
+		id, err := chainhash.NewHashFromHex(t)
+		if err != nil {
+			return nil, nil
+		}
+		ids = []chainhash.Hash{*id}
+	} else if d, ok := strings.CutPrefix(name, HeightPrefix); ok {
+		h, err := strconv.ParseUint(d, 10, 32)
+		if err != nil {
+			return nil, nil
+		}
+		x, ok := s.mem.at(uint32(h))
+		if !ok || !x.header {
+			return nil, nil
+		}
+		p := ProofRootPrefix + x.root.String() + "/"
+		fs, err := s.Under(p)
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range fs {
+			id, err := chainhash.NewHashFromHex(strings.TrimPrefix(f.Name, p))
+			if err != nil {
+				return nil, fmt.Errorf("%w: %s", ErrBadArea, f.Name)
+			}
+			ids = append(ids, *id)
+		}
+	}
+	var out []chainhash.Hash
+	for _, id := range ids {
+		ok, err := s.Proven(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			out = append(out, id)
+		}
+	}
+	return out, nil
 }
 
 // Bump: the BUMP (BRC-74 bytes) proving a transaction on our best chain (the module's `bump`; nil:
@@ -564,24 +519,7 @@ func (s *Service) Versions(name string) ([]*Record, error) {
 		return nil, err
 	}
 	defer v.Close()
-	p := store.FactPrefix(name, true)
-	rows, err := v.Keys(p, succ(p), 0, false)
-	if err != nil {
-		return nil, err
-	}
-	var out []*Record
-	for _, row := range rows {
-		_, ver, err := store.ParseFactKey(row.Key)
-		if err != nil {
-			return nil, err
-		}
-		r, err := readRecord(v, name, ver, row.Value)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, nil
+	return versionsOf(v, name)
 }
 
 // Validated: whether the validated set holds txid (tests).

@@ -6,8 +6,9 @@
 //
 //   - the QUEUE (queue.go): told every save of an instance's follow fact `chain/tx/<txid>` not zero,
 //     the transaction and each unproven ancestor the chain holds get a row (in memory and in the
-//     service's own list in host records); told the chain's `chain/proof/tx/<txid>` naming a BUMP
-//     record, the row settles; a rejection the `chain` instance's intake took (200) settles it too. At
+//     service's own list in host records); told a save of the chain's that makes the transaction
+//     proven (a proof given, or the header its proof's root is: chain.Service.ProvenBy), the row
+//     settles; a rejection the `chain` instance's intake took (200) settles it too. At
 //     Start the list is read; a row's `since` is when it was told or read in this run.
 //   - the SENDER posts each queued transaction through go-sdk's transaction.Broadcaster (the setting;
 //     go-sdk's broadcaster.Arc first), in Extended Format built from the chain's own transactions

@@ -17,7 +17,7 @@ The kernel asks the chain through one host function, `chain.check`, with one of 
 - `{beef: <BEEF object>}`: check this transaction (SPV against our headers, and its scripts) and work
   out what the chain would record for it. Pass `{txid}`.
 - `{proof: {txid, bump: <BUMP object>}}`: check this proof of a transaction the chain holds. Pass
-  `{txid, height}` only for a proof the chain holds proven on our best chain.
+  `{txid, height}` only for a proof whose root is the root of our header at its height.
 - `{header: <80 bytes>}`: check this header. Pass `{height}` only when it is our best chain's header at
   that height.
 
@@ -41,21 +41,23 @@ every version is kept:
 | fact | value |
 |---|---|
 | `chain/header/hash/<hash>`, `chain/header/root/<root>` | the header's block (`bitcoin-block`) |
-| `chain/header/height/<n>` | our best chain's header there; the `bitcoin-block` zero hash above a shorter branch's tip |
+| `chain/header/height/<n>` | each version the header our best chain had there when stated; the `bitcoin-block` zero hash above a shorter branch's tip |
 | `chain/tip` | the record `{height, hash}` |
 | `chain/proof/root/<root>/<txid>` | the BUMP record of a well-formed path covering a held transaction, under its own root |
-| `chain/proof/tx/<txid>` | the BUMP record proving it on our best chain; the `dag-cbor` zero hash when that proof is no longer on it |
-| `chain/spend/<txid>.<vout>` | the proven spender (`bitcoin-tx` CID); the `bitcoin-tx` zero hash when its proof is no longer on our best chain |
+| `chain/proof/tx/<txid>` | each version a proof given for the transaction: its BUMP record, which carries its root and height |
+| `chain/spend/<txid>.<vout>` | each version a transaction spending that output (`bitcoin-tx` CID), stated when a proof of it is stored |
 
-A ZERO HASH is a codec's CID with an all-zero digest: "nothing is there now". A transaction is a
-`bitcoin-tx` block, never a fact. A proof is recorded under its own root whatever our headers say;
-`chain/proof/tx` and the spends it proves are stated when that root is our best chain's, at once or by
-the headers that make it so. A reorg restates the replaced heights and zeroes the proofs and spends
-proven only under a replaced root. A proof recorded while a header write is being made (between its
-reads and its write) is stated by that write's FOLLOW-ON: the host keeps a note with the header write
-(the roots it replaced and took) and, once it has landed, reads the proofs under those roots again and
-states what the header write states for them, deleting the note in the same write; a follow-on that
-fails stays owed and is written before the next header write, or at the next start.
+The chain area holds four things: the headers (the one our best chain has at each height), the
+transactions (`bitcoin-tx` blocks, never facts), the proofs (each with its merkle root) and the spends.
+A proof is stored when it is given, whatever our headers say: under its root, as a new version of
+`chain/proof/tx/<txid>`, and with a new version of `chain/spend/<txid>.<vout>` for each output the
+transaction spends. Nothing is stored about which proofs count. A transaction is PROVEN while some
+stored proof of it has the root of our header at that proof's height: a comparison every reader makes
+(the module's reads, `bump`, `spendBeef`). A spend counts while its spender is proven by that same
+comparison. A header write states headers and the tip only: a reorg changes which proofs count by
+changing the header, and writes nothing about proofs or spends. Proof facts and spend facts are never
+zeroed; a ZERO HASH (a codec's CID with an all-zero digest: "nothing is there now") is used only above
+a shorter branch's tip.
 <!-- skein-sdk chain/src/facts.zig, chain/src/module.zig; gohost/chain/facts.go -->
 
 ## The chain app
@@ -181,18 +183,20 @@ position (the module's read `bump`).
   every instance's `chain/tx/<txid>` and, when it goes to zeros, `chain/proof/<txid>`; a transaction
   the chain holds unproven, and each unproven ancestor it holds, is posted to an ARC / Arcade
   broadcaster, whose status stream it reads. A merkle path is offered to the chain directly
-  (`OfferProof`); the chain's `chain/proof/tx/<txid>` settles the row.
+  (`OfferProof`); the chain save that makes the transaction proven (the proof stored, or the header its
+  root is) settles the row.
 - **The chain module.** `gohost/chainwasm` is the committed build of the chain module
   (`kernel-zig/src/chain_module.zig` over skein-sdk `chain`); `gohost/chain` runs it, keeps the header
   memory and writes the chain's records with the step that carries them.
 - **The chain-status service.** `gohost/chain/status` is told the chain's saves and brings each message
-  to the instances concerned (`store.Engine.Holders`): a proof (`chain/proof/tx/<txid>` stated) to the
-  instances holding the transaction (`chain/tx/<txid>`), its body the BUMP; a header (a
-  `chain/header/height/<n>` replaced) to the instances holding a root at that height
-  (`chain/height/<n>`), its body the header now best at that height, or the tip's when a heavier branch
-  shorter than ours left none there; a spend (`chain/spend/<txid>.<vout>` stated) to the instances
-  holding txid, its body the spender's BEEF; a rejection statement (below) as it is. `<v>` is the
-  causing chain fact's version. An instance that records a transaction gets at once what the chain
+  to the instances concerned (`store.Engine.Holders`). A header (a `chain/header/height/<n>` stated)
+  goes to the instances holding a root at that height (`chain/height/<n>`), its body the header now
+  best at that height, or the tip's when a heavier branch shorter than ours left none there. For each
+  transaction a save makes proven (a proof stored, or the header its root is; asked of the chain after
+  the save landed: `chain.Service.ProvenBy`), a proof goes to the instances holding the transaction
+  (`chain/tx/<txid>`), its body the BUMP, and a spend to the instances holding each transaction whose
+  output it spends, its body the spender's BEEF. A rejection statement (below) goes as it is. `<v>` is
+  the causing chain fact's version. An instance that records a transaction gets at once what the chain
   already holds of it.
 - **The `chain` instance and rejections.** A new home also makes an instance with the handle `chain`,
   born unclaimed like the host instance, from an image installing the chain app and the signer app with

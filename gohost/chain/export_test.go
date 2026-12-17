@@ -120,6 +120,3 @@ func HeaderNow(s *Service, h uint32) (header, readable bool) {
 	defer s.mem.mu.RUnlock()
 	return int(h) < len(s.mem.hs) && s.mem.hs[h].header, true
 }
-
-// OwedKey: the owed note a header write that moved the tip fact to version v leaves.
-func OwedKey(v uint64) []byte { return owedKey(v) }

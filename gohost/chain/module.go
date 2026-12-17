@@ -11,7 +11,7 @@ import (
 // stating are the SDK's chain module, built to its own wasm (kernel-zig/src/chain_module.zig over
 // chain_methods.zig; gohost/chainwasm the committed copy) and run here, by the host, as gohost/auth
 // runs the auth module — never inside the kernel. Its public methods take a frame {op, v} (headers,
-// follow, proof, network, beef, reject) and answer {ok} | {refused}; its reads come back over
+// network, beef, proof, header, bump, spendBeef) and answer {ok} | {refused}; its reads come back over
 // skein_peer.request("chain"), answered by Service.Read over one chain view per call.
 //
 // The module keeps nothing between calls. A module is safe for concurrent use: each call borrows an

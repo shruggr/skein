@@ -382,7 +382,6 @@ func (w *writer) Chain(p store.ChainPart) error {
 	c := cloneChain(p)
 	w.tx.chain.Conds = append(w.tx.chain.Conds, c.Conds...)
 	w.tx.chain.Puts = append(w.tx.chain.Puts, c.Puts...)
-	w.tx.chain.Dels = append(w.tx.chain.Dels, c.Dels...)
 	w.tx.chain.Blocks = append(w.tx.chain.Blocks, c.Blocks...)
 	return nil
 }
@@ -433,9 +432,6 @@ func cloneChain(p store.ChainPart) store.ChainPart {
 	for _, kv := range p.Puts {
 		out.Puts = append(out.Puts, store.KV{Key: clone(kv.Key), Value: append([]byte{}, kv.Value...)})
 	}
-	for _, k := range p.Dels {
-		out.Dels = append(out.Dels, clone(k))
-	}
 	for _, kv := range p.Blocks {
 		out.Blocks = append(out.Blocks, store.KV{Key: clone(kv.Key), Value: append([]byte{}, kv.Value...)})
 	}
@@ -464,9 +460,6 @@ func (e *Engine) applyChainLocked(p store.ChainPart) {
 	}
 	for _, kv := range p.Puts {
 		e.chainKeys[string(kv.Key)] = append([]byte{}, kv.Value...)
-	}
-	for _, k := range p.Dels {
-		delete(e.chainKeys, string(k))
 	}
 }
 
@@ -645,8 +638,7 @@ type fact struct {
 }
 
 // factsOf: a save's facts in put order: the set's fact keys its key operations put (a put keeps the
-// place of its first put, the last value wins), then the chain part's puts that are fact keys (an
-// owed note is none).
+// place of its first put, the last value wins), then the chain part's puts that are fact keys.
 func factsOf(set string, ops []keyOp, chain []store.KV) []fact {
 	var puts []store.KV
 	at := map[string]int{}

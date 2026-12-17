@@ -55,21 +55,15 @@ func viewWith(view func() (store.View, error), p *store.ChainPart) func() (store
 // overView: a chain view with a pending half on top (read only, as every chain view).
 type overView struct {
 	store.View
-	keys   []store.KV          // the pending puts, in key order, the last put of a key kept
-	gone   map[string]struct{} // the pending deletes (a later put of the key wins)
+	keys   []store.KV // the pending puts, in key order, the last put of a key kept
 	blocks map[string][]byte
 }
 
 func over(v store.View, p *store.ChainPart) *overView {
-	o := &overView{View: v, gone: map[string]struct{}{}, blocks: map[string][]byte{}}
+	o := &overView{View: v, blocks: map[string][]byte{}}
 	put := map[string][]byte{}
 	for _, kv := range p.Puts {
 		put[string(kv.Key)] = kv.Value
-		delete(o.gone, string(kv.Key))
-	}
-	for _, k := range p.Dels {
-		delete(put, string(k))
-		o.gone[string(k)] = struct{}{}
 	}
 	for k, v := range put {
 		o.keys = append(o.keys, store.KV{Key: []byte(k), Value: v})
@@ -107,22 +101,19 @@ func (o *overView) Key(k []byte) ([]byte, bool, error) {
 	if v, ok := o.pending(k); ok {
 		return append([]byte(nil), v...), true, nil
 	}
-	if _, ok := o.gone[string(k)]; ok {
-		return nil, false, nil
-	}
 	return o.View.Key(k)
 }
 
 // Keys: the committed rows in [lo, hi) and the pending puts there, merged in key order (a pending put
-// in place of the committed row of its key; a pending delete hides it), reverse and limit kept.
+// in place of the committed row of its key), reverse and limit kept.
 func (o *overView) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) {
 	in := func(k []byte) bool {
 		return bytes.Compare(k, lo) >= 0 && (hi == nil || bytes.Compare(k, hi) < 0)
 	}
-	// Enough committed rows: the hidden ones (deleted or replaced) may be among the first `limit`.
+	// Enough committed rows: the replaced ones may be among the first `limit`.
 	want := limit
 	if want > 0 {
-		want += len(o.gone) + len(o.keys)
+		want += len(o.keys)
 	}
 	rows, err := o.View.Keys(lo, hi, want, reverse)
 	if err != nil {
@@ -130,9 +121,6 @@ func (o *overView) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, err
 	}
 	merged := map[string][]byte{}
 	for _, r := range rows {
-		if _, ok := o.gone[string(r.Key)]; ok {
-			continue
-		}
 		merged[string(r.Key)] = r.Value
 	}
 	for _, kv := range o.keys {

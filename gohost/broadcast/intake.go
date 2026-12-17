@@ -77,8 +77,8 @@ func (s *Service) Take(ctx context.Context, st Status) error {
 	return nil
 }
 
-// offer: the proof to the chain (its `chain/proof/tx/<txid>`, when the root is our best chain's,
-// settles the row: queue.go); a path the chain refuses (ErrProof) or a transaction it does not hold
+// offer: the proof to the chain (stored; once its root is our header's at its height, the save that
+// makes it so settles the row: queue.go); a path the chain refuses (ErrProof) or a transaction it does not hold
 // (ErrUnknown) → logged, not kept.
 func (s *Service) offer(ctx context.Context, txid chainhash.Hash, path []byte, height uint64) error {
 	err := s.h.Chain().OfferProof(ctx, txid, path)

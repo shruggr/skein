@@ -191,7 +191,7 @@ func (r *reports) numbers() []uint64 {
 }
 
 func runSaves(t *testing.T, eng Engine) {
-	t.Run("saves: one number per save, one entry per fact put in put order; the chain's facts too, its owed notes not", func(t *testing.T) {
+	t.Run("saves: one number per save, one entry per fact put in put order; the chain's facts too, its keys that are no fact not", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		wantLow(t, e, 1)
@@ -203,11 +203,11 @@ func runSaves(t *testing.T, eng Engine) {
 		must(t, w.PutKey([]byte(fk("x/b", "1")), link(fk("x/b", "1"))))
 		must(t, w.PutKey([]byte("tno fact"), []byte("x")))
 		must(t, w.PutKey([]byte(fk("x/a", "s1")), link(fk("x/a", "s1"))))
-		puts := append(chainPuts(fk("chain/t", "1")), kv("ofollow/1", "owed"))
-		must(t, w.Chain(store.ChainPart{Puts: append(puts, chainPuts(fk("chain/p", "1"))...), Dels: [][]byte{[]byte("ofollow/0")}}))
+		puts := append(chainPuts(fk("chain/t", "1")), kv("onote/1", "n"))
+		must(t, w.Chain(store.ChainPart{Puts: append(puts, chainPuts(fk("chain/p", "1"))...)}))
 		must(t, w.Commit())
-		must(t, e.ChainCommit(store.ChainPart{Puts: append([]store.KV{kv("ofollow/2", "owed")}, chainPuts(fk("chain/u", "\x00\x01"))...)}))
-		must(t, e.ChainCommit(store.ChainPart{Puts: []store.KV{kv("ofollow/3", "owed")}, Dels: [][]byte{[]byte("ofollow/1")}})) // no fact: no save
+		must(t, e.ChainCommit(store.ChainPart{Puts: append([]store.KV{kv("onote/2", "n")}, chainPuts(fk("chain/u", "\x00\x01"))...)}))
+		must(t, e.ChainCommit(store.ChainPart{Puts: []store.KV{kv("onote/3", "n")}})) // no fact: no save
 		want := []string{
 			`1 x a x/b "1"`,
 			`1 x a x/a "s1"`,
