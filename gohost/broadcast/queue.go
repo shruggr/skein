@@ -101,6 +101,17 @@ func (s *Service) take(w *tell.Work) error {
 			continue
 		}
 		if f.Chain {
+			id, err := chainhash.NewHashFromHex(t)
+			if err != nil {
+				return err
+			}
+			proven, err := s.h.Chain().Proven(s.ctx, *id)
+			if err != nil {
+				return err
+			}
+			if !proven {
+				continue
+			}
 			s.mu.Lock()
 			if err := w.List().Delete([]byte(t)); err != nil {
 				s.mu.Unlock()
@@ -148,7 +159,7 @@ func (s *Service) unproven(txid string) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		proven, err := s.h.Chain().Proven(*id)
+		proven, err := s.h.Chain().Proven(s.ctx, *id)
 		if err != nil || proven {
 			return err
 		}

@@ -142,7 +142,7 @@ func (s *Service) settled(txid string) (Taken, bool, error) {
 	if err != nil {
 		return Taken{}, false, err
 	}
-	proven, err := s.h.Chain().Proven(*id)
+	proven, err := s.h.Chain().Proven(s.ctx, *id)
 	if err != nil || proven {
 		return Taken{Taken: true}, err == nil, err
 	}

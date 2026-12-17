@@ -488,7 +488,7 @@ func (e *env) broadcasts() []chainhash.Hash {
 		if err != nil {
 			e.t.Fatal(err)
 		}
-		if proven, err := e.s.Proven(*h); err != nil || proven {
+		if proven, err := e.s.Proven(e.ctx, *h); err != nil || proven {
 			continue // the broadcaster takes no transaction the chain holds proven (a BEEF's proven parent)
 		}
 		out = append(out, *h)
@@ -529,7 +529,7 @@ func (e *env) funded(n int) *transaction.Transaction {
 // proven: whether tx is proven on our best chain (chain/proof/tx/<txid> names a BUMP record).
 func (e *env) proven(tx *transaction.Transaction) bool {
 	e.t.Helper()
-	ok, err := e.s.Proven(*tx.TxID())
+	ok, err := e.s.Proven(e.ctx, *tx.TxID())
 	if err != nil {
 		e.t.Fatal(err)
 	}

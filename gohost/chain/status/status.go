@@ -360,16 +360,22 @@ func (s *Service) first(fa store.Fact) (bool, error) {
 	return f.Tick == tick && f.I == i, nil
 }
 
-// catchUp: the messages an instance that began following txid is owed now: the proof the chain holds,
-// the `chain` instance's rejection, each spender the chain holds.
+// catchUp: the messages an instance that began following txid is owed now: its proof when the chain
+// holds it proven, the `chain` instance's rejection, each output's spender proven.
 func (s *Service) catchUp(txid chainhash.Hash) ([]job, error) {
 	var js []job
 	p, err := s.c.Chain.Latest(chain.ProofTxName(txid))
 	if err != nil {
 		return nil, err
 	}
-	if p != nil && !chain.IsZero(p.CID) {
-		js = append(js, job{kind: kProof, txid: txid, ver: p.Version})
+	if p != nil {
+		proven, err := s.c.Chain.Proven(s.ctx, txid)
+		if err != nil {
+			return nil, err
+		}
+		if proven {
+			js = append(js, job{kind: kProof, txid: txid, ver: p.Version})
+		}
 	}
 	r, err := s.rejection(txid)
 	if err != nil {
@@ -384,7 +390,14 @@ func (s *Service) catchUp(txid chainhash.Hash) ([]job, error) {
 	}
 	for _, f := range sp {
 		_, vout, ok := outpointOf(strings.TrimPrefix(f.Name, chain.SpendPrefix))
-		if ok && !chain.IsZero(f.CID) {
+		if !ok {
+			continue
+		}
+		b, err := s.c.Chain.SpendBeef(s.ctx, txid, vout)
+		if err != nil {
+			return nil, err
+		}
+		if b != nil {
 			js = append(js, job{kind: kSpend, txid: txid, vout: vout, ver: f.Version})
 		}
 	}

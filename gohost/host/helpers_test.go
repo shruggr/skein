@@ -159,7 +159,7 @@ func (r *recorder) take(h *Host, f store.Fact) error {
 	}
 	var walk func(id chainhash.Hash) error
 	walk = func(id chainhash.Hash) error {
-		proven, err := h.Chain().Proven(id)
+		proven, err := h.Chain().Proven(context.Background(), id)
 		if err != nil || proven {
 			return err
 		}

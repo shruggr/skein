@@ -467,11 +467,11 @@ func (s *Service) OfferProof(ctx context.Context, txid chainhash.Hash, path []by
 	return nil
 }
 
-// Proven: whether a transaction is proven on our best chain (its chain/proof/tx/<txid> names a BUMP
-// record, not the zero hash).
-func (s *Service) Proven(txid chainhash.Hash) (bool, error) {
-	r, err := s.Latest(ProofTxName(txid))
-	return r != nil && !IsZero(r.CID), err
+// Proven: whether a transaction is proven on our best chain: a proof of it the chain holds has the
+// root of our header at that proof's height (the module's comparison, `bump`).
+func (s *Service) Proven(ctx context.Context, txid chainhash.Hash) (bool, error) {
+	b, err := s.Bump(ctx, txid)
+	return b != nil, err
 }
 
 // Bump: the BUMP (BRC-74 bytes) proving a transaction on our best chain (the module's `bump`; nil:
