@@ -223,16 +223,16 @@ func dagCID(t testing.TB, b []byte) cid.Cid {
 	return c
 }
 
-// installOf: root's install of the kernel mod on h (plan 2.5), as two signed requests: `/kernel/objects`
-// with the code block, its program record and its app record (the instance's own `kernel` records
-// with the code changed; the app record names no tree), then `/kernel/head {name: "kernel/app", tree:
-// <the app record>}`. The records are read on a view of h through p.
-func installOf(t testing.TB, p *Pool, h string, root *ec.PrivateKey, mod []byte) (objects, head arrival) {
+// installOf: root's install of mod as the app name's one program (named as the app: the kernel's, plan
+// 2.5; the app `updated`'s) on h, as two signed requests: `/kernel/objects` with the code block, its
+// program record and its app record (the instance's own records of the app with the code changed; the
+// app record names no tree), then `/kernel/head {name: "<name>/app", tree: <the app record>}`. The records are read on a view of h through p.
+func installOf(t testing.TB, p *Pool, h string, root *ec.PrivateKey, name string, mod []byte) (objects, head arrival) {
 	t.Helper()
 	var prog, app map[string]any
 	onView(t, p, h, func(v store.View) {
-		app = readMap(t, v, latestOn(t, v, "kernel/head/kernel/app").Record)
-		prog = readMap(t, v, programOf(t, v, "kernel", "kernel"))
+		app = readMap(t, v, latestOn(t, v, "kernel/head/"+name+"/app").Record)
+		prog = readMap(t, v, programOf(t, v, name, name))
 	})
 	code := map[string]any{}
 	for k, x := range asMap(t, prog["code"]) {
@@ -242,7 +242,7 @@ func installOf(t testing.TB, p *Pool, h string, root *ec.PrivateKey, mod []byte)
 	prog["code"] = code
 	pb := dagcbor.MustEncode(prog)
 	pc := dagCID(t, pb)
-	app["programs"] = map[string]any{"kernel": pc}
+	app["programs"] = map[string]any{name: pc}
 	delete(app, "tree")
 	ab := dagcbor.MustEncode(app)
 	ac := dagCID(t, ab)
@@ -251,7 +251,7 @@ func installOf(t testing.TB, p *Pool, h string, root *ec.PrivateKey, mod []byte)
 		map[string]any{"cid": pc, "bytes": pb},
 		map[string]any{"cid": ac, "bytes": ab},
 	}})
-	return signedReq(t, root, "/kernel/objects", body), signedReq(t, root, "/kernel/head", dagcbor.MustEncode(map[string]any{"name": "kernel/app", "tree": ac}))
+	return signedReq(t, root, "/kernel/objects", body), signedReq(t, root, "/kernel/head", dagcbor.MustEncode(map[string]any{"name": name + "/app", "tree": ac}))
 }
 
 // landOn: x entered on h through p (its view pass and job), then its thread's one due call (its
@@ -401,7 +401,7 @@ func TestKernelChangedUnderACall(t *testing.T) {
 			root := claimedKC(t, p1, "a")
 			k1, k2 := kernelK(), kernelK2()
 			kernelCodeIs(t, p1, "a", k1)
-			objects, head := installOf(t, p1, "a", root, k2)
+			objects, head := installOf(t, p1, "a", root, "kernel", k2)
 			x := request("/c", []byte("under the install"))
 			m := tr.mark()
 			var hookFrom, hookTo int
@@ -469,7 +469,7 @@ func TestKernelInstallNotRefusedByItself(t *testing.T) {
 			p, _ := newPool(t, e, s, Config{})
 			root := claimedKC(t, p, "a")
 			k1, k2 := kernelK(), kernelK2()
-			objects, head := installOf(t, p, "a", root, k2)
+			objects, head := installOf(t, p, "a", root, "kernel", k2)
 			before := p.Stats().Reruns
 			oc, _ := landOn(t, p, "a", objects)
 			hc, err := enter(t, p, "a", head)
@@ -509,7 +509,7 @@ func TestKernelTheHostCannotRun(t *testing.T) {
 			root := claimedKC(t, p, "a")
 			makeInstanceWith(t, p, "b", kcRows)
 			bad := enginetest.EmptyModule()
-			objects, head := installOf(t, p, "a", root, bad)
+			objects, head := installOf(t, p, "a", root, "kernel", bad)
 			m := tr.mark()
 			landOn(t, p, "a", objects)
 			landOn(t, p, "a", head)
@@ -591,7 +591,7 @@ func TestKernelUpdateThreadInFlight(t *testing.T) {
 			root := claimedKC(t, p1, "a")
 			claimedKC(t, p1, "b")
 			k1, k2 := kernelK(), kernelK2()
-			objects, head := installOf(t, p1, "a", root, k2)
+			objects, head := installOf(t, p1, "a", root, "kernel", k2)
 			body := []byte("in flight")
 
 			m := tr.mark()

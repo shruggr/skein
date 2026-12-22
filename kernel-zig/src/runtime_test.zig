@@ -6729,7 +6729,7 @@ test "a delivery's door from two writers sharing no queue: the signer's role rev
     try testing.expect((try takenOf(a, w.store(), "peer", "next/msg", "/heard2")) == null);
 }
 
-test "subscriptions (K-4): what is gone is refused — an arrival naming service, place or blocks; a subscription's arrival that is not {from: \"sub\", name: kernel/srv/sub/<source>/<fact>, body: {route, version, record}}, a body of a route alone among them (no source is woken to be read: the chain area's old arrival); an event row; FORMAT 39 written" {
+test "subscriptions (K-4): what is gone is refused — an arrival naming service, place or blocks; a subscription's arrival that is not {from: \"sub\", name: kernel/srv/sub/<source>/<fact>, body: {route, version, record}}, a body of a route alone among them (no source is woken to be read: the chain area's old arrival); an event row; FORMAT 40 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -6767,13 +6767,13 @@ test "subscriptions (K-4): what is gone is refused — an arrival naming service
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/next/x") }, .{ "role", S("user") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
     const f = (try w.mem.keys.get(a, "mformat")).?;
-    try testing.expectEqual(@as(i128, 39), (try cbor.decode(a, f)).int);
-    // A store of an older format — 38 (before the chain facts: the follow fact a typed BEEF, chain
+    try testing.expectEqual(@as(i128, 40), (try cbor.decode(a, f)).int);
+    // A store of an older format — 39 (before an opening named its program), 38 (before the chain facts: the follow fact a typed BEEF, chain
     // facts read by source, event rows), 37 (before the doors: the host gathered the auth headers, the
     // fixed strip, door.received), 36 (before the chain app: kernel.beef, the status arrival), 32 (before the session facts: the host kept BRC-103 sessions), 26 (before runtime stage B: kernel facts holding hashes), 25
     // (before the step model: threads of `args`, `awaits`, `result`), 22 (before the chain module:
     // the BEEF a raw block, no door.relied) — is refused, nothing read of it (no migration).
-    for ([_]i64{ 38, 37, 36, 32, 26, 25, 22 }) |older| {
+    for ([_]i64{ 39, 38, 37, 36, 32, 26, 25, 22 }) |older| {
         w.mem.keys.begin();
         try w.mem.keys.put("mformat", try cbor.encode(a, cbor.int(older)));
         try w.mem.keys.commit();
@@ -10786,7 +10786,7 @@ fn requestThreadRows(a: std.mem.Allocator, s: Store, t: []const u8) ![]storem.Ev
     return s.events(a, .{ .name = try logm.threadFactName(a, t) });
 }
 
-test "a step's request: its own thread — the opening {kind, program, class, arrival: {request: <the stored record's hash>}, cause: {thread, step?, place}}; the caller launched it and stated its marker; its first step kernel.commit admits it (no principal, the row's checks, `passed`), its handler runs next and is the caller's outcome; the thread's rows the marker then the admitting step; the walk reaches the request by the row after the marker" {
+test "a step's request: its own thread — the opening {kind, program, programName, class, arrival: {request: <the stored record's hash>}, cause: {thread, step?, place}}; the caller launched it and stated its marker; its first step kernel.commit admits it (no principal, the row's checks, `passed`), its handler runs next and is the caller's outcome; the thread's rows the marker then the admitting step; the walk reaches the request by the row after the marker" {
     const w = try askWorld();
     defer w.deinit();
     const a = w.a();
@@ -10805,6 +10805,7 @@ test "a step's request: its own thread — the opening {kind, program, class, ar
     try testing.expectEqual(@as(usize, 1), o.get("arrival").?.map.len);
     try testing.expectEqualStrings("handle", Value.str(o.get("class")).?);
     try testing.expect(Value.cidOf(o.get("program")) != null);
+    try testing.expectEqualStrings("next.main", Value.str(o.get("programName")).?);
     const cause = o.get("cause").?;
     try testing.expectEqualSlices(u8, c.thread.?, Value.cidOf(cause.get("thread")).?);
     try testing.expectEqual(@as(i128, 0), Value.intOf(cause.get("place")).?);
@@ -11089,4 +11090,179 @@ test "a step's request whose stored form the row's type faults on while a block 
         std.debug.print("body: {s}\n", .{ans.body});
         return e;
     };
+}
+
+// ---------------------------------------------------------------- an app updated under its threads
+//
+// A thread's opening holds the program's hash as it was when the thread opened (`program`: part of
+// the thread's identity) and its name (`programName`, "<app>.<program>"); each step runs the program
+// the app's record lists under that name at that step. The fixture app `updated` (test/call/updated)
+// in its versions: a thread the old one left goes on in the one installed now.
+
+const UPDATED = "test/call/updated/";
+
+fn updatedWorld() !*World {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rs = std.array_list.Managed(Value).init(a);
+    try rs.appendSlice(try startRows(a));
+    const pass = try strs(a, &.{"updated.pass"});
+    for ([_][]const u8{ "rest", "open", "listen", "version" }) |n|
+        try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S(try std.fmt.allocPrint(a, "/updated/{s}", .{n})) }, .{ "role", S("anyone") }, .{ "checks", pass }, .{ "handler", S(try std.fmt.allocPrint(a, "updated.{s}", .{n})) } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/awaitthread") }, .{ "role", S("user") }, .{ "handler", S("next.main.awaitthread") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/head") }, .{ "role", S("root") }, .{ "handler", S("kernel.head") } }));
+    return World.initExtra(testing.allocator, rs.items, true, &.{}, null, .{ .wasms = &.{.{ .name = "updated", .bytes = try updatedModule(a, "old/bin/updated") }} });
+}
+
+fn updatedModule(a: std.mem.Allocator, name: []const u8) ![]const u8 {
+    return std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fmt.allocPrint(a, UPDATED ++ "{s}.wasm", .{name}), a, .limited(1 << 22));
+}
+
+/// The app `updated` moved to the module `name` by root's `head` (its blocks stored as the host's
+/// `objects` stores them), its program listed as `role`; the new program record's CID.
+fn update(w: *World, name: []const u8, role: []const u8) ![]const u8 {
+    const a = w.a();
+    const bytes = try updatedModule(a, name);
+    const mc = try cidm.ofRaw(a, bytes);
+    try Mem.put(@ptrCast(&w.mem), mc, bytes);
+    const app = (try w.store().get(a, (try w.head("updated/app")).?)).?;
+    const old = (try w.store().get(a, Value.cidOf(app.get("programs").?.map[0].value).?)).?;
+    var code = cbor.MapBuilder.init(a);
+    try code.put("wasm", cbor.cidv(mc));
+    var pr = cbor.MapBuilder.init(a);
+    for (old.map) |e| try pr.put(e.key, if (std.mem.eql(u8, e.key, "code")) code.value() else e.value);
+    const pb = try cbor.block(a, pr.value());
+    try Mem.put(@ptrCast(&w.mem), pb.cid, pb.bytes);
+    var ps = cbor.MapBuilder.init(a);
+    try ps.put(role, cbor.cidv(pb.cid));
+    var ar = cbor.MapBuilder.init(a);
+    for (app.map) |e| try ar.put(e.key, if (std.mem.eql(u8, e.key, "programs")) ps.value() else e.value);
+    const ab = try cbor.block(a, ar.value());
+    try Mem.put(@ptrCast(&w.mem), ab.cid, ab.bytes);
+    _ = try setHead(w, "updated/app", ab.cid, try std.fmt.allocPrint(a, "update {s} {s}", .{ name, role }));
+    return pb.cid;
+}
+
+/// A thread of the class `rest` at rest: its request admitted, its first method run (it launched
+/// `gate`), nothing else due run; the two threads.
+fn atRest(w: *World) !struct { rest: []const u8, gate: []const u8 } {
+    const a = w.a();
+    const c = try w.enter(try w.arrival(try plain(a, "/updated/rest", "a note"), 0));
+    const t = (try w.writeOnly(c.ready)).committed.thread.?;
+    try testing.expectEqual(Due.stepped, try w.due(t, DUE_AT));
+    const last = try lastOf(w.store(), a, t);
+    try testing.expectEqualStrings("waiting", stateOf(last));
+    return .{ .rest = t, .gate = Value.cidOf(last.get("launched").?.array[0]).? };
+}
+
+/// updated/open stated, then the gate's step (its first: launched before the update, run after it)
+/// and the resting thread's next.
+fn wake(w: *World, t: anytype) !void {
+    const a = w.a();
+    try testing.expectEqualStrings("finished", (try w.arrive(try plain(a, "/updated/open", "now"))).state);
+    try testing.expectEqual(Due.stepped, try w.due(t.gate, DUE_AT));
+    try testing.expectEqual(Due.stepped, try w.due(t.rest, DUE_AT));
+}
+
+fn versionOf(a: std.mem.Allocator, w: *World, name: []const u8) !?[]const u8 {
+    const rows = try factsNamed(w, name);
+    if (rows.len == 0) return null;
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    return Value.str((try w.store().get(a, rows[0].record)).?.get("version")).?;
+}
+
+test "an app updated under a thread at rest: the opening holds the old program's hash and its name; the thread goes on in the program the app's record lists now, its fields read by the new version's class (a new field its default), and states a fact as its app" {
+    const w = try updatedWorld();
+    defer w.deinit();
+    const a = w.a();
+    const old = Value.cidOf((try w.store().get(a, (try w.head("updated/app")).?)).?.get("programs").?.get("updated")).?;
+    const t = try atRest(w);
+    const new = try update(w, "new/bin/updated", "updated");
+    try testing.expect(!std.mem.eql(u8, old, new));
+    for ([_][]const u8{ t.rest, t.gate }) |x| {
+        const o = (try w.store().get(a, x)).?;
+        try testing.expectEqualSlices(u8, old, Value.cidOf(o.get("program")).?);
+        try testing.expectEqualStrings("updated.updated", Value.str(o.get("programName")).?);
+    }
+    try wake(w, t);
+    const got = try w.answerOf(t.rest);
+    try testing.expectEqualStrings("finished", got.state);
+    try testing.expectEqualStrings("new", got.answer.?.body);
+    try testing.expectEqualStrings("new", (try versionOf(a, w, "updated/woken")).?);
+    const f = (try w.store().get(a, (try factsNamed(w, "updated/woken"))[0].record)).?;
+    try testing.expectEqualStrings("a note", Value.bytesOf(f.get("note")).?);
+    try testing.expectEqualStrings("default", Value.bytesOf(f.get("added")).?);
+}
+
+test "an app updated under a thread at rest to a version it cannot go on in: the program's name gone, the class gone, the method gone, a new field with no default — the step fails in an unresolvable handler's words or the SDK's, nothing lands, a waiter gets `failed`" {
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "new/bin/updated", "renamed", "updated.updated.rest: no such function" },
+        .{ "broken/noclass", "updated", "no class rest in this program" },
+        .{ "broken/nomethod", "updated", "the class has no method woken" },
+        .{ "broken/nodefault", "updated", "the thread's fields do not decode as the class's" },
+    }, 0..) |c, i| {
+        const w = try updatedWorld();
+        defer w.deinit();
+        const a = w.a();
+        const t = try atRest(w);
+        const waiter = try w.arrive(try signedBy(a, kk().stranger, "/awaitthread", t.rest, try std.fmt.allocPrint(a, "uw{d}", .{i})));
+        // The gate ends on the old version, then the update, then the resting thread's step.
+        try testing.expectEqualStrings("finished", (try w.arrive(try plain(a, "/updated/open", "now"))).state);
+        try testing.expectEqual(Due.stepped, try w.due(t.gate, DUE_AT));
+        _ = try update(w, c[0], c[1]);
+        try testing.expectEqual(Due.stepped, try w.due(t.rest, DUE_AT));
+        const last = try lastOf(w.store(), a, t.rest);
+        try testing.expectEqualStrings("errored", stateOf(last));
+        const message = Value.str((try endOf(w.store(), a, last, "failed")).get("message")).?;
+        if (std.mem.indexOf(u8, message, c[2]) == null) {
+            std.debug.print("{s}: {s}\n", .{ c[0], message });
+            return error.WrongFailure;
+        }
+        // Its one fact the kernel's: the waiter's marker.
+        try testing.expectEqual(@as(usize, 1), last.get("facts").?.array.len);
+        try testing.expectEqual(@as(?usize, 0), statedAt(last, try logm.threadFactName(a, waiter.thread.?)));
+        try testing.expect((try versionOf(a, w, "updated/woken")) == null);
+        try testing.expectEqual(Due.stepped, try w.due(waiter.thread.?, DUE_AT));
+        const got = try w.answerOf(waiter.thread.?);
+        try testing.expect((try bodyOf(a, got.answer)).get("errored") != null);
+    }
+}
+
+test "threads opened before an update and first run after it — a request's handler, a launched thread's and a subscription's firing — run the new program" {
+    const w = try updatedWorld();
+    defer w.deinit();
+    const a = w.a();
+    try testing.expectEqualStrings("finished", (try w.arrive(try plain(a, "/updated/listen", ""))).state);
+    const t = try atRest(w);
+    // A request admitted and an `open` run, its firing's thread marked: neither run on.
+    const v = (try w.writeOnly((try w.enter(try w.arrival(try plain(a, "/updated/version", "early"), 0))).ready)).committed.thread.?;
+    const o = (try w.writeOnly((try w.enter(try w.arrival(try plain(a, "/updated/open", "now"), 0))).ready)).committed.thread.?;
+    try testing.expectEqual(Due.stepped, try w.due(o, DUE_AT));
+    const fired = Value.cidOf((try lastOf(w.store(), a, o)).get("facts").?.array[1].get("id")).?;
+    _ = try update(w, "new/bin/updated", "updated");
+    for ([_][]const u8{ v, fired, t.gate, t.rest }) |x| try testing.expectEqual(Due.stepped, try w.due(x, DUE_AT));
+    try testing.expectEqualStrings("new", (try w.answerOf(v)).answer.?.body);
+    try testing.expectEqualStrings("new", (try versionOf(a, w, "updated/heard")).?);
+    try testing.expectEqualStrings("new", (try versionOf(a, w, "updated/woken")).?);
+}
+
+test "the same unsigned request before and after an update: before it one thread, its answer the recorded one; after it a new thread, run on the new program (the opening's `program` is another hash)" {
+    const w = try updatedWorld();
+    defer w.deinit();
+    const a = w.a();
+    const rec = try plain(a, "/updated/version", "same");
+    const first = try w.arrive(rec);
+    try testing.expectEqualStrings("old", first.answer.?.body);
+    const again = try w.check(rec);
+    try testing.expectEqualSlices(u8, first.thread.?, again.thread);
+    _ = try update(w, "new/bin/updated", "updated");
+    const after = try w.arrive(rec);
+    try testing.expect(!std.mem.eql(u8, first.thread.?, after.thread.?));
+    try testing.expectEqualStrings("new", after.answer.?.body);
+    const was = (try w.store().get(a, first.thread.?)).?;
+    const is = (try w.store().get(a, after.thread.?)).?;
+    try testing.expect(!std.mem.eql(u8, Value.cidOf(was.get("program")).?, Value.cidOf(is.get("program")).?));
+    try testing.expectEqualStrings(Value.str(was.get("programName")).?, Value.str(is.get("programName")).?);
+    try testing.expectEqualSlices(u8, after.thread.?, (try w.check(rec)).thread);
 }

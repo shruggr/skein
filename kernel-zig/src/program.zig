@@ -107,7 +107,7 @@
 //                                  path the route, no handle prefix; `body` the stored form on a
 //                                  row that names a type, else bytes) → the ID of the request's own
 //                                  thread, which the kernel opens when the step ends: its opening
-//                                  {kind: "thread", program?, class?, arrival: {request: <the
+//                                  {kind: "thread", program?, programName?, class?, arrival: {request: <the
 //                                  stored record's hash>}, cause: {thread, step?, place}} (the
 //                                  stored record {kind: "request", payload}, no signature part: no
 //                                  sender). No check runs in the step: the thread's first step

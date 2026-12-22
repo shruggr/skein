@@ -18,7 +18,7 @@
 //                                                                is one block; heads, grants, routes,
 //                                                                subscriptions are facts like any:
 //                                                                no other map)
-//   m meta      "format"                   → 39                  (this index's format, FORMAT)
+//   m meta      "format"                   → 40                  (this index's format, FORMAT)
 //
 // Every map is a function of the steps: two stores that settled the same steps hold the same keys.
 //
@@ -111,9 +111,11 @@ pub const Map = enum(u8) {
 /// kept; the admitting step's arrival is the stored request, `door.received` gone, and an unsigned
 /// request's thread is the hash of that stored record; `door.scheme` names the door that proved the
 /// principal; the default door's signature part {sender, protocol, keyID, counterparty, signature}
-/// and its once-only key replace the `signed` scheme's). A store in any other format is refused
+/// and its once-only key replace the `signed` scheme's); a thread's program by name (format 40: an
+/// opening that names a `program` holds its name too, `programName`, "<app>.<program>", and each step
+/// runs the program the app's record lists under it at that step). A store in any other format is refused
 /// (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
-pub const FORMAT: i64 = 39;
+pub const FORMAT: i64 = 40;
 
 /// Why a store in another format than FORMAT is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written in an older format: refused — this kernel reads only the format it writes and does not migrate an older one";

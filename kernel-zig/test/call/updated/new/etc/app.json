@@ -1,0 +1,18 @@
+{
+  "kind": "app",
+  "name": "updated",
+  "version": "0.2.0",
+  "programs": { "updated": "bin/updated.wasm" },
+  "requires": [],
+  "roles": {},
+  "calls": { "updated": ["new"] },
+  "routes": [
+    { "kind": "request", "path": "/updated/rest", "role": "anyone", "checks": ["updated.pass"], "handler": "updated.rest" },
+    { "kind": "request", "path": "/updated/open", "role": "anyone", "checks": ["updated.pass"], "handler": "updated.open" },
+    { "kind": "request", "path": "/updated/listen", "role": "anyone", "checks": ["updated.pass"], "handler": "updated.listen" },
+    { "kind": "request", "path": "/updated/version", "role": "anyone", "checks": ["updated.pass"], "handler": "updated.version" },
+    { "kind": "request", "path": "/updated/named", "role": "anyone", "checks": ["updated.pass"], "handler": "updated.named" },
+    { "kind": "read", "path": "/updated/added", "role": "anyone", "handler": "updated.added" }
+  ],
+  "description": "The version after the update (src/main.zig): the read row /updated/added is new, /updated/gone is gone; updated.whoami called under the name \"new\"."
+}

@@ -74,8 +74,11 @@ nothing**: no facts, no change to the fields. The step is recorded as failed, th
 the threads waiting on it see it as failed.
 
 Everything a thread waits for is a thread: a thread the app launched, a signing thread (key work), a
-transaction's submit. A thread at rest is only data: its fields, the method that continues, and what
-it waits for.
+transaction's submit. A thread at rest is only data: the name of its program (`<app>.<program>`), its
+fields, the method that continues, and what it waits for. Each step runs the program the app's record
+lists under that name at that step, so an app that is updated continues the threads its old version
+left, and takes their fields ([APPS.md](APPS.md), section 7). Which code a step ran is the app's
+record as it stood at that step.
 
 The first method of every class is `start`. A request's thread starts on the request; a launched
 thread starts on the value it was launched with; a thread started by a fact starts on that fact.
@@ -241,7 +244,10 @@ A thread's ID is the hash of what it is: what it runs, what caused it, and its p
 cause created. Nothing is added to make two IDs differ. A request's identity is the hash of the record
 stored: the one its door built, its body mapped by the row's type. So the same unsigned request (the
 same stored method, path, query, headers and body) to the same route is **one thread**, however often
-it arrives: it is handled once, and every copy gets that thread's answer. A signed request carries
+it arrives: it is handled once, and every copy gets that thread's answer. What it runs is the row's
+handler: its program's name, and its program's hash as it stood when the thread opened (kept as the
+thread's own record; no step looks it up). So once an update has changed that program, the same
+unsigned request is a new thread and runs again. A signed request carries
 its signature, so each signed request is its own thread; a signed request is admitted at most once.
 A step's request is caused by its step: its thread is the step's own (the step and its place among
 what the step started), so two alike are two threads, and neither is the thread of the same request

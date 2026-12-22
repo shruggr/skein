@@ -165,9 +165,13 @@ hex>/<role, hex>/<fn, hex>`, content `{on: true}` or `{on: false}`, stated only 
 subscription (an `on` already on, an `off` not on, states nothing); the subscriptions to a name are
 the names under `kernel/on/<fact name, hex>/` whose latest statement is `{on: true}`, firing in the
 order of those statements' versions. The opening record names what runs and what caused it, no
-copies, no tick (kernel-app stage 1): a request thread's `arrival: {request: <the content hash of the
-request record as received, bytes>}` — the same request to the same handler is one thread, found by
-its call before any check runs (`{commit: {thread}}` with no step; a copy whose write was refused
+copies, no tick (kernel-app stage 1). What runs is `program` (the program record's hash as the app's
+record listed it when the thread opened: part of the thread's identity, looked up by nothing),
+`programName` (`"<app>.<program>"`) and `class`; each step runs the program the app's record lists
+under `programName` at that step (scheduler.zig programOf), and a name it lists no more fails the step
+(`<app>.<program>.<class>: no such function`). What caused it is a request thread's `arrival:
+{request: <the content hash of the request record as received, bytes>}` — the same request to the
+same handler is one thread, found by its call before any check runs (`{commit: {thread}}` with no step; a copy whose write was refused
 because another copy's landed first answers the same on its rerun); the stored record (the checks'
 rewrite, when they rewrote it) is the admitting step's arrival, which every later step of the
 thread reads from that first step; a delivery's `{firing: {name, value: <link to the
@@ -414,5 +418,6 @@ text on every host.
 | `runtime_test.zig`, `index_test.zig`, `boot_rules_test.zig`, `fuel_test.zig`, `fuel_module_test.zig`, `wasm_fuel_test.zig` | the tests |
 
 The test programs are in `test/`: `test/call` (`next`, `probe`, `clock`, `sub`, `listen`, the
-fixture app `txstatus`; each `build-*.sh` rebuilds its committed wasm), `test/fuel`, `test/signer`,
+fixture app `txstatus`; each `build-*.sh` rebuilds its committed wasm; the fixture app `updated`, one
+app in two versions, rebuilt by `zig build bin` in its folder), `test/fuel`, `test/signer`,
 `test/boot`.
