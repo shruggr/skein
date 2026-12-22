@@ -42,8 +42,6 @@ Not built, or open:
 - A signed client (BRC-104, or a default-door signature part) whose request got `504 ERR_TIMEOUT` (a host started with
   `-answer-wait` set) or `503 ERR_STOPPING` has no way today to fetch that thread's answer. An unsigned
   client sends the identical request again.
-- No tool builds an app's records for installing it into a running instance; apps are installed from
-  an image when an instance is made.
 - Allowed today; open: an app may look up the kernel's facts (`kernel/…`) and other apps' facts of its
   instance, and `on` a `kernel/…` name.
 

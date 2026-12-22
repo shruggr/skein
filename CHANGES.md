@@ -42,6 +42,9 @@ A new design in place of the released line; it does not read the released stores
   program the app's record lists under that name now: a thread at rest across an update of its app
   goes on in the new version. A version without the thread's program, class or method, or with a
   field it cannot read, fails the step.
+- `skein update -new IMAGE [-old IMAGE] -out DIR` writes the requests that update a running instance to
+  an image (blocks, heads, rows, grants; with `-old`, removals) and prints the command that sends
+  each: root's wallet signs them.
 - The chain facts. The chain service has submit, the one and only call: a passing submit of a BEEF
   states `<app>/tx/<txid>` = the transaction's `bitcoin-tx` block for every raw transaction of the
   BEEF, from a check (by the admitting step) and from a step (by the step itself) alike, in the same

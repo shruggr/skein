@@ -591,6 +591,21 @@ A request thread may wait too: its client gets the answer when the thread is don
 the client until then by default; a host started with `-answer-wait` set answers `504 ERR_TIMEOUT` past
 it, and the thread goes on (HOST.md).
 
+**When the app is updated.** A thread holds its program's name, and each step runs the program the
+installed app lists under that name at that step. So a thread the old version left at rest goes on in
+the new one, with the fields the old one wrote. That is the new version's to take:
+
+- A field it adds needs a default (`added: []const u8 = ""`) or must be optional: a thread that has
+  none gets that. A field it drops is ignored. A field with no default, or of another type, fails the
+  step: `the thread's fields do not decode as the class's`.
+- Keep the names of its programs and classes, and of the methods threads wait on, while threads may
+  rest on them. A name that is gone fails the step (`no such function`, `no class … in this program`,
+  `the class has no method …`).
+- Facts the old version stated stay as they are; the new one reads them too.
+
+A failed step ends the thread as any failure does: nothing lands, and what waits on it gets `failed`.
+<!-- kernel-zig/src/scheduler.zig programOf; skein-sdk lib/fields.zig fromValue, lib/thread.zig Class.run -->
+
 ## 8. Calling other apps
 
 `c.call("<app>.<fn>", arg)` runs another app's function inside this step and answers its value. Any
@@ -808,9 +823,37 @@ Then run skein's host with the image and ask its host instance to make an instan
 [README](../README.md#quick-start) walks through it: `skein run -image names=./image …`, then a signed
 `POST /host/create {"handle": "demo", "image": "names"}`, then `curl …/@demo/names/claim`.
 
-An app is installed when an instance is made. Root's kernel operations (`/kernel/objects`,
-`/kernel/head`, `/kernel/route`, `/kernel/grant`) are the pieces an install is made of, but no tool
-builds an app's records for a live install today.
+**Updating an instance.** An update is no different from an install: the blocks are put in, then root
+states the heads, the rows and the grants by path, at the kernel's own rows (`/kernel/objects`,
+`/kernel/head`, `/kernel/route`, `/kernel/grant`). `skein update` writes those requests from the
+image to update to:
+
+```
+skein update -new ./image [-old ./image-before] -out ./requests
+```
+
+It plans the image as a creation does, so an image the kernel would refuse is refused here, in the
+same words. It writes each request's body to a numbered file and prints the command that sends it:
+
+```
+1sat authfetch POST <origin>/kernel/objects --body-file requests/01-objects.cbor
+```
+
+Run them in order with root's wallet, `<origin>` the instance's address. The command itself holds no
+key and contacts nothing. Everything the image has is sent; what the instance has already changes
+nothing, so a list broken off is finished by sending it again. An app the instance did not have is
+installed the same way.
+
+- `-old` is the image the instance runs now. It is only for removals: the rows and grants it has and
+  the new one does not. Without it nothing is removed.
+- Each request is a step of its own. An app's programs and files change together, with its head; its
+  rows follow in the next requests.
+- The image's `defaults` are not sent: nothing changes an instance's defaults after it is made. The
+  command says so when they differ.
+- With `-old`, an app the new image no longer has loses its rows and grants; its head stays.
+- The kernel the host ships is not sent. An image that carries its own `etc/kernel.wasm` installs it.
+  Use the `skein` the instance's host runs.
+<!-- gohost/update/update.go; gohost/cmd/skein/main.go updateTo -->
 
 ## 15. Testing
 
@@ -820,6 +863,8 @@ builds an app's records for a live install today.
 - **A fake context.** A function written over `anytype` context (`holder` above) can be handed a test
   struct with `a` and `facts`. The signer app tests its `serve` against a mock `Ctx` this way, and
   keeps its verdict in a pure `decide` (skein-signer `src/main.zig`).
+- **Across an update.** Leave a thread at rest on the version before, update to the new one (§14), and
+  let it go on (§7).
 - **End to end.** Build `bin/`, run skein on a scratch home with your image (README, quick start), and
   send real requests. Inside skein's repository, the Go tests boot real app folders the same way
   (`gohost/testsupport/apptest`, `gohost/testsupport/imagetest`, and the tests that set
