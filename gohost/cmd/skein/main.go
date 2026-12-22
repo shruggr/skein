@@ -2,6 +2,7 @@
 //
 //	skein run [-home DIR] [-listen ADDR] [-network N] [-headers URL] [flags]
 //	                                                                  serve (-headers follows a chaintracks service)
+//	skein update -new IMAGE [-old IMAGE] -out DIR                      the requests that update an instance to an image
 //	skein version                                                     what this binary is
 //
 // The run flags are gohost/hostflags (shared with every product binary). SKEIN_HOME names the home
@@ -10,6 +11,11 @@
 // and removed by signed requests to the host instance (design section 8: POST /@host/host/create
 // {handle, image}, …, with a wallet: `1sat authfetch`), which a new home's first start boots; its
 // first claimant is its root.
+//
+// update (gohost/update) writes the bodies of the requests that update a running instance to the image
+// folder IMAGE, and prints the command that sends each one: root's wallet signs them. It opens no home
+// and no key and contacts nothing. -old, the image the instance runs now, adds the removals of what
+// that image had and the new one does not.
 package main
 
 import (
@@ -29,6 +35,7 @@ import (
 	"github.com/shruggr/skein/gohost/host"
 	"github.com/shruggr/skein/gohost/hostflags"
 	"github.com/shruggr/skein/gohost/kernelwasm"
+	"github.com/shruggr/skein/gohost/update"
 )
 
 // stopGrace: how long a stop lets requests in flight finish before their connections are closed.
@@ -36,6 +43,8 @@ const stopGrace = 10 * time.Second
 
 const usage = `usage:
   skein run [-home DIR] [flags]           serve this home (skein run -h for the flags)
+  skein update -new IMAGE [-old IMAGE] -out DIR
+                                          write the requests that update an instance to an image
   skein version                           print what this binary is
 `
 
@@ -49,6 +58,8 @@ func cli(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "run":
 		return run(args[1:], stderr)
+	case "update":
+		return updateTo(args[1:], stdout, stderr)
 	case "version":
 		return version(stdout)
 	case "-h", "-help", "--help", "help":
@@ -164,6 +175,30 @@ func run(args []string, stderr io.Writer) int {
 	}
 	if code := stopHost(h, log); code != 0 {
 		return code
+	}
+	return 0
+}
+
+func updateTo(args []string, stdout, stderr io.Writer) int {
+	fl := flag.NewFlagSet("update", flag.ContinueOnError)
+	fl.SetOutput(stderr)
+	is := fl.String("new", "", "the image folder to update the instance to")
+	was := fl.String("old", "", "the image folder the instance runs now: the rows and grants it has and -new does not are removed")
+	out := fl.String("out", "", "the folder the request bodies are written to")
+	if err := fl.Parse(args); err != nil {
+		return 2
+	}
+	if fl.NArg() > 0 || *is == "" || *out == "" {
+		fmt.Fprint(stderr, "skein update: want -new IMAGE [-old IMAGE] -out DIR\n")
+		return 2
+	}
+	u, err := update.Of(context.Background(), *is, *was)
+	if err == nil {
+		err = u.Write(*out, stdout)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "skein update: %v\n", err)
+		return 1
 	}
 	return 0
 }

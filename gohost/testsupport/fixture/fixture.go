@@ -35,6 +35,12 @@ func Txstatus() string { return filepath.Join(Root(), "kernel-zig", "test", "cal
 // an image installs the chain app (Chain) before it.
 func Inside() string { return filepath.Join(Root(), "kernel-zig", "test", "call", "inside") }
 
+// Updated: the fixture app updated's folder in one of its two versions, "old" or "new"
+// (kernel-zig/test/call/updated): an app updated in a running instance.
+func Updated(version string) string {
+	return filepath.Join(Root(), "kernel-zig", "test", "call", "updated", version)
+}
+
 // ChainEnv: the variable naming a skein-chain folder (etc/app.json, bin/*.wasm).
 const ChainEnv = "SKEIN_CHAIN_DIR"
 
