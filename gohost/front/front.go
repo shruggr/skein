@@ -28,6 +28,11 @@
 // browser's preflight (OPTIONS with Access-Control-Request-Method) is answered 204 here, before
 // anything else; any other OPTIONS goes to the kernel as any request does.
 //
+// No request ends with nothing written (net/http would send an empty 200 for it): each path answers its
+// outcome, also when the client seems gone — net/http ends the request's context when the client only
+// closes its sending half, and a write to a client truly gone fails harmlessly. unanswered is the last
+// guard. The front takes over (hijacks) no connection; the live socket is a product's own route.
+//
 // The log: every HTTP request ServeHTTP serves is one `request` line at Info when it ends (logged):
 // never its query, a header, a body or its sender.
 package front
@@ -177,6 +182,17 @@ func (f *Front) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	}
 	defer f.recovered(w, path)
 	f.serve(w, r)
+	f.unanswered(w, path)
+}
+
+// unanswered: the last guard, after a request's flow returned: with nothing written, a host fault,
+// logged and answered 500 (net/http would send an empty 200, a recorder reads as 200).
+func (f *Front) unanswered(w *tracked, path string) {
+	if w.status != 0 {
+		return
+	}
+	f.log.Error("front: a request ended with nothing written", "path", path)
+	writeError(w, http.StatusInternalServerError, "ERR_HOST", "the host ended this request without an answer")
 }
 
 // logged: the request's one log line. Only these fields: the path without its query, and nothing of
@@ -235,11 +251,8 @@ func (f *Front) serve(w *tracked, r *http.Request) {
 	}
 	body, err := bodyOf(w, r, f.o.MaxBody)
 	if err != nil {
-		var he *hostError
-		if errors.As(err, &he) {
-			writeHostError(w, he)
-		}
-		return // a read error: the client is gone
+		writeHostError(w, err.(*hostError))
+		return
 	}
 	rec := Record{Method: r.Method, Path: path, Query: query, Headers: headers, Body: body}
 
@@ -275,7 +288,7 @@ func writeNoInstance(w http.ResponseWriter, h string) {
 // ERR_HOST when nothing was written).
 //
 // handle, base: f.InstanceOf over the caller's host name and rec.Path. ctx: the caller's; done means
-// its client is gone, and then nothing is written.
+// its client is gone, answered 500 ERR_HOST when that ended the request before its answer.
 //
 // What the caller has done before calling, by the door of the row its path meets:
 //   - none (rec.Signature nil): nothing more; the row's door proves no sender and its role decides.
@@ -304,10 +317,11 @@ func (f *Front) ServeRecord(ctx context.Context, rw http.ResponseWriter, handle 
 	ctx2, cancel := context.WithTimeout(ctx, f.o.RequestTimeout)
 	defer cancel()
 	f.answer(ctx2, ctx, w, handle, base, rec.value(), false)
+	f.unanswered(w, rec.Path)
 }
 
 // answer: the flow from a record on, for both carriers. ctx: the request's up to the commit
-// (RequestTimeout); client: the carrier's own (done = the client is gone: nothing is written). The
+// (RequestTimeout); client: the carrier's own (done = the client is gone: the wait ends). The
 // arrival's view pass and, when it built a step, its one job (pool.Pool.Enter): the kernel's answer
 // written as it is; a thread (written now, or there already: the same request is one thread) followed
 // for its answer (await: AnswerWait's and the client's, not ctx's).
@@ -322,7 +336,7 @@ func (f *Front) answer(ctx, client context.Context, w http.ResponseWriter, h str
 			writeError(w, http.StatusInternalServerError, "ERR_HOST", "the host made an arrival the kernel refuses: "+r.Text)
 			return
 		}
-		f.failed(w, client, h, "the request", err)
+		f.failed(w, h, "the request", err)
 		return
 	}
 	if e.Response != nil {
@@ -333,11 +347,10 @@ func (f *Front) answer(ctx, client context.Context, w http.ResponseWriter, h str
 }
 
 // failed: a pool or service error, mapped to what the client is told.
-func (f *Front) failed(w http.ResponseWriter, client context.Context, h, what string, err error) {
-	if client.Err() != nil {
-		return // the client is gone; nobody to answer
-	}
+func (f *Front) failed(w http.ResponseWriter, h, what string, err error) {
 	switch {
+	case errors.Is(err, context.Canceled): // the client left, or closed its sending half: no fault of the host's
+		writeError(w, http.StatusInternalServerError, "ERR_HOST", what+" was cut short: the client's side of it ended")
 	case errors.Is(err, context.DeadlineExceeded):
 		writeError(w, http.StatusServiceUnavailable, "ERR_BUSY", "the host was too busy for this request; nothing was recorded")
 	case errors.Is(err, pool.ErrNotAppended):

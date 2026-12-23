@@ -128,8 +128,12 @@ row names the door that reads it (MODEL.md, "Doors"):
 
 The kernel's refusals, the SDK's standard error a check answers, and the host's own errors are JSON
 `{"status":"error","code","description"}`; a check may answer any response of its own. The
-host's codes: `ERR_NO_INSTANCE` 404, `ERR_BAD_REQUEST` 400, `ERR_TOO_LARGE` 413, `ERR_BUSY` 503,
+host's codes: `ERR_NO_INSTANCE` 404, `ERR_BAD_REQUEST` 400, `ERR_TOO_LARGE` 413,
+`ERR_BODY_TIMEOUT` 408 (the body did not arrive within `-request-timeout`), `ERR_BUSY` 503,
 `ERR_STOPPING` 503, `ERR_TIMEOUT` 504 (a set `-answer-wait` run out), `ERR_HOST` 500.
+A body cut short or framed wrong is `400 ERR_BAD_REQUEST`. The host never ends a request with nothing
+written: one whose client's side ended before its answer is `500 ERR_HOST` (a client that closed only
+its sending half reads it), and so is one the host would have left unanswered, which it also logs.
 <!-- gohost/front/front.go; record.go; signed.go rendered; reply.go writeAnswer -->
 
 A request that starts a thread waits for the thread's answer. `-request-timeout` covers the request
@@ -146,7 +150,7 @@ Every answer carries `Access-Control-Allow-*: *` headers; a browser's preflight 
 Each HTTP request the host's front serves is one `msg=request` line in the host's log, at `info`,
 written when the request ends (one waiting for its thread's answer has none yet): `method`, `host`,
 `path` (as sent, without the query), `handle` (the instance it named; empty when it named none, and
-for a preflight), `status` (`0`: nothing was written, e.g. the client left), `bytes` (of the answer's
+for a preflight), `status` (`500` when the client left before its answer), `bytes` (of the answer's
 body) and `duration`. The query, the headers, the bodies and the sender are never in it. Routes a
 product serves beside the front, the live socket among them, are not logged by it.
 <!-- gohost/front/front.go logged -->

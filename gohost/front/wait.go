@@ -111,7 +111,8 @@ func (f *Front) Stopping() { f.ws.end() }
 // AnswerWait's alone and the client's (RequestTimeout covered the request up to the commit): with
 // AnswerWait 0 it lasts till the thread ends; a set AnswerWait run out is 504 ERR_TIMEOUT; the host
 // stopping is 503 ERR_STOPPING; both plain (the request was recorded; its thread goes on). The
-// client gone (client done): nothing written. Whatever the wait took, the answer's write is given
+// client gone (client done): 500 ERR_HOST, saying the same (a client that closed only its sending half
+// reads it). Whatever the wait took, the answer's write is given
 // WriteMargin from when it is written (the connection's write deadline set anew: the server's
 // WriteTimeout counted from the request's start; net/http itself lifts the read deadline once the
 // body is read). A carrier with no deadline (not HTTP/1, a recorder): nothing to set.
@@ -140,6 +141,8 @@ func (f *Front) await(client context.Context, w http.ResponseWriter, h string, t
 			writing()
 			writeError(w, http.StatusServiceUnavailable, "ERR_STOPPING", "the host is stopping; the request was recorded and its thread goes on after a restart")
 		case <-client.Done():
+			writing()
+			writeError(w, http.StatusInternalServerError, "ERR_HOST", "the client's side of the request ended before its answer; the request was recorded and its thread goes on")
 		}
 		f.ws.remove(k, ch)
 		return
@@ -168,7 +171,7 @@ func (f *Front) answered(client context.Context, w http.ResponseWriter, h string
 	})
 	if err != nil {
 		writing()
-		f.failed(w, client, h, "the thread's answer", err)
+		f.failed(w, h, "the thread's answer", err)
 		return true
 	}
 	if ans != nil {

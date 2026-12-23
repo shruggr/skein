@@ -3,6 +3,7 @@ package front
 import (
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -126,7 +127,9 @@ func headersOf(h http.Header) (map[string]string, error) {
 	return out, nil
 }
 
-// bodyOf: the whole body, at most max bytes.
+// bodyOf: the whole body, at most max bytes; else a *hostError: too large, not here in time (the read
+// deadline of the server the front is on: host.Server's ReadTimeout), or not readable (cut short, or
+// framed wrong).
 func bodyOf(w http.ResponseWriter, r *http.Request, max int64) ([]byte, error) {
 	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, max))
 	if err != nil {
@@ -134,7 +137,11 @@ func bodyOf(w http.ResponseWriter, r *http.Request, max int64) ([]byte, error) {
 		if errors.As(err, &tooLarge) {
 			return nil, &hostError{http.StatusRequestEntityTooLarge, "ERR_TOO_LARGE", "the body is larger than this host takes"}
 		}
-		return nil, err
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return nil, &hostError{http.StatusRequestTimeout, "ERR_BODY_TIMEOUT", "the body did not arrive in time; nothing was recorded"}
+		}
+		return nil, &hostError{http.StatusBadRequest, "ERR_BAD_REQUEST", "the body could not be read whole; nothing was recorded"}
 	}
 	return b, nil
 }

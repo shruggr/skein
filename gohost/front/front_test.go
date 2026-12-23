@@ -320,7 +320,7 @@ func TestHostHandle(t *testing.T) {
 func TestFailedNotAppended(t *testing.T) {
 	f := New(Options{Log: slog.New(slog.NewTextHandler(new(bytes.Buffer), nil))})
 	w := httptest.NewRecorder()
-	f.failed(w, t.Context(), "a", "the commit", pool.ErrNotAppended)
+	f.failed(w, "a", "the commit", pool.ErrNotAppended)
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}

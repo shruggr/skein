@@ -34,7 +34,7 @@ func (f *Front) card(ctx context.Context, w http.ResponseWriter, h string) {
 	defer cancel()
 	c, err := f.o.Card(ctx2, h)
 	if err != nil {
-		f.failed(w, ctx, h, "the instance card", err)
+		f.failed(w, h, "the instance card", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, c)

@@ -108,7 +108,7 @@ func TestRequestLog(t *testing.T) {
 }
 
 // The same over a real pool: a handled request, the kernel's refusal, and a request whose client
-// leaves while it waits for its thread (nothing written: status 0). A record that is no HTTP request
+// leaves while it waits for its thread (500). A record that is no HTTP request
 // (ServeRecord) has no line.
 func TestRequestLogKernel(t *testing.T) {
 	f, fs, ik := waitFrontOn(t, enginetest.Backends()[0])
@@ -153,7 +153,7 @@ func TestRequestLogKernel(t *testing.T) {
 	if len(ls) != 1 {
 		t.Fatalf("the lines: %+v", ls)
 	}
-	checkLine(t, ls[0], r, "/@a/awaitthread-open", "a", 0, w)
+	checkLine(t, ls[0], r, "/@a/awaitthread-open", "a", 500, w)
 }
 
 // No line holds a request's query, a header's value or its body: a request with x-bsv-auth-* headers,
