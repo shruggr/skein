@@ -27,6 +27,9 @@
 // CORS (H2): every answer ServeHTTP writes carries the four `Access-Control-*: *` headers, and a
 // browser's preflight (OPTIONS with Access-Control-Request-Method) is answered 204 here, before
 // anything else; any other OPTIONS goes to the kernel as any request does.
+//
+// The log: every HTTP request ServeHTTP serves is one `request` line at Info when it ends (logged):
+// never its query, a header, a body or its sender.
 package front
 
 import (
@@ -130,35 +133,57 @@ func preflight(r *http.Request) bool {
 	return r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != ""
 }
 
-// tracked: whether anything was written (a panic answers 500 only if nothing was).
+// tracked: what was written (a panic answers 500 only if nothing was), and for the request's log line
+// the instance it named.
 type tracked struct {
 	http.ResponseWriter
-	wrote bool
+	status int    // the first status written; 0: nothing written
+	bytes  int64  // the body bytes the carrier's writer took
+	handle string // the instance the request names; "": none
 }
 
-func (t *tracked) WriteHeader(s int) { t.wrote = true; t.ResponseWriter.WriteHeader(s) }
+func (t *tracked) WriteHeader(s int) {
+	if t.status == 0 {
+		t.status = s
+	}
+	t.ResponseWriter.WriteHeader(s)
+}
 
 // Unwrap: the carrier's writer (http.ResponseController: the wait's deadlines).
 func (t *tracked) Unwrap() http.ResponseWriter { return t.ResponseWriter }
 func (t *tracked) Write(b []byte) (int, error) {
-	t.wrote = true
-	return t.ResponseWriter.Write(b)
+	if t.status == 0 {
+		t.status = http.StatusOK
+	}
+	n, err := t.ResponseWriter.Write(b)
+	t.bytes += int64(n)
+	return n, err
 }
 
 // ServeHTTP: see the package comment. The CORS headers first, on every answer; a preflight is
-// answered 204 here and goes no further (no instance, no kernel).
+// answered 204 here and goes no further (no instance, no kernel). Every request is logged when it
+// ends, after a panic's 500 (logged is deferred first, so it runs last).
 func (f *Front) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
-	hd := rw.Header()
+	w := &tracked{ResponseWriter: rw}
+	path := pathOf(r)
+	defer f.logged(w, r, path, time.Now())
+	hd := w.Header()
 	for _, c := range cors {
 		hd.Set(c[0], c[1])
 	}
 	if preflight(r) {
-		rw.WriteHeader(http.StatusNoContent)
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	w := &tracked{ResponseWriter: rw}
-	defer f.recovered(w, pathOf(r))
+	defer f.recovered(w, path)
 	f.serve(w, r)
+}
+
+// logged: the request's one log line. Only these fields: the path without its query, and nothing of
+// the headers, the body or the sender.
+func (f *Front) logged(w *tracked, r *http.Request, path string, start time.Time) {
+	f.log.Info("request", "method", r.Method, "host", r.Host, "path", path, "handle", w.handle,
+		"status", w.status, "bytes", w.bytes, "duration", time.Since(start))
 }
 
 // recovered: a panic in the handler (one the pool raised again after discarding its kernel
@@ -172,18 +197,19 @@ func (f *Front) recovered(w *tracked, path string) {
 		panic(x)
 	}
 	f.log.Error("front: a panic in a request", "path", path, "panic", x, "stack", string(debug.Stack()))
-	if !w.wrote {
+	if w.status == 0 {
 		writeError(w, http.StatusInternalServerError, "ERR_HOST", "the host failed on this request")
 	}
 }
 
-func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
+func (f *Front) serve(w *tracked, r *http.Request) {
 	path := pathOf(r)
 	h, base, ok := f.InstanceOf(r.Host, path)
 	if !ok {
 		writeError(w, http.StatusNotFound, "ERR_NO_INSTANCE", "the request names no instance (/@<handle>/…, or the host name <handle>.<…>)")
 		return
 	}
+	w.handle = h
 	if !f.known(w, h) {
 		return
 	}

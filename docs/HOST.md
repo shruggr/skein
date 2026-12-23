@@ -143,6 +143,14 @@ is the same thread.
 Every answer carries `Access-Control-Allow-*: *` headers; a browser's preflight `OPTIONS` is answered
 `204` by the host.
 
+Each HTTP request the host's front serves is one `msg=request` line in the host's log, at `info`,
+written when the request ends (one waiting for its thread's answer has none yet): `method`, `host`,
+`path` (as sent, without the query), `handle` (the instance it named; empty when it named none, and
+for a preflight), `status` (`0`: nothing was written, e.g. the client left), `bytes` (of the answer's
+body) and `duration`. The query, the headers, the bodies and the sender are never in it. Routes a
+product serves beside the front, the live socket among them, are not logged by it.
+<!-- gohost/front/front.go logged -->
+
 ## Subscriptions between instances
 
 The host's `sub` service (`gohost/follow`) delivers subscribed facts. Told that an instance saved a
@@ -186,7 +194,7 @@ Limits:
   limit);
 - `-kernels` (16): kernel calls running at once; `-kernel-memory` (256 MiB): a kernel copy whose memory
   grew past this is not reused; `-cache` (128 MiB): the store's block cache;
-- `-log-level` (`info`).
+- `-log-level` (`info`; the request lines are at `info`).
 <!-- gohost/hostflags/hostflags.go:81-115; `skein run -h` at a2d2cae -->
 
 Stop the host with SIGINT or SIGTERM; a second signal exits at once.

@@ -272,15 +272,22 @@ func TestNoPathRefused(t *testing.T) {
 	}
 }
 
-// WP-H11: the panic log line names the path as sent.
+// WP-H11: the panic log line names the path as sent; the request's own line follows it.
 func TestPanicLogPath(t *testing.T) {
 	var buf bytes.Buffer
 	f := New(Options{Log: slog.New(slog.NewJSONHandler(&buf, nil))}) // no Stopped: the instance lookup panics
 	w := httptest.NewRecorder()
 	f.ServeHTTP(w, httptest.NewRequest("GET", "/@ov/x|y^?q", nil))
-	var line struct{ Msg, Path string }
-	if err := json.Unmarshal(buf.Bytes(), &line); err != nil || w.Code != 500 || line.Msg != "front: a panic in a request" || line.Path != "/@ov/x|y^" {
-		t.Fatalf("%d %v %s", w.Code, err, buf.Bytes())
+	log := buf.String()
+	dec := json.NewDecoder(&buf)
+	for _, msg := range []string{"front: a panic in a request", "request"} {
+		var line struct{ Msg, Path string }
+		if err := dec.Decode(&line); err != nil || w.Code != 500 || line.Msg != msg || line.Path != "/@ov/x|y^" {
+			t.Fatalf("%s: %d %v %s", msg, w.Code, err, log)
+		}
+	}
+	if dec.More() {
+		t.Fatalf("more than two lines: %s", log)
 	}
 }
 

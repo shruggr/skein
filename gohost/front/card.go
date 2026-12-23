@@ -28,7 +28,7 @@ func isCard(method, path string, base int) bool {
 }
 
 // card: the card of h (known() already passed), from Options.Card; nothing reaches the kernel as a
-// request and nothing is logged. ctx: the request's.
+// request and nothing is recorded. ctx: the request's.
 func (f *Front) card(ctx context.Context, w http.ResponseWriter, h string) {
 	ctx2, cancel := context.WithTimeout(ctx, f.o.RequestTimeout)
 	defer cancel()
