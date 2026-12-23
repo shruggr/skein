@@ -24,7 +24,7 @@ import (
 // no proof of gets a row (and a send); told every save of the chain's `chain/proof/tx/<txid>` (a proof
 // given) and `chain/header/height/<n>` (a header taken or replaced), each transaction that save makes
 // proven now (chain.Service.ProvenBy: a stored proof of it has the root of our header at its height)
-// has its row settled (taken) and its waits released; a rejection settles its row when the `chain` instance's intake answers 200 (intake.go). A start reads
+// has its row settled (taken) and its waits released; a rejection settles its row once the host keeps it (intake.go). A start reads
 // the list, then the tool tells the saves since the service's progress: no start reads every
 // transaction the chain holds. A repeat finds the row there (keyed by txid). Rows are kept in the
 // order told, parents first; across saves no order is promised. What is told before Start is kept

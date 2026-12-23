@@ -26,9 +26,8 @@
 //! free: a create of it states the fact again.
 //!
 //! Refused (nothing written): a body not of that shape, a handle the kernel's boot would refuse, the
-//! host instance's own handle, a create of the handle `chain` (the handle is the chain instance's:
-//! the host makes it), a create of a handle that is not free, a stop, start or remove
-//! of a handle that names no instance here. A stop of a stopped instance and a start of a running
+//! host instance's own handle, a create of a handle that is not free, a stop, start or remove of a
+//! handle that names no instance here. A stop of a stopped instance and a start of a running
 //! one write nothing and answer 200.
 const std = @import("std");
 const cbor = @import("cbor");
@@ -44,10 +43,6 @@ pub const NAME = "host";
 pub const PREFIX = "host/instance/";
 /// The row's prefix for "which instances is this key root of".
 pub const ROOTS_PATH = "/host/roots/";
-
-/// The chain instance's handle (gohost/host ChainInstance; the kernel honours kernel.reject only
-/// there): the host makes it at a home's first start, so no create takes it.
-pub const CHAIN = "chain";
 
 pub const RUNNING = "running";
 pub const STOPPED = "stopped";
@@ -120,7 +115,6 @@ pub fn decide(op: Op, ask: Ask, self: []const u8, rec: ?Value) Decision {
     const now: ?[]const u8 = if (rec) |r| Value.str(r.get("state")) else null;
     const live = now != null and !eql(u8, now.?, REMOVED);
     if (op == .create) {
-        if (eql(u8, ask.handle, CHAIN)) return .{ .refused = .{ .status = 409, .code = "ERR_HANDLE_RESERVED", .reason = "the handle is the chain instance's: the host makes it" } };
         if (live) return .{ .refused = .{ .status = 409, .code = "ERR_HANDLE_TAKEN", .reason = "the handle names an instance here" } };
         return .{ .state = RUNNING };
     }
@@ -366,14 +360,6 @@ test "decide: create, stop, start, remove over the latest record" {
     try testing.expectEqualStrings("ERR_NO_INSTANCE", refusedCode(decide(.stop, h, "host", null)));
     try testing.expectEqualStrings("ERR_NO_INSTANCE", refusedCode(decide(.remove, h, "host", try mkRec(a, REMOVED, k))));
     try testing.expectEqualStrings("ERR_HOST_INSTANCE", refusedCode(decide(.remove, .{ .handle = "host" }, "host", null)));
-    // `chain` is the chain instance's handle, the host's to make: no create takes it, whatever its record says.
-    const c: Ask = .{ .handle = CHAIN, .image = "txstatus" };
-    try testing.expectEqualStrings("ERR_HANDLE_RESERVED", refusedCode(decide(.create, c, "host", null)));
-    try testing.expectEqualStrings("ERR_HANDLE_RESERVED", refusedCode(decide(.create, c, "host", try mkRec(a, REMOVED, k))));
-    try testing.expectEqualStrings("ERR_HANDLE_RESERVED", refusedCode(decide(.create, c, "host", try mkRec(a, RUNNING, k))));
-    // One made before this rule is still stopped and removed by request.
-    try testing.expectEqualStrings(STOPPED, decide(.stop, .{ .handle = CHAIN }, "host", try mkRec(a, RUNNING, k)).state.?);
-    try testing.expectEqualStrings(REMOVED, decide(.remove, .{ .handle = CHAIN }, "host", try mkRec(a, STOPPED, k)).state.?);
 }
 
 test "factOf: a create's root is the signer; a stop carries image and root on" {

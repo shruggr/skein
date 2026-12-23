@@ -47,18 +47,26 @@ flag out or give the same network.
 skein run -home ./home -network regtest -listen 127.0.0.1:8080
 ```
 
-On a new home the host makes two instances:
+On a new home the host makes one instance, **`host`, the host instance**: its app (`gohost/hostimage`)
+is how instances are made, stopped, started and removed.
 
-- **`host`, the host instance**: its app (`gohost/hostimage`) is how instances are made, stopped,
-  started and removed.
-- **`chain`, the chain instance**: the chain app and the signer app installed, and one row, `POST
-  /chain/reject`, where the broadcaster's rejection of a transaction is taken and made one signed
-  statement for every follower (CHAIN.md).
+It is born **unclaimed**: nobody is root. The first BRC-104 `POST /kernel/claim` to it makes its sender
+root, and removes the claim row in the same step. Claim it before you expose the host: until then,
+anyone may.
+<!-- gohost/host/hosting.go:1-25 -->
 
-Both are born **unclaimed**: nobody is root. The first BRC-104 `POST /kernel/claim` to an instance makes
-its sender root, and removes the claim row in the same step. Claim the host instance before you expose
-the host: until then, anyone may.
-<!-- gohost/host/hosting.go:1-25, chaininst.go; gohost/chainimage/image/etc/apps.json -->
+### The broadcaster's key
+
+Every instance the host makes is born granting the role `chain.status` to the broadcaster's key, so it
+takes the broadcaster's rejections of its transactions (CHAIN.md, "From the host"). That key is derived
+from the home's `master.key` (and `-key-name`), so it stays the same for a home. Each start logs its
+public half: `host: the broadcaster's key, granted chain.status in every instance the host makes`.
+
+An instance made before the host granted this keeps the grants it has. Its root adds this one with a
+BRC-104 `POST /kernel/grant`, dag-cbor `{op: "add", role: "chain.status", principal: <the key, 33
+bytes>}`. Until then the instance refuses the broadcaster's rejections (403), and one refused is not sent
+again: start the host without `-arc` and `-arc-events`, send the grant, then start it with them.
+<!-- gohost/host/reject.go -->
 
 ## Making instances
 
@@ -78,7 +86,7 @@ signed requests to it:
 Each is role `root` of the host instance. The host instance states one fact per handle,
 `host/instance/<handle>` `{handle, state, image, root, at}`, and the host makes what runs match those
 facts. A create naming an image the host was not started with is recorded, logged and not made. The
-handles `host` and `chain` are taken.
+handle `host` is taken.
 <!-- gohost/hostimage/app/etc/app.json; hostimage/app/src/main.zig:1-30; host/hosting.go:57-58, :175 -->
 
 The [README's quick start](../README.md#quick-start) does all of this with a short Go client.
@@ -287,7 +295,7 @@ Skein's host's own choices, which another host may do differently:
 
 - `pool` (ready kernel copies, a view pass then one writer job per step, one step per instance at a
   time), `due`, `follow` (subscriptions), `chain/status`, `front` (HTTP), `tell` (the save stream its
-  services read), `host`, `hostflags`, `hostimage`, `chainimage`, `broadcast`, `headers`, `p2p`, and
+  services read), `host`, `hostflags`, `hostimage`, `broadcast`, `headers`, `p2p`, and
   `importer` (used by the overlay).
 
 Two settings a host built from these parts must give: `boot.Config.Kernel` (the kernel added to an image

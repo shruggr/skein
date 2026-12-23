@@ -468,7 +468,7 @@ func TestClosed(t *testing.T) {
 	}
 }
 
-// A service's list: rows put, scanned in key order, deleted; in host records under the service's name.
+// A service's list: rows put, scanned in key order, read by key, deleted; in host records under the service's name.
 func TestList(t *testing.T) {
 	st := mem.New()
 	tl := newTool(t, Config{Store: st}, Service{Name: "b", Durable: true, Handle: func(w *Work) { w.Done() }})
@@ -486,7 +486,13 @@ func TestList(t *testing.T) {
 	if v, ok, _ := st.Record(append([]byte("hb\x00l"), "k1"...)); !ok || string(v) != "1" {
 		t.Fatal("not under the service's records")
 	}
+	if v, ok, err := l.Get([]byte("k2")); err != nil || !ok || string(v) != "2" {
+		t.Fatalf("k2: %q %v %v", v, ok, err)
+	}
 	must(t, l.Delete([]byte("k1"), []byte("none")))
+	if v, ok, err := l.Get([]byte("k1")); err != nil || ok {
+		t.Fatalf("k1, deleted: %q %v %v", v, ok, err)
+	}
 	scan()
 	if !slices.Equal(got, []string{"k2=2"}) {
 		t.Fatal(got)

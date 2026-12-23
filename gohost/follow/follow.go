@@ -14,8 +14,7 @@
 // TOLD A SAVE, the service works each of its facts:
 //   - a fact of an instance: the instances holding `kernel/srv/sub/<source>/<name>` (Holders); in
 //     each, every statement under that name read from the store and folded per (from, route), the
-//     latest deciding; each live route gets a DELIVERY. The chain instance's own facts (the set
-//     named `chain`) are followed by no one (plan 6g); the chain area is followed by no one (an
+//     latest deciding; each live route gets a DELIVERY. The chain area is followed by no one (an
 //     instance's chain facts are its own: the chain app's, gohost/chain/status).
 //   - a `kernel/srv/sub/…` statement of an instance that does not end its route: one delivery to that
 //     route of the fact's latest version.
@@ -255,9 +254,6 @@ func (f *Follower) targets(w *tell.Work) ([]target, error) {
 			if s, sok := subOf(rec); ok && sok && !s.end {
 				add(target{fa.Source, job{route: s.route, at: at}})
 			}
-		}
-		if fa.Source == store.ChainSource {
-			continue // the chain instance's own facts: nobody's source (plan 6g)
 		}
 		f.read("holders")
 		hs, err := f.c.Store.Holders(SubFacts + fa.Source + "/" + fa.Name)

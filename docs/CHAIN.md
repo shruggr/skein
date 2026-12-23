@@ -197,17 +197,19 @@ position (the module's read `bump`).
   transaction a save makes proven (a proof stored, or the header its root is; asked of the chain after
   the save landed: `chain.Service.ProvenBy`), a proof goes to the instances holding the transaction
   (`chain/tx/<txid>`), its body the BUMP, and a spend to the instances holding each transaction whose
-  output it spends, its body the spender's BEEF. A rejection statement (below) goes as it is. `<v>` is
+  output it spends, its body the spender's BEEF. A rejection (below) goes as it is. `<v>` is
   the causing chain fact's version. An instance that records a transaction gets at once what the chain
   already holds of it.
-- **The `chain` instance and rejections.** A new home also makes an instance with the handle `chain`,
-  born unclaimed like the host instance, from an image installing the chain app and the signer app with
-  one row of its own: `POST /chain/reject` (role `chain.status`, granted at its make to the
-  broadcaster's own service key; handler `chain.reject`). The broadcaster's rejection `{txid, reason}`
-  comes there signed; the chain app makes it ONE statement — the request `POST /chain/rejected/<txid>`,
-  signed through the signer app with the instance's key, counterparty anyone (the kernel's default
-  door's signature part) — and states it as `chain/rejected/<txid>`. The service hands that record to
-  every instance holding the transaction; each make grants `chain.status` to the `chain` instance's key, so their
-  row takes it, once per instance (a copy again is `409 ERR_REPLAYED`).
+- **Rejections.** A rejection is the broadcaster's word; the chain cannot check it. The broadcaster
+  signs it once, with its own service key: the request `POST /chain/rejected/<txid>`, dag-cbor `{txid,
+  reason}`, counterparty anyone (the kernel's default door's signature part). The chain-status service
+  keeps that request in its own records and hands the same bytes to every instance holding the
+  transaction. Each instance decides whom it trusts to say so: its row asks the role `chain.status`,
+  which the host grants to the broadcaster's key when it makes the instance (root grants it to any
+  other; for an instance made before, see HOST.md). An instance takes a rejection once: a copy again is
+  `409 ERR_REPLAYED`.
+  Any answer of the instance ends its delivery, a refusal too. An instance that is stopped gets it at
+  its start; what a crash of the host left is delivered at the host's next start; an instance that
+  records the transaction later is handed the latest one kept.
 <!-- gohost/host/host.go; gohost/hostflags/hostflags.go; gohost/chain/status/status.go;
-gohost/host/chaininst.go; gohost/chainimage -->
+gohost/chain/status/rejection.go; gohost/host/reject.go -->

@@ -173,7 +173,7 @@ func TestOverlayChainNews(t *testing.T) {
 		}
 		admitX := "overlay/admit/tm_demo/" + hexID(x)
 		spentP := "overlay/spent/tm_demo/" + hexID(p) + ".0"
-		eventually(t, time.Minute, "the rejection stated", func() bool { return e.rejection(x) != nil })
+		eventually(t, time.Minute, "the rejection kept", func() bool { return e.rejection(x) != "" })
 		eventually(t, time.Minute, "x rolled back", func() bool {
 			f, ok := e.latestOf("ov", admitX)
 			return ok && chain.IsZero(f.Record)

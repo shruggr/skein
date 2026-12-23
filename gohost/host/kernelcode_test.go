@@ -73,7 +73,7 @@ func (i *tracedInstance) Call(name string, args ...uint64) ([]uint64, error) {
 	return i.Instance.Call(name, args...)
 }
 
-// plan-ka-kernelcode 6.3 8: a home's first start makes the host and chain instances with the binary's
+// plan-ka-kernelcode 6.3 8: a home's first start makes the host instance with the binary's
 // kernel as their app `kernel`: their first step (tick 1) states kernel/head/kernel/app (its program's
 // code.wasm = RawCID(kernelwasm)) and kernel/code → {code: RawCID(kernelwasm)}. A restart on the same
 // home makes nothing again (one kernel/code each, at tick 1) and runs them from kernel/code: the
@@ -97,7 +97,7 @@ func TestHomeInstancesRunTheBinarysKernel(t *testing.T) {
 		k := kernelwasm.Bytes()
 		ks := sha256.Sum256(k)
 		code := rawCID(k)
-		handles := []string{v.h.HostInstance(), ChainInstance}
+		handles := []string{v.h.HostInstance()}
 		kernelFacts := func() {
 			t.Helper()
 			for _, h := range handles {

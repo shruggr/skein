@@ -27,21 +27,28 @@
 //     and moves its proofs at n to the header's root. And each transaction with a proof stored under
 //     that header's root, proven now, is worked as a proof given: its PROOF message and the SPEND
 //     messages of the outputs it spends (a proof given before its header reaches the followers here);
-//   - the `chain` instance's `chain/rejected/<txid>` (the signed rejection statement the chain app
-//     made there): the stated record AS IS, to each follower of the transaction;
 //   - an instance's FIRST version of `chain/tx/<txid>` (it began following): to that instance, the
-//     proof message when the chain holds the transaction proven, the rejection statement when the
-//     `chain` instance holds one, and the spend message of each output the chain holds a spender of.
+//     proof message when the chain holds the transaction proven, the rejection when the
+//     service keeps one (below), and the spend message of each output the chain holds a spender of.
 //
 // `<v>` is the version of the chain fact that caused the message (its 8-byte counter, decimal): the
 // same for a redelivery of the same save, another for a new save. The chain app does not read it.
 //
+// A REJECTION is no fact of the chain: it is the broadcaster's word, one request signed with its own
+// key (host.Host.Reject: POST /chain/rejected/<txid hex>, addressed to anyone). Reject takes it and
+// keeps it in the service's own list (tell.List), one row per transaction, the latest rejection of it:
+// `<txid hex>` → dag-cbor {record: the signed request's bytes, owed: [each instance holding the
+// transaction that has not answered it yet]}. The same bytes go to every follower. A kernel answer
+// ends a delivery and takes the instance out of `owed`; one that does not run stays in it and gets the
+// rejection at its start (Instance); what a stop or a crash left is delivered from the host's start on
+// (Start). The row stays when nothing is owed: an instance that begins following later is handed it.
+//
 // A DELIVERY enters the request at the follower — {request: {record, base: 0}}, the record unsigned
 // {kind: request, payload: {method: POST, path, query: "", headers, body}} for a proof, header or spend
-// message, the stated record for a rejection — one call and its write in a job (pool.Writer.Enter).
-// The follower's chain app checks every proof and header with the chain itself, so nothing the
-// service says is trusted; a delivery too many is the same request (the same thread) or one refused
-// check. The bodies are read from the chain as it is NOW: a proof gone since is not sent.
+// message, the signed request as it was kept for a rejection — one call and its write in a job
+// (pool.Writer.Enter). The follower's chain app checks every proof and header with the chain itself,
+// and its kernel a rejection's signature and role, so nothing the service says is trusted; a delivery
+// too many is the same request (the same thread) or one refused check. The bodies are read from the chain as it is NOW: a proof gone since is not sent.
 //
 // EACH INSTANCE HAS ITS OWN QUEUE, and a told save is DONE when each delivery it asked for ended in a
 // kernel answer or was kept for an instance that does not run, exactly as the delivery service's
@@ -54,13 +61,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
-	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
@@ -74,17 +81,12 @@ import (
 // Name: the service's name (its progress and records in the tool).
 const Name = "chain-status"
 
-// RejectedPrefix: the `chain` instance's rejection statements, `chain/rejected/<txid hex>`.
-const RejectedPrefix = chain.App + "/rejected/"
-
-// ChainInstance: the handle of the instance whose rejection statements are delivered (host.ChainInstance).
-const ChainInstance = store.ChainSource
-
 // The chain app's message paths.
 const (
 	ProofPath  = "/chain/proof/"
 	HeaderPath = "/chain/header/"
 	SpendPath  = "/chain/spend/"
+	RejectPath = "/chain/rejected/" // a rejection's, signed: host.Host.Reject
 )
 
 // Config of a Service. Pool, Store and Chain are required.
@@ -106,16 +108,16 @@ const (
 )
 
 // job: one message to an instance: its kind, its transaction (and output, for a spend) or its height
-// (a header), the version of the chain fact that caused it, the rejection record's CID.
+// (a header), the version of the chain fact that caused it (none for a rejection).
 type job struct {
 	kind   kind
 	txid   chainhash.Hash
 	vout   uint32
 	height uint32
 	ver    uint64
-	rec    string
 }
 
+// queue: an instance's deliveries. A job with no Work is a rejection owed by its row (rejection.owed).
 type queue struct {
 	order   []job
 	works   map[job][]*tell.Work
@@ -137,6 +139,11 @@ type Service struct {
 	closed bool
 	queues map[string]*queue
 	owed   map[*tell.Work]int
+	tool   *tell.Tool // Start's
+
+	// rejMu: the kept rejections' rows are read and written under it, a rejection's holders read with
+	// its row's write, so an instance beginning to follow is in that read or finds the row (catchUp).
+	rejMu sync.Mutex
 
 	// Test hook (nil in use): after each delivery, the path delivered ("" nothing to deliver) and
 	// its outcome code ("" taken).
@@ -156,11 +163,27 @@ func New(c Config) (*Service, error) {
 	return &Service{c: c, log: log, ctx: ctx, cancel: cancel, queues: map[string]*queue{}, owed: map[*tell.Work]int{}}, nil
 }
 
-// Service: the status service as the tool takes it: durable; the chain's proof and height facts, the `chain` instance's rejections, and every instance's chain/tx facts.
+// Service: the status service as the tool takes it: durable; the chain's proof and height facts, and
+// every instance's chain/tx facts. An instance's start: the rejections owed to it.
 func (s *Service) Service() tell.Service {
-	return tell.Service{Name: Name, Durable: true, Handle: s.told, Patterns: []tell.Pattern{
-		{Chain: true, Prefix: chain.ProofTxPrefix}, {Chain: true, Prefix: chain.HeightPrefix},
-		{Source: ChainInstance, Prefix: RejectedPrefix}, {Prefix: store.ChainTxPrefix}}}
+	return tell.Service{Name: Name, Durable: true, Handle: s.told, Instance: s.instance, Patterns: []tell.Pattern{
+		{Chain: true, Prefix: chain.ProofTxPrefix}, {Chain: true, Prefix: chain.HeightPrefix}, {Prefix: store.ChainTxPrefix}}}
+}
+
+// Start: the service over the host's tool, before the tool's own Start: every rejection still owed is
+// queued to the instances it is owed to.
+func (s *Service) Start(t *tell.Tool) error {
+	s.mu.Lock()
+	if s.closed || s.tool != nil {
+		s.mu.Unlock()
+		return errors.New("chain-status: closed or started already")
+	}
+	s.tool = t
+	s.mu.Unlock()
+	if err := s.queueOwed(""); err != nil {
+		return fmt.Errorf("chain-status: the rejections owed: %w", err)
+	}
+	return nil
 }
 
 // Close: every queue's goroutine stopped and waited for. Call it before the tool's and the pool's
@@ -214,6 +237,7 @@ func (s *Service) told(w *tell.Work) {
 	}
 }
 
+// queueLocked: j queued to handle for w; w nil: a rejection its row says is owed.
 func (s *Service) queueLocked(handle string, j job, w *tell.Work) {
 	q := s.queues[handle]
 	if q == nil {
@@ -223,6 +247,10 @@ func (s *Service) queueLocked(handle string, j job, w *tell.Work) {
 	ws, waiting := q.works[j]
 	if !waiting {
 		q.order = append(q.order, j)
+		q.works[j] = nil
+	}
+	if w == nil {
+		return
 	}
 	for _, x := range ws {
 		if x == w {
@@ -293,18 +321,6 @@ func (s *Service) targets(w *tell.Work) ([]target, error) {
 	}
 	for _, fa := range w.Facts {
 		switch {
-		case !fa.Chain && fa.Source == ChainInstance && strings.HasPrefix(fa.Name, RejectedPrefix):
-			txid, ok := hashOf(strings.TrimPrefix(fa.Name, RejectedPrefix))
-			if !ok {
-				continue
-			}
-			c, err := s.factCID(w, fa)
-			if err != nil {
-				return nil, err
-			}
-			if err := to(FollowName(txid), job{kind: kReject, txid: txid, rec: c.KeyString()}); err != nil {
-				return nil, err
-			}
 		case !fa.Chain && strings.HasPrefix(fa.Name, store.ChainTxPrefix):
 			txid, ok := hashOf(strings.TrimPrefix(fa.Name, store.ChainTxPrefix))
 			if !ok || (w.For != "" && w.For != fa.Source) {
@@ -317,7 +333,7 @@ func (s *Service) targets(w *tell.Work) ([]target, error) {
 			if !first {
 				continue
 			}
-			js, err := s.catchUp(txid)
+			js, err := s.catchUp(w.List(), txid)
 			if err != nil {
 				return nil, err
 			}
@@ -345,11 +361,6 @@ func (s *Service) targets(w *tell.Work) ([]target, error) {
 	return out, nil
 }
 
-// factCID: the CID a told fact's version names (its value).
-func (s *Service) factCID(_ *tell.Work, fa store.Fact) (cid.Cid, error) {
-	return store.FactCID(s.c.Store, fa)
-}
-
 // first: whether an instance fact's told version is its first.
 func (s *Service) first(fa store.Fact) (bool, error) {
 	v, err := s.c.Store.View(fa.Source)
@@ -369,8 +380,8 @@ func (s *Service) first(fa store.Fact) (bool, error) {
 }
 
 // catchUp: the messages an instance that began following txid is owed now: its proof when the chain
-// holds it proven, the `chain` instance's rejection, each output's spender proven.
-func (s *Service) catchUp(txid chainhash.Hash) ([]job, error) {
+// holds it proven, the rejection kept of it (list), each output's spender proven.
+func (s *Service) catchUp(list tell.List, txid chainhash.Hash) ([]job, error) {
 	var js []job
 	p, err := s.c.Chain.Latest(chain.ProofTxName(txid))
 	if err != nil {
@@ -385,12 +396,14 @@ func (s *Service) catchUp(txid chainhash.Hash) ([]job, error) {
 			js = append(js, job{kind: kProof, txid: txid, ver: p.Version})
 		}
 	}
-	r, err := s.rejection(txid)
+	s.rejMu.Lock()
+	r, err := readRejection(list, txid)
+	s.rejMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	if r.Defined() {
-		js = append(js, job{kind: kReject, txid: txid, rec: r.KeyString()})
+	if r != nil {
+		js = append(js, job{kind: kReject, txid: txid})
 	}
 	sp, err := s.c.Chain.Under(chain.SpendPrefix + txid.String() + ".")
 	if err != nil {
@@ -410,21 +423,6 @@ func (s *Service) catchUp(txid chainhash.Hash) ([]job, error) {
 		}
 	}
 	return js, nil
-}
-
-// rejection: the `chain` instance's latest rejection statement of txid, its record's CID (cid.Undef:
-// none).
-func (s *Service) rejection(txid chainhash.Hash) (cid.Cid, error) {
-	v, err := s.c.Store.View(ChainInstance)
-	if err != nil {
-		return cid.Undef, err
-	}
-	defer v.Close()
-	f, ok, err := store.Latest(v, RejectedPrefix+txid.String())
-	if err != nil || !ok {
-		return cid.Undef, err
-	}
-	return f.Record, nil
 }
 
 // FollowName: an instance's fact of a transaction, `chain/tx/<txid hex>`.
@@ -501,12 +499,12 @@ func (s *Service) pass(handle string, order []job, works map[job][]*tell.Work) b
 			return true
 		}
 		ws := works[j]
-		path, code, err := s.deliver(handle, j)
+		path, code, err := s.deliver(handle, j, len(ws) == 0)
 		if s.onDeliver != nil {
 			s.onDeliver(handle, path, code, err)
 		}
 		if errors.Is(err, pool.ErrStopped) {
-			if s.skip(handle, ws) {
+			if s.skip(handle, ws) && s.leaveOwed(handle, j) {
 				s.ended(ws)
 				continue
 			}
@@ -558,7 +556,7 @@ func (s *Service) ended(ws []*tell.Work) {
 }
 
 // record: the request record j delivers, as the chain holds it now (nil: nothing to deliver — a
-// proof or spender gone since, the rejection not held).
+// proof or spender gone since). A rejection's is its row's (deliver).
 func (s *Service) record(j job) (any, string, error) {
 	msg := func(path string, body []byte) (any, string, error) {
 		rec := front.Record{Method: http.MethodPost, Path: path, Headers: map[string]string{"content-type": "application/octet-stream"}, Body: body}
@@ -589,21 +587,6 @@ func (s *Service) record(j job) (any, string, error) {
 			return nil, "", err
 		}
 		return msg(HeaderPath+strconv.FormatUint(uint64(j.height), 10)+v, b)
-	case kReject:
-		c, err := cid.Cast([]byte(j.rec))
-		if err != nil {
-			return nil, "", err
-		}
-		v, err := s.c.Store.View(ChainInstance)
-		if err != nil {
-			return nil, "", err
-		}
-		defer v.Close()
-		b, ok, err := v.Get(c.Bytes())
-		if err != nil || !ok {
-			return nil, "", err
-		}
-		return dagcbor.Raw(b), RejectedPrefix + j.txid.String(), nil
 	}
 	return nil, "", nil
 }
@@ -611,10 +594,19 @@ func (s *Service) record(j job) (any, string, error) {
 // deliver: the message j asks for, as the chain holds it now, as a request to handle — one call on
 // its writer, in one job, its step written (pool.Writer.Enter). → the path delivered ("" nothing to
 // deliver) and the kernel's refusal code ("" taken, or the same request's thread there already); an
-// error is the host's (tried again).
-func (s *Service) deliver(handle string, j job) (string, string, error) {
-	rec, path, err := s.record(j)
-	if err != nil || rec == nil {
+// error is the host's (tried again). A rejection: the one kept now, and once answered no longer owed to
+// handle; owed (no Work asked for it): only while its row says it is.
+func (s *Service) deliver(handle string, j job, owed bool) (string, string, error) {
+	var rec any
+	var path string
+	var kept *rejection
+	var err error
+	if j.kind == kReject {
+		if kept, err = s.kept(j.txid); err != nil || kept == nil || (owed && !slices.Contains(kept.owed, handle)) {
+			return "", "", err
+		}
+		rec, path = dagcbor.Raw(kept.record), RejectPath+j.txid.String()
+	} else if rec, path, err = s.record(j); err != nil || rec == nil {
 		return "", "", err
 	}
 	arrival := map[string]any{"request": map[string]any{"record": rec, "base": int64(0)}}
@@ -626,6 +618,11 @@ func (s *Service) deliver(handle string, j job) (string, string, error) {
 	})
 	if err != nil {
 		return path, "", err
+	}
+	if kept != nil {
+		if err := s.settle(handle, j.txid, kept.record); err != nil {
+			return path, "", err
+		}
 	}
 	if code != "" {
 		s.log.Warn("chain-status: a message refused by the instance", "instance", handle, "path", path, "code", code)

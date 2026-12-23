@@ -44,7 +44,7 @@ func takenOf(t *testing.T, ch <-chan takenAnswer) takenAnswer {
 
 // H4: a wait on this host's broadcast of a transaction. Accepted by the (stand-in) Arc → taken;
 // refused as invalid → the refusal and its word; asked again once known → answered at once (from the
-// row, then from the chain: proven; a rejection from the chain instance's rejection statement); a broadcaster that never takes it and the caller gone → the wait
+// row, then from the chain: proven; a rejection from the one the host keeps); a broadcaster that never takes it and the caller gone → the wait
 // ends with the caller's error and nothing is kept.
 func TestBroadcastTaken(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
@@ -82,7 +82,7 @@ func TestBroadcastTaken(t *testing.T) {
 		if got := takenOf(t, ch); got.err != nil || got.out.Taken || got.out.Reason != "REJECTED" {
 			t.Fatalf("invalid: %+v", got)
 		}
-		eventually(t, time.Minute, "the rejection stated", func() bool { return e.rejection(bad) != nil })
+		eventually(t, time.Minute, "the rejection kept", func() bool { return e.rejection(bad) != "" })
 		e.waitRecorded(bad, zeroed)
 		eventually(t, time.Minute, "the rejected row settled", func() bool { return len(svc.Queued()) == 0 })
 		if out, err := svc.WaitTaken(ctx, hexID(bad)); err != nil || out.Taken || out.Reason != "REJECTED" {

@@ -9,11 +9,11 @@ package broadcast
 //     not a rejection (the stream, a reconcile's or a stream event's GetStatus, a Take), or the chain
 //     holds it proven (a proof of it stored whose root is our header's at its height);
 //   - refused: a rejection word (REJECTED, INVALID, MALFORMED: isRejection) taken for it, or the
-//     `chain` instance's rejection statement of it (`chain/rejected/<txid>`); Reason is the word.
+//     rejection of it the host keeps (host.Host.Rejected); Reason is the word.
 //
 // A failed post (busy, not final, the network) is neither: the row is posted again and the wait goes
 // on. What is known already answers at once: the row's outcome in this process, else the chain's proof
-// of it, else the `chain` instance's rejection statement of it. The hold is registered before that read, so
+// of it, else the rejection of it the host keeps. The hold is registered before that read, so
 // nothing between is missed. Holds are in memory only, keyed by txid; nothing times them out: the
 // caller's context ends a wait (its hold dropped, nothing kept), and Close ends every wait.
 
@@ -24,10 +24,6 @@ import (
 	"strings"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
-
-	"github.com/shruggr/skein/gohost/dagcbor"
-	"github.com/shruggr/skein/gohost/host"
-	"github.com/shruggr/skein/gohost/store"
 )
 
 // Taken: the outcome of this host's broadcast of a transaction.
@@ -134,9 +130,8 @@ func outcomeOf(word string) Taken {
 	return Taken{Taken: true}
 }
 
-// settled: taken when the chain holds txid proven on our best chain; refused when the `chain`
-// instance holds its rejection statement (`chain/rejected/<txid>`: the signed request whose body is
-// {txid, reason}), Reason its reason.
+// settled: taken when the chain holds txid proven on our best chain; refused when the host
+// keeps a rejection of it (host.Host.Rejected), Reason its reason.
 func (s *Service) settled(txid string) (Taken, bool, error) {
 	id, err := chainhash.NewHashFromHex(txid)
 	if err != nil {
@@ -146,32 +141,9 @@ func (s *Service) settled(txid string) (Taken, bool, error) {
 	if err != nil || proven {
 		return Taken{Taken: true}, err == nil, err
 	}
-	v, err := s.h.Store().View(host.ChainInstance)
-	if err != nil {
-		return Taken{}, false, err
-	}
-	defer v.Close()
-	f, ok, err := store.Latest(v, "chain/rejected/"+id.String())
+	reason, ok, err := s.h.Rejected(*id)
 	if err != nil || !ok {
 		return Taken{}, false, err
 	}
-	b, ok, err := v.Get(f.Record.Bytes())
-	if err != nil {
-		return Taken{}, false, err
-	}
-	if !ok {
-		return Taken{}, false, fmt.Errorf("broadcast: the rejection statement of %s is not held", txid)
-	}
-	rec, err := dagcbor.Map(b)
-	if err != nil {
-		return Taken{}, false, fmt.Errorf("broadcast: the rejection statement of %s: %w", txid, err)
-	}
-	pl, _ := rec["payload"].(map[string]any)
-	raw, _ := pl["body"].([]byte)
-	body, err := dagcbor.Map(raw)
-	if err != nil {
-		return Taken{}, false, fmt.Errorf("broadcast: the rejection statement of %s: its body: %w", txid, err)
-	}
-	reason, _ := body["reason"].(string)
 	return Taken{Reason: reason}, true, nil
 }

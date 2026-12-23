@@ -798,8 +798,9 @@ func (t *Tool) Record(f store.Fact) (map[string]any, error) {
 	return dagcbor.Map(b)
 }
 
-// List: a durable service's own list of open work in host records (`h ‖ name ‖ 0x00 ‖ 'l' ‖ key`): what
-// it took on and has not finished, written before the Work that told it is marked done.
+// List: a durable service's own list in host records (`h ‖ name ‖ 0x00 ‖ 'l' ‖ key`): what it took on
+// and has not finished, written before the Work that told it is marked done, or what it keeps to
+// deliver.
 type List struct {
 	t      *Tool
 	prefix []byte
@@ -829,6 +830,9 @@ func (l List) Delete(keys ...[]byte) error {
 	}
 	return l.t.st.DeleteRecords(ks...)
 }
+
+// Get: the row of key k; false: none.
+func (l List) Get(k []byte) ([]byte, bool, error) { return l.t.st.Record(l.key(k)) }
 
 // Scan: fn for every row (its own key), in key order.
 func (l List) Scan(fn func(key, value []byte) error) error {

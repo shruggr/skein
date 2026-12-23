@@ -439,19 +439,18 @@ func state(t *testing.T, s store.Engine, h, name string, recs ...map[string]any)
 	}
 }
 
-// The chain instance (handle `chain`) is nobody's source (plan-chain-instance.md section 11, Q-P4;
-// plan-host-events 6g): a fact of the set `chain` asks for no delivery; nor does a fact of the chain
-// area (no instance follows it: an instance's chain facts are its own).
-func TestChainInstanceIsNoSource(t *testing.T) {
+// The chain area is followed by no one (an instance's chain facts are its own), whatever an instance
+// states under its name; an instance whose handle is `chain` is a source as any other.
+func TestChainAreaIsNoSource(t *testing.T) {
 	s := mem.New()
 	f, err := New(Config{Pool: &pool.Pool{}, Store: s})
 	if err != nil {
 		t.Fatal(err)
 	}
 	state(t, s, "x", SubFacts+"chain/chain/proof/tx/1", map[string]any{"from": "app", "request": map[string]any{"route": "app/on"}})
-	ts, err := f.targets(&tell.Work{Facts: []store.Fact{{Source: store.ChainSource, Name: "chain/proof/tx/1"}}})
-	if err != nil || len(ts) != 0 {
-		t.Fatalf("the chain instance's fact: %v %v", ts, err)
+	ts, err := f.targets(&tell.Work{Facts: []store.Fact{{Source: "chain", Name: "chain/proof/tx/1"}}})
+	if err != nil || len(ts) != 1 || ts[0].handle != "x" {
+		t.Fatalf("a fact of the instance chain: %v %v", ts, err)
 	}
 	ts, err = f.targets(&tell.Work{Facts: []store.Fact{{Chain: true, Source: store.ChainSource, Name: "chain/proof/tx/1"}}})
 	if err != nil || len(ts) != 0 {
@@ -789,7 +788,7 @@ func TestCrashResumesWithoutPerSubscriptionWork(t *testing.T) {
 		facts := 0
 		if err := s.Saves(progress, func(sv store.Save) error {
 			for _, fa := range sv.Facts {
-				if !fa.Chain && fa.Source != store.ChainSource {
+				if !fa.Chain {
 					facts++
 				}
 			}

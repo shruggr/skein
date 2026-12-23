@@ -204,10 +204,14 @@ func (e *env) stop() {
 }
 
 // overlays: overlay instances made through the Maker, GOMAXPROCS at a time, each granting
-// chain.status to the chain instance's key as the stock host's make does (its signed rejections pass
-// the chain app's row /chain/rejected/).
+// chain.status to the broadcaster's key as the host's own makes do (its signed rejections pass the
+// chain app's row /chain/rejected/).
 func (e *env) overlays(handles ...string) {
 	e.t.Helper()
+	bk, err := e.h.BroadcastKey(context.Background())
+	if err != nil {
+		e.t.Fatal(err)
+	}
 	work := make(chan string)
 	errs := make(chan error, len(handles))
 	var wg sync.WaitGroup
@@ -216,7 +220,7 @@ func (e *env) overlays(handles ...string) {
 		go func() {
 			defer wg.Done()
 			for hd := range work {
-				grants := map[string][]string{host.RejectRole: {hex.EncodeToString(e.identity(host.ChainInstance))}}
+				grants := map[string][]string{host.RejectRole: {hex.EncodeToString(bk)}}
 				if _, err := e.h.Maker().CreateGranting(context.Background(), hd, e.ovImage, grants); err != nil {
 					errs <- fmt.Errorf("%s: %w", hd, err)
 				} else if e.madeHere(hd); e.demo {

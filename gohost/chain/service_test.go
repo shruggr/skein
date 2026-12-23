@@ -559,7 +559,7 @@ func TestCommitSameTransactionRace(t *testing.T) {
 	})
 }
 
-// A proof (the proof half of the old TestRejectAndProof; a rejection is the chain instance's, tested
+// A proof (the proof half of the old TestRejectAndProof; a rejection is the host's, tested
 // in the host): a child named with its held parent by txid alone is taken; a merkle path of the
 // parent under our header proves it (chain/proof/tx/<txid> and its spends stated); the child stays
 // unproven (no spend fact of the parent's output); a proof of one not held is ErrUnknown, a bad path

@@ -8,7 +8,7 @@
 //     the transaction and each unproven ancestor the chain holds get a row (in memory and in the
 //     service's own list in host records); told a save of the chain's that makes the transaction
 //     proven (a proof given, or the header its proof's root is: chain.Service.ProvenBy), the row
-//     settles; a rejection the `chain` instance's intake took (200) settles it too. At
+//     settles; a rejection settles it too, once the host keeps it. At
 //     Start the list is read; a row's `since` is when it was told or read in this run.
 //   - the SENDER posts each queued transaction through go-sdk's transaction.Broadcaster (the setting;
 //     go-sdk's broadcaster.Arc first), in Extended Format built from the chain's own transactions
@@ -16,8 +16,8 @@
 //     post is retried with back-off; it is never a rejection.
 //   - the INTAKE takes one status at a time (Take: txid, status word, optional merkle path): a path
 //     (MINED / IMMUTABLE) is offered to the chain as a proof (chain.Service.OfferProof); a rejection
-//     word (REJECTED, INVALID, MALFORMED) a signed request to the `chain` instance's intake, with the
-//     broadcaster's own key (host.Host.Reject: POST /chain/reject). Arcade's stream (arcadeclient Subscribe, then GetStatus for a
+//     word (REJECTED, INVALID, MALFORMED) is given to the host, which signs it with the broadcaster's
+//     own key for every instance holding the transaction (host.Host.Reject). Arcade's stream (arcadeclient Subscribe, then GetStatus for a
 //     terminal status) feeds it now; web callbacks can feed the same Take later.
 //   - the RECONCILE asks the status of every queued transaction (arcadeclient GetStatus) at start and
 //     periodically, so a status the stream lost is taken, and a transaction Arcade never got is posted

@@ -15,6 +15,7 @@ package host
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -298,10 +299,12 @@ func (h *Host) start(ctx context.Context) error {
 	if err := h.startHosting(ctx); err != nil {
 		return err
 	}
-	// 8a. The chain instance (chaininst.go): booted on a fresh home, else run.
-	if err := h.startChainInstance(ctx); err != nil {
-		return err
+	// 8a. The broadcaster's public key: what root of an instance made before grants chain.status to.
+	bk, err := h.BroadcastKey(ctx)
+	if err != nil {
+		return fmt.Errorf("host: the broadcaster's key: %w", err)
 	}
+	h.log.Info("host: the broadcaster's key, granted "+RejectRole+" in every instance the host makes", "key", hex.EncodeToString(bk))
 	// 9. The host instance's facts told from now on (each handle's latest applied), and the tool
 	// started: each durable service told the saves since its progress (what a stop or a crash left is
 	// caught up), then what was saved during this start, then each save as it is reported.
@@ -309,6 +312,9 @@ func (h *Host) start(ctx context.Context) error {
 	h.hostingCancel = cancel
 	h.hostingDone.Add(1)
 	go h.hostingLoop(hctx)
+	if err := h.cs.Start(h.tool); err != nil {
+		return fmt.Errorf("host: starting the chain status service: %w", err)
+	}
 	if err := h.tool.Start(); err != nil {
 		return fmt.Errorf("host: starting the services: %w", err)
 	}

@@ -114,7 +114,8 @@ A new design in place of the released line; it does not read the released stores
   call's input holds no `now` and no `self`. The SDK's `sk.Arrival` has no `at` and the contexts no
   `self`; every context has `context()` and `now()` (the clock, in ms).
 - One native Go host, `skein` (`gohost/`), with a host instance that makes, stops, starts and removes
-  instances, and a chain instance.
+  instances. The broadcaster's rejection of a transaction, signed once with its own key, goes straight
+  to every instance holding the transaction; each is born granting `chain.status` to that key.
 - Docs rewritten: MODEL.md, APPS.md, HOST.md (new), CHAIN.md, the README and the image READMEs.
 
 ## 0.9.1

@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 	"time"
 
@@ -48,9 +47,8 @@ func isRejection(w string) bool { return w == "REJECTED" || w == "INVALID" || w 
 func isMined(w string) bool { return w == "MINED" || w == "IMMUTABLE" }
 
 // Take: the one intake of a status. A merkle path is offered to the chain as a proof, once (the chain
-// records it under the root it proves, its header there or not); a rejection word is a signed
-// request to the chain instance with the broadcaster's own key (reject). Every
-// other status changes nothing (it marks the transaction taken by the broadcaster). Any status releases
+// records it under the root it proves, its header there or not); a rejection word is given to
+// the host, which signs it with the broadcaster's own key (reject). Every other status changes nothing (it marks the transaction taken by the broadcaster). Any status releases
 // the waits on the transaction (taken.go): a rejection word as refused, any other as taken. The error:
 // the chain could not be asked (the status is not lost: the next reconcile asks again).
 func (s *Service) Take(ctx context.Context, st Status) error {
@@ -93,16 +91,12 @@ func (s *Service) offer(ctx context.Context, txid chainhash.Hash, path []byte, h
 	return nil
 }
 
-// reject: the broadcaster's rejection word to the `chain` instance's intake (host.Host.Reject: POST
-// /chain/reject, signed with the broadcaster's own key; the chain app there states the signed
-// rejection statement the chain-status service delivers to every follower). Its 200 settles the row
-// (removed from the list and from memory); any other answer is an error (the next reconcile asks
-// again).
+// reject: the broadcaster's rejection word given to the host (host.Host.Reject: signed once with the
+// broadcaster's own key, kept, and handed by the chain-status service to every instance holding the
+// transaction). Once kept, the row settles (removed from the list and from memory); an error leaves it
+// (the next reconcile asks again).
 func (s *Service) reject(ctx context.Context, txid chainhash.Hash, word string) error {
-	status, body, err := s.h.Reject(ctx, txid, word)
-	if err == nil && status != http.StatusOK {
-		err = fmt.Errorf("the chain instance answered %d: %s", status, body)
-	}
+	err := s.h.Reject(ctx, txid, word)
 	if err == nil {
 		t := txid.String()
 		s.mu.Lock()
@@ -119,7 +113,7 @@ func (s *Service) reject(ctx context.Context, txid chainhash.Hash, word string) 
 	if err != nil {
 		return fmt.Errorf("broadcast: rejecting %s: %w", txid, err)
 	}
-	s.log.Info("broadcast: rejected at the chain instance", "txid", txid.String(), "txStatus", word)
+	s.log.Info("broadcast: rejected", "txid", txid.String(), "txStatus", word)
 	return nil
 }
 

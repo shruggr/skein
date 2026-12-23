@@ -29,7 +29,7 @@ skein-onboard. Nothing of it is released. The released line (0.9.x, CHANGES.md) 
 and does not read these stores.
 
 Built and tested: the wasm kernel and its one call; steps and the route table as facts; the native Go
-host with the host instance and the chain instance; a row names its door (`kernel.brc104`, the default
+host with the host instance; a row names its door (`kernel.brc104`, the default
 `kernel.full`, or an app's), the host only routing; the chain
 (submit; the chain app with its one function `chain.beef`, a check and a step alike, a passing
 submit recording `chain/tx/<txid>` for each transaction of the BEEF, and the host's proofs, headers,
@@ -48,7 +48,6 @@ Not built, or open:
 Unsettled (built, subject to change):
 
 - `chain` as a source for `facts` and for subscriptions;
-- the chain instance and its rejection statement `chain/rejected/<txid>`;
 - a host service's answer as an arrival for a waiting thread: `srv` has no answer today;
 - attestations between instances;
 - that the gohost package `pool` ties the general wiring (the services `due`, `follow`,
@@ -97,7 +96,7 @@ image with the worked app of [APPS.md](docs/APPS.md), and calls the app. You nee
    ```
 
    The first start makes `/tmp/skein-demo/master.key` (every instance's key is derived from it) and the
-   instances `host` and `chain`, both unclaimed.
+   instance `host`, unclaimed.
 
 5. Claim the host instance and create an instance. Both are BRC-104 signed requests to the host
    instance at its own host name, `host.localhost`. This Go program does both with a fresh random key

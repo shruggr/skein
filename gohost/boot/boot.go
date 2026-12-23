@@ -251,7 +251,7 @@ func (m *Maker) made(handle string) (Instance, error) {
 
 // Apps: the apps a first step installed — its `kernel/head/<app>/app` facts, one per app the image
 // installed (kernel-zig/src/boot_rules.zig), the app `kernel` among them when the image carried a kernel
-// (plan-ka-kernelcode K-N4; the chain instance's image has no other), sorted.
+// (plan-ka-kernelcode K-N4), sorted.
 func Apps(first store.SettledStep) []string {
 	apps := []string{}
 	for _, name := range first.Facts {

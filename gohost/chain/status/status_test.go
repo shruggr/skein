@@ -25,9 +25,7 @@ import (
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
 
-	"github.com/shruggr/skein/gohost/boot"
 	"github.com/shruggr/skein/gohost/chain"
-	"github.com/shruggr/skein/gohost/chainimage"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/due"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
@@ -90,8 +88,8 @@ type delivered struct {
 
 // world: a pool over s with the chain service and a wallet (the host's keys over a master key made
 // for the test, the signer module answering); the store's saves told to the status service and the
-// due service by a tell.Tool (replaceable: a restart); instances of txstatus over the chain app, and
-// the `chain` instance from the stock host's chain image.
+// due service by a tell.Tool (replaceable: a restart); instances of txstatus over the chain app, their
+// chain.status granted to bk, the broadcaster's key.
 type world struct {
 	t       *testing.T
 	ctx     context.Context
@@ -100,6 +98,7 @@ type world struct {
 	c       *chaintest.Chain
 	p       *pool.Pool
 	ks      *keys.Keys
+	bk      *ec.PrivateKey
 	st      atomic.Pointer[Service]
 	du      atomic.Pointer[due.Runner]
 	tl      atomic.Pointer[tell.Tool]
@@ -119,6 +118,9 @@ func newWorld(t *testing.T, s store.Engine) *world {
 	t.Cleanup(func() { w.svc.Close() })
 	master, err := ec.NewPrivateKey()
 	if err != nil {
+		t.Fatal(err)
+	}
+	if w.bk, err = ec.NewPrivateKey(); err != nil {
 		t.Fatal(err)
 	}
 	sg, err := signer.New(e.Runtime(), signerwasm.Bytes())
@@ -176,6 +178,9 @@ func (w *world) service() {
 	w.st.Store(st)
 	w.du.Store(d)
 	w.tl.Store(tl)
+	if err := st.Start(tl); err != nil {
+		w.t.Fatal(err)
+	}
 	if err := tl.Start(); err != nil {
 		w.t.Fatal(err)
 	}
@@ -221,14 +226,10 @@ func spendPath(txid chainhash.Hash, vout uint32) string {
 }
 
 // boot: h made from images/default with the chain app and txstatus installed, chain.status granted
-// to the `chain` instance's identity key (as the host grants it: its rejection statements).
+// to the broadcaster's key (as the host grants it at every make).
 func (w *world) boot(h string) {
 	w.t.Helper()
-	ck, err := w.ks.Identity(ChainInstance)
-	if err != nil {
-		w.t.Fatal(err)
-	}
-	given, in := txstatusImage(w.t, h, ck)
+	given, in := txstatusImage(w.t, h, w.bk.PubKey().Compressed())
 	if out, err := w.p.Image(w.ctx, h, kernelwasm.Bytes(), given, in, time.Unix(1764547200, 0)); err != nil || !out.Wrote {
 		w.t.Fatalf("the image of %s: %+v %v", h, out, err)
 	}
@@ -301,40 +302,43 @@ func txstatusImage(t testing.TB, handle string, statusKey []byte) (map[string][]
 	return given, in
 }
 
-// bootChainInstance: the `chain` instance made from the stock host's chain image (gohost/chainimage)
-// as the host makes it (boot.Maker, its identity the host keys' for the handle), chain.status granted
-// to bk (the broadcaster's key).
-func (w *world) bootChainInstance(bk *ec.PrivateKey) {
+// reject: the broadcaster's rejection of txid as the host makes it (host.Host.Reject): POST
+// /chain/rejected/<txid>, dag-cbor {txid, reason}, signed by bk to anyone, given to the service. The
+// signed record's bytes.
+func (w *world) reject(bk *ec.PrivateKey, txid chainhash.Hash, reason string) []byte {
 	w.t.Helper()
-	m := boot.New(boot.Config{Pool: w.p, Store: w.s, Keys: w.ks, Kernel: kernelwasm.Bytes()})
-	if _, err := m.Make(w.ctx, ChainInstance, chainimage.Image(), map[string][]string{"chain.status": {hex.EncodeToString(bk.PubKey().Compressed())}}); err != nil {
+	b := w.signedRejection(bk, txid, reason)
+	if err := w.st.Load().Reject(txid, b); err != nil {
 		w.t.Fatal(err)
 	}
+	return b
 }
 
-// reject: the broadcaster's rejection of txid as the host sends it (host.Host.Reject): POST
-// /chain/reject, dag-cbor {txid, reason}, signed by bk to the `chain` instance; entered (its view
-// pass and job). The intake's statement is made by the due service's calls (its signing thread).
-func (w *world) reject(bk *ec.PrivateKey, txid chainhash.Hash, reason string) {
+func (w *world) signedRejection(bk *ec.PrivateKey, txid chainhash.Hash, reason string) []byte {
 	w.t.Helper()
 	wl, err := wallet.NewCompletedProtoWallet(bk)
 	if err != nil {
 		w.t.Fatal(err)
 	}
-	ck, err := w.ks.Identity(ChainInstance)
+	rec := front.Record{Method: http.MethodPost, Path: RejectPath + txid.String(), Headers: map[string]string{"content-type": "application/cbor"},
+		Body: dagcbor.MustEncode(map[string]any{"txid": txid.String(), "reason": reason})}
+	if rec.Signature, err = signed.Signature(w.ctx, wl, nil, rec.Payload()); err != nil {
+		w.t.Fatal(err)
+	}
+	return dagcbor.MustEncode(map[string]any{"kind": "request", "payload": rec.Payload(), "signature": rec.Signature})
+}
+
+// owed: the instances txid's kept rejection is owed to; nil, false: none kept.
+func (w *world) owed(txid chainhash.Hash) ([]string, bool) {
+	w.t.Helper()
+	r, err := readRejection(w.tl.Load().List(Name), txid)
 	if err != nil {
 		w.t.Fatal(err)
 	}
-	rec := front.Record{Method: http.MethodPost, Path: "/chain/reject", Headers: map[string]string{"content-type": "application/cbor"},
-		Body: dagcbor.MustEncode(map[string]any{"txid": txid.String(), "reason": reason})}
-	if rec.Signature, err = signed.Signature(w.ctx, wl, ck, rec.Payload()); err != nil {
-		w.t.Fatal(err)
+	if r == nil {
+		return nil, false
 	}
-	r := map[string]any{"kind": "request", "payload": rec.Payload(), "signature": rec.Signature}
-	e, err := w.p.Enter(w.ctx, ChainInstance, map[string]any{"request": map[string]any{"record": r}}, time.Now())
-	if err != nil || !e.Wrote {
-		w.t.Fatalf("the rejection: %v %v", shown(e), err)
-	}
+	return r.owed, true
 }
 
 // request: a request's arrival and its time (each its own second).
@@ -1223,15 +1227,10 @@ func (w *world) heard(h string, txid chainhash.Hash) []map[string]any {
 // updates reach the instance as requests to the chain app's routes: each proof message is taken
 // (chain/proof stated); a spend of A's output by another instance, mined: the spend message
 // (chain/spend stated); a rejection of a third transaction C, also submitted from a step: the
-// rejection statement (chain/tx zeros, the app's class hears "zero").
+// signed rejection (chain/tx zeros, the app's class hears "zero").
 func TestStepSubmitRecordsAndHearsUpdates(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
-		bk, err := ec.NewPrivateKey()
-		if err != nil {
-			t.Fatal(err)
-		}
-		w.bootChainInstance(bk)
 		f := w.funded(3)
 		w.boot("ts")
 		a, b, c := w.c.Spend(f, 0, 900, nil), w.c.Spend(f, 1, 900, nil), w.c.Spend(f, 2, 900, nil)
@@ -1284,7 +1283,7 @@ func TestStepSubmitRecordsAndHearsUpdates(t *testing.T) {
 		}
 		w.waitVersions("ts", FollowName(*c.TxID()), 1)
 		w.quiet()
-		w.reject(bk, *c.TxID(), "REJECTED")
+		w.reject(w.bk, *c.TxID(), "REJECTED")
 		if fs := w.waitVersions("ts", FollowName(*c.TxID()), 2); !chain.IsZero(fs[1]) {
 			t.Fatalf("C after the rejection: %v", fs)
 		}
@@ -1418,65 +1417,42 @@ func TestSharedBlocksTwoWriters(t *testing.T) {
 	})
 }
 
-// A REJECTION: the broadcaster's rejection of a transaction two instances follow, handed to the
-// `chain` instance (its intake POST /chain/reject, signed by the broadcaster's key) is made there into
-// one signed statement, chain/rejected/<txid>; the service delivers it AS IS to each follower once:
-// taken (role chain.status: the `chain` instance's key), each chain/tx restated as the zero hash.
-// The same statement again is refused (409 ERR_REPLAYED), nothing written; every save told again
-// writes nothing; another statement of it (another reason) is taken and commits nothing. An instance that begins following the transaction after it is rejected is handed
-// the statement by the catch-up. The transaction mined after all: the proof message shows the
-// rejection wrong, and chain/tx is stated again (the transaction's block) with chain/proof.
+// A REJECTION: the broadcaster's rejection of a transaction two instances follow, one request signed
+// once with the broadcaster's key, is handed AS IS to each follower once: taken (role chain.status:
+// the broadcaster's key), each chain/tx restated as the zero hash, nothing owed any more. The same
+// request again is refused (409 ERR_REPLAYED), nothing written; every save told again writes nothing;
+// another rejection of it (another reason) is taken and commits nothing; one signed by a key without
+// the role is refused (403) and changes nothing. An instance that begins following the transaction
+// after it is rejected is handed the kept one by the catch-up. The transaction mined after all: the
+// proof message shows the rejection wrong, and chain/tx is stated again (the transaction's block) with
+// chain/proof.
 func TestRejection(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
-		bk, err := ec.NewPrivateKey()
-		if err != nil {
-			t.Fatal(err)
-		}
-		w.bootChainInstance(bk)
-		f := w.funded(1)
+		f := w.funded(2)
 		tx := w.c.Spend(f, 0, 900, nil)
 		for _, h := range []string{"a", "b"} {
 			w.boot(h)
 			w.submit(h, tx)
 		}
 		w.quiet()
-		w.reject(bk, *tx.TxID(), "REJECTED")
+		raw := w.reject(w.bk, *tx.TxID(), "REJECTED")
 		for _, h := range []string{"a", "b"} {
 			if fs := w.waitVersions(h, FollowName(*tx.TxID()), 2); !chain.IsZero(fs[1]) {
 				t.Fatalf("%s: the rejection's restatement %s", h, fs[1])
 			}
 		}
 		w.quiet()
-		path := RejectedPrefix + tx.TxID().String()
-		var rec cid.Cid
-		if err := w.p.View(w.ctx, ChainInstance, func(v store.View) error {
-			fa, ok, err := store.Latest(v, path)
-			if err != nil || !ok {
-				return fmt.Errorf("no statement: %v", err)
-			}
-			rec = fa.Record
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
+		path := RejectPath + tx.TxID().String()
 		for _, h := range []string{"a", "b"} {
 			if ds := w.deliveries(h, path); len(ds) != 1 || ds[0].path != path || taken(ds) != 1 {
 				t.Fatalf("%s: %+v, want the statement once", h, ds)
 			}
 		}
-		// The same statement again: refused, nothing written.
-		var raw []byte
-		if err := w.p.View(w.ctx, ChainInstance, func(v store.View) error {
-			b, ok, err := v.Get(rec.Bytes())
-			if err != nil || !ok {
-				return fmt.Errorf("no record: %v", err)
-			}
-			raw = b
-			return nil
-		}); err != nil {
-			t.Fatal(err)
+		if o, ok := w.owed(*tx.TxID()); !ok || len(o) != 0 {
+			t.Fatalf("owed after the deliveries: %v %v", o, ok)
 		}
+		// The same request again: refused, nothing written.
 		steps := w.steps("a")
 		if code := w.deliver("a", dagcbor.Raw(raw)); code != "ERR_REPLAYED" {
 			t.Fatalf("the statement again: %q", code)
@@ -1497,13 +1473,12 @@ func TestRejection(t *testing.T) {
 				t.Fatalf("%s: a repeat stated: %d chain facts, were %d (%+v)", h, got, was, w.got[n:])
 			}
 		}
-		// Another rejection of it (another reason: another statement, another request): it changes
+		// Another rejection of it (another reason: another request): it changes
 		// nothing at a and b, so it is taken and commits nothing.
 		steps = w.steps("a")
 		stepsB := w.steps("b")
 		n = len(w.got)
-		w.reject(bk, *tx.TxID(), "INVALID")
-		w.waitVersions(ChainInstance, path, 2)
+		w.reject(w.bk, *tx.TxID(), "INVALID")
 		w.quiet()
 		var again int
 		for _, d := range w.got[n:] {
@@ -1518,7 +1493,24 @@ func TestRejection(t *testing.T) {
 		if w.steps("a") != steps || w.steps("b") != stepsB || len(w.follows("a", *tx.TxID())) != 2 {
 			t.Fatal("a rejection that changes nothing wrote")
 		}
-		// A follower from now on: the catch-up hands it the statement.
+		// Signed by a key without the role: refused at each, the delivery ended.
+		other, err := ec.NewPrivateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tz := w.c.Spend(f, 1, 900, nil)
+		w.submit("a", tz)
+		w.quiet()
+		n = len(w.got)
+		w.reject(other, *tz.TxID(), "REJECTED")
+		w.quiet()
+		if ds := w.got[n:]; len(ds) != 1 || ds[0].handle != "a" || ds[0].err != nil || ds[0].code == "" {
+			t.Fatalf("a rejection by a key without the role: %+v", ds)
+		}
+		if o, ok := w.owed(*tz.TxID()); !ok || len(o) != 0 || len(w.follows("a", *tz.TxID())) != 1 {
+			t.Fatalf("after it: owed %v %v, %v", o, ok, w.follows("a", *tz.TxID()))
+		}
+		// A follower from now on: the catch-up hands it the kept one.
 		w.boot("c")
 		w.submit("c", tx)
 		if fs := w.waitVersions("c", FollowName(*tx.TxID()), 2); !chain.IsZero(fs[1]) {
@@ -1538,6 +1530,108 @@ func TestRejection(t *testing.T) {
 			if ps := w.waitVersions(h, proofName(*tx.TxID()), 1); chain.IsZero(ps[0]) {
 				t.Fatalf("%s: the proof: %v", h, ps)
 			}
+		}
+	})
+}
+
+// A REJECTION OWED TO A STOPPED INSTANCE stays in its row, over a restart of the service too, and is
+// taken at the instance's start, once; the one that runs took it at once. An instance that is gone (its
+// set deleted, its name still among the store's holders) is owed nothing.
+func TestRejectionOwedToStopped(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		f := w.funded(1)
+		tx := w.c.Spend(f, 0, 900, nil)
+		for _, h := range []string{"a", "b", "gone"} {
+			w.boot(h)
+			w.submit(h, tx)
+		}
+		w.quiet()
+		for _, h := range []string{"b", "gone"} {
+			w.stopped.Store(h, true)
+			w.tl.Load().Stopped(h)
+		}
+		if err := s.DeleteSet("gone"); err != nil {
+			t.Fatal(err)
+		}
+		w.reject(w.bk, *tx.TxID(), "REJECTED")
+		w.waitVersions("a", FollowName(*tx.TxID()), 2)
+		w.waitFor("owed to b alone", func() bool {
+			o, _ := w.owed(*tx.TxID())
+			return len(o) == 1 && o[0] == "b"
+		})
+		w.service() // a restart: b still does not run
+		w.quiet()
+		if o, _ := w.owed(*tx.TxID()); len(o) != 1 || o[0] != "b" {
+			t.Fatalf("owed after a restart: %v", o)
+		}
+		if fs := w.follows("b", *tx.TxID()); len(fs) != 1 {
+			t.Fatalf("b, stopped: %v", fs)
+		}
+		w.stopped.Delete("b")
+		w.tl.Load().Started("b")
+		if fs := w.waitVersions("b", FollowName(*tx.TxID()), 2); !chain.IsZero(fs[1]) {
+			t.Fatalf("b, started: %v", fs)
+		}
+		w.waitFor("nothing owed", func() bool { o, _ := w.owed(*tx.TxID()); return len(o) == 0 })
+		if ds := w.deliveries("b", RejectPath); taken(ds) != 1 {
+			t.Fatalf("b: %+v, want it taken once", ds)
+		}
+	})
+}
+
+// A CRASH BETWEEN THE ROW AND THE DELIVERY: the next start delivers it.
+func TestRejectionCrashRedelivers(t *testing.T) {
+	s := openPebble(t, t.TempDir())
+	w := newWorld(t, s)
+	f := w.funded(1)
+	w.boot("ts")
+	tx := w.c.Spend(f, 0, 900, nil)
+	w.submit("ts", tx)
+	w.quiet()
+	release := holdTurn(t, w.p, "ts")
+	w.reject(w.bk, *tx.TxID(), "REJECTED")
+	w.close() // the crash: the delivery never ended
+	release()
+	if o, _ := w.owed(*tx.TxID()); len(o) != 1 || len(w.follows("ts", *tx.TxID())) != 1 {
+		t.Fatalf("before the restart: owed %v, %v", o, w.follows("ts", *tx.TxID()))
+	}
+	w.service()
+	if fs := w.waitVersions("ts", FollowName(*tx.TxID()), 2); !chain.IsZero(fs[1]) {
+		t.Fatalf("after the restart: %v", fs)
+	}
+	w.waitFor("nothing owed", func() bool { o, _ := w.owed(*tx.TxID()); return len(o) == 0 })
+}
+
+// REJECTED, SUBMITTED AGAIN, REJECTED AGAIN: the second submit states the transaction again; a restart
+// then zeroes nothing (no rejection is owed, though a second one that changed nothing at ts is kept);
+// the next rejection, a request of its own, zeroes it again.
+func TestRejectedSubmittedAgain(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		f := w.funded(1)
+		w.boot("ts")
+		tx := w.c.Spend(f, 0, 900, nil)
+		w.submit("ts", tx)
+		w.quiet()
+		w.reject(w.bk, *tx.TxID(), "REJECTED")
+		w.waitVersions("ts", FollowName(*tx.TxID()), 2)
+		w.reject(w.bk, *tx.TxID(), "REJECTED") // nothing to state: not admitted at ts
+		w.waitFor("nothing owed", func() bool { o, _ := w.owed(*tx.TxID()); return len(o) == 0 })
+		w.quiet()
+		// by the other route: the same unsigned request again is the same thread, no new submit
+		if e := w.commit("ts", "/txstatus/make", chaintest.BEEF(t, tx)); !e.Wrote {
+			t.Fatalf("submitted again: %v", shown(e))
+		}
+		w.waitVersions("ts", FollowName(*tx.TxID()), 3)
+		w.service()
+		w.quiet()
+		if fs := w.follows("ts", *tx.TxID()); len(fs) != 3 || !fs[2].Equals(chain.TxCID(*tx.TxID())) {
+			t.Fatalf("submitted again, after a restart: %v", fs)
+		}
+		w.reject(w.bk, *tx.TxID(), "REJECTED")
+		if fs := w.waitVersions("ts", FollowName(*tx.TxID()), 4); !chain.IsZero(fs[3]) {
+			t.Fatalf("rejected again: %v", fs)
 		}
 	})
 }

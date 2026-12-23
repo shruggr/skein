@@ -3,7 +3,6 @@ package slice
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,7 +22,6 @@ import (
 	chainstatus "github.com/shruggr/skein/gohost/chain/status"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/host"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/tell"
 	"github.com/shruggr/skein/gohost/testsupport/arctest"
@@ -37,7 +35,7 @@ import (
 // installs first; its subscription delivered by the follower). go-sdk's ARC client posts; 1sat-stack's
 // arcadeclient reads the status and the stream; the host's tool tells the broadcast service the
 // instances' follow facts saved (a transaction the chain holds no proof of: sent) and the chain's
-// proof facts (settled), and the service gives the chain proofs and the chain instance rejections.
+// proof facts (settled), and the service gives the chain proofs and the host rejections.
 
 const arcToken = "test-callback-token"
 
@@ -183,34 +181,14 @@ func (e *env) waitProven(tx *transaction.Transaction, height uint64) {
 	})
 }
 
-// rejection: the body {txid, reason} of the chain instance's latest rejection statement of tx
-// (chain/rejected/<txid>: the signed request record its intake stated); nil: none.
-func (e *env) rejection(tx *transaction.Transaction) map[string]any {
+// rejection: the reason of the rejection of tx the host keeps; "": none.
+func (e *env) rejection(tx *transaction.Transaction) string {
 	e.t.Helper()
-	var body map[string]any
-	if err := e.h.Pool().View(context.Background(), host.ChainInstance, func(v store.View) error {
-		f, ok, err := store.Latest(v, "chain/rejected/"+hexID(tx))
-		if err != nil || !ok {
-			return err
-		}
-		b, ok, err := v.Get(f.Record.Bytes())
-		if err != nil || !ok {
-			return fmt.Errorf("the rejection record %s: %v %v", f.Record, ok, err)
-		}
-		rec, err := dagcbor.Map(b)
-		if err != nil {
-			return err
-		}
-		pl, _ := rec["payload"].(map[string]any)
-		raw, _ := pl["body"].([]byte)
-		if body, err = dagcbor.Map(raw); err != nil {
-			return fmt.Errorf("the rejection's body: %w", err)
-		}
-		return nil
-	}); err != nil {
+	why, _, err := e.h.Rejected(*tx.TxID())
+	if err != nil {
 		e.t.Fatal(err)
 	}
-	return body
+	return why
 }
 
 // recorded: what the instance ts recorded of tx (GET /txstatus/tx/<hex>): {txid, submitted, followed,
@@ -453,10 +431,9 @@ func TestBroadcastStepSubmit(t *testing.T) {
 	})
 }
 
-// N1: REJECTED by the broadcaster is the host's Reject (the broadcaster's word, signed, to the chain
-// instance's intake /chain/reject): the chain instance states the rejection and its word
-// (chain/rejected/<txid>), the chain-status service hands it to the instance, whose chain app zeroes
-// its follow fact, and it hears it; a "retry later" answer is posted again and never rejected; a
+// N1: REJECTED by the broadcaster is the host's Reject (the broadcaster's word, signed with its key):
+// the host keeps it and its word, the chain-status service hands it to the instance, whose chain app
+// zeroes its follow fact, and it hears it; a "retry later" answer is posted again and never rejected; a
 // rejection of a proven transaction changes nothing at the instance (its chain app states nothing).
 func TestBroadcastRejected(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
@@ -472,9 +449,9 @@ func TestBroadcastRejected(t *testing.T) {
 		bad := e.plain(f, 0)
 		a.Answer(hexID(bad), arctest.Invalid)
 		e.send(bad)
-		eventually(t, time.Minute, "the rejection stated", func() bool { return e.rejection(bad) != nil })
-		if r := e.rejection(bad); r["reason"] != "REJECTED" || r["txid"] != hexID(bad) {
-			t.Fatalf("the rejection: %v", r)
+		eventually(t, time.Minute, "the rejection kept", func() bool { return e.rejection(bad) != "" })
+		if r := e.rejection(bad); r != "REJECTED" {
+			t.Fatalf("the rejection: %q", r)
 		}
 		e.waitRecorded(bad, zeroed)
 
@@ -487,7 +464,7 @@ func TestBroadcastRejected(t *testing.T) {
 		a.Answer(hexID(nf), arctest.Busy)
 		n := len(postsOf(a, nf))
 		eventually(t, time.Minute, "posted again while busy", func() bool { return len(postsOf(a, nf)) >= n+2 })
-		if !e.unproven(nf) || e.rejection(nf) != nil {
+		if !e.unproven(nf) || e.rejection(nf) != "" {
 			t.Fatalf("a retry-later transaction: held unproven %v, rejected %v", e.unproven(nf), e.rejection(nf))
 		}
 		a.Answer(hexID(nf), arctest.Accept)
