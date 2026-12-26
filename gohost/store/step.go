@@ -26,6 +26,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"sort"
 
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
@@ -363,6 +364,67 @@ func LatestUnder(s Store, prefix string) ([]FactAt, error) {
 		} else {
 			out = append(out, f)
 		}
+	}
+	return out, nil
+}
+
+// FactsQuery: a read of the facts under a name, or under every name a prefix starts: the kernel's
+// `facts` query (kernel-zig/src/program.zig eventsQueryOf).
+type FactsQuery struct {
+	Name      string
+	Prefix    bool // Name is a prefix
+	HasAfter  bool // only the versions strictly after (AfterTick, AfterI)
+	AfterTick int64
+	AfterI    int64
+	Limit     int  // the first Limit rows; 0: all
+	Latest    bool // only each name's newest version
+}
+
+// Facts: q's rows in version order across names, newest last — the kernel's own read
+// (kernel-zig/src/index.zig eventsRead), row for row. Two names stated at one version (a step's
+// `kernel/step` and `kernel/thread/<T>`) come in name order, and an `after` naming that version
+// passes both, as in the kernel. One name reads only the keys it answers (the newest, or a page); a
+// prefix is read whole.
+func Facts(s Store, q FactsQuery) ([]FactAt, error) {
+	lo := FactPrefix(q.Name, !q.Prefix)
+	hi := prefixEnd(lo)
+	limit, reverse := 0, false
+	if !q.Prefix {
+		if q.HasAfter { // the least key past that version's
+			lo = append(InstanceFactKey(q.Name, q.AfterTick, q.AfterI), 0)
+		}
+		if q.Latest {
+			limit, reverse = 1, true
+		} else {
+			limit = q.Limit
+		}
+	}
+	kvs, err := s.Keys(lo, hi, limit, reverse)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]FactAt, 0, len(kvs))
+	for _, kv := range kvs {
+		f, err := factAt(kv)
+		if err != nil {
+			return nil, err
+		}
+		if q.HasAfter && (f.Tick < q.AfterTick || f.Tick == q.AfterTick && f.I <= q.AfterI) {
+			continue
+		}
+		// The keys come by name, then version: the last of a name replaces the one before.
+		if n := len(out); q.Latest && n > 0 && out[n-1].Name == f.Name {
+			out[n-1] = f
+			continue
+		}
+		out = append(out, f)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		return a.Tick < b.Tick || a.Tick == b.Tick && a.I < b.I
+	})
+	if q.Limit > 0 && len(out) > q.Limit {
+		out = out[:q.Limit]
 	}
 	return out, nil
 }

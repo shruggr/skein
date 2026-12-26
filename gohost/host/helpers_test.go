@@ -262,6 +262,7 @@ type opt struct {
 	keyName    string            // Config.KeyName (a shared host's one name)
 	images     map[string]string // Config.Images (the images a create may name)
 	hostInst   string            // Config.HostInstance
+	facts      bool              // Config.Facts
 }
 
 func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
@@ -281,7 +282,7 @@ func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
 	}
 	v.cfg = Config{Home: home, Network: Regtest, Listen: listen, Runtime: b.New, Kernels: 4, Log: log,
 		Services: append([]tell.Service{v.rec.service()}, o.services...), AnswerWait: o.answerWait, RequestTimeout: o.reqTimeout, HostNames: o.hostNames, DefaultInstance: o.dflt, KeyName: o.keyName,
-		Images: o.images, HostInstance: o.hostInst}
+		Images: o.images, HostInstance: o.hostInst, Facts: o.facts}
 	v.start()
 	t.Cleanup(func() { v.stop() })
 	return v

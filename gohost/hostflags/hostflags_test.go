@@ -329,3 +329,19 @@ func TestAnswerWaitFlag(t *testing.T) {
 		t.Fatalf("-answer-wait 5s: %v", w)
 	}
 }
+
+// -facts: off unless given; given, the host's Config.Facts.
+func TestFactsFlag(t *testing.T) {
+	parse := func(args ...string) bool {
+		fl := flag.NewFlagSet("run", flag.ContinueOnError)
+		fl.SetOutput(io.Discard)
+		r := Register(fl, t.TempDir())
+		if err := fl.Parse(append([]string{"-network", "regtest"}, args...)); err != nil {
+			t.Fatal(err)
+		}
+		return r.Config(slog.New(slog.NewTextHandler(io.Discard, nil))).Facts
+	}
+	if parse() || !parse("-facts") || parse("-facts=false") {
+		t.Fatalf("none %v, -facts %v, -facts=false %v", parse(), parse("-facts"), parse("-facts=false"))
+	}
+}

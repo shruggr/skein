@@ -108,6 +108,42 @@ calling the kernel. An instance's origin is `-instance-origin` (default `http://
 `-origin` is the host's own (default `http://127.0.0.1:{port}`).
 <!-- gohost/front/card.go; hostflags -->
 
+## Reading an instance's facts
+
+Off by default. A host started with `-facts` answers `GET /.well-known/skein/facts` at an instance with
+that instance's facts, without calling the kernel; nothing is recorded. There is no check of who asks:
+**anyone who can reach the host can read every fact of every running instance**, the stored requests
+with their headers and bodies included, and so can a web page open in a browser that can reach it (the
+answers carry the CORS headers), or a libp2p peer on a host started with `-p2p-listen`. Without the flag
+the path goes to the instance like any other.
+
+| parameter | meaning |
+|---|---|
+| `name=` or `prefix=` | the facts of exactly this name, or of every name that starts with this (`prefix=` alone: every fact) |
+| `after=<tick>.<i>` | only versions after this one |
+| `limit=<n>` | the first n rows; without it, all of them |
+| `latest=true` | only each name's newest version |
+| `id=<content ID>` | one block the instance holds, in place of `name` or `prefix` |
+
+```
+curl 'http://127.0.0.1:8080/@demo/.well-known/skein/facts?prefix=kernel/route&latest=true'
+```
+
+The answer is `[{name, version: {tick, i}, record, id}]`, newest last, the same rows an app's `facts`
+gives; for `id`, `[{id, record}]`; `[]` when there is nothing. It is DAG-JSON: bytes are
+`{"/": {"bytes": "<base64>"}}`, a link to a block is `{"/": "<ID>"}`. A bad query is `400
+ERR_BAD_REQUEST`; a stopped instance is `404 ERR_NO_INSTANCE`.
+
+A record is shown as it is stored. A step (`kernel/step`, `kernel/thread/<thread>`) holds links to its
+request and its answer: read those with `id`. A typed fact is its type's stored form. A file tree is
+`null`, with its ID; `id` gives such a block's bytes.
+
+- Two facts can have the same version: a step is stated under both `kernel/step` and
+  `kernel/thread/<thread>`. When a page of a prefix ends between them, `after` skips the second.
+- An integer that does not fit in 64 signed bits cannot be written: a read whose rows include one is
+  `500 ERR_HOST`, and the host's log names the fact.
+<!-- gohost/front/facts.go; store/step.go Facts -->
+
 ## Requests and answers
 
 The host only routes: it hands every request to the kernel whole (method, path, query, every header
@@ -189,6 +225,11 @@ Images and naming:
 - `-image name=folder` (repeatable), `-host-instance` (default `host`), `-host-image <folder>` (an image
   for the host instance in place of the built-in one), `-host-name name=handle` (repeatable),
   `-default-instance`, `-origin`, `-instance-origin`.
+
+Reading:
+
+- `-facts` (off): let anyone who can reach the host read every fact of every running instance ("Reading
+  an instance's facts").
 
 The chain and peers:
 

@@ -144,6 +144,10 @@ type Config struct {
 	// template, `{handle}` and `{port}` filled in ("" → DefaultInstanceOrigin). Nothing else reads them.
 	Origin         string
 	InstanceOrigin string
+
+	// Facts: serve every running instance's facts to anyone who can reach the host, at
+	// front.FactsPath (front.Options.Facts). False: off, the path is the instance's as any other.
+	Facts bool
 }
 
 // Host: a started host.
@@ -273,7 +277,8 @@ func (h *Host) start(ctx context.Context) error {
 	}
 	h.fr = front.New(front.Options{Pool: h.p, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
 		HostNames: c.HostNames, Stopped: h.Stopped, Default: c.DefaultInstance,
-		Card: h.Card}) // BUILD-host-3 (card.go)
+		Card:  h.Card, // BUILD-host-3 (card.go)
+		Facts: c.Facts})
 	if h.fl, err = follow.New(follow.Config{Pool: h.p, Store: st, Log: h.log}); err != nil {
 		return err
 	}

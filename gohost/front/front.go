@@ -6,7 +6,9 @@
 // The host matches no route: the only rules here name the instance — a path starting `/@<handle>`,
 // else the host-name table, else the request's host name `<handle>.<…>`, else the default instance when
 // the host has one (InstanceOf) — and the instance card, `GET /.well-known/skein` at an instance
-// (card.go, the host's own read). Dispatch is the kernel's one layer. The host parses no body.
+// (card.go, the host's own read), and, on a host that turns it on (Options.Facts), the read of an
+// instance's facts, `GET /.well-known/skein/facts` (facts.go). Dispatch is the kernel's one layer. The
+// host parses no body.
 //
 // The host only routes (plan-ka-doors): every request is handed to the kernel whole — its method,
 // path, query, every header (names lower-cased) and its body — and the route's row names the door that
@@ -92,6 +94,9 @@ type Options struct {
 	// CardPath at the instance the request names (the same rules as for any request; a missing or
 	// stopped one: its 404 first). Answered here, before the kernel; unsigned. Nil: that path goes to the instance as any other.
 	Card func(ctx context.Context, handle string) (Card, error)
+	// Facts (facts.go): serve a read of a running instance's facts, for a `GET` whose route is
+	// FactsPath, to anyone. False: that path goes to the instance as any other.
+	Facts bool
 }
 
 // Front: an http.Handler. Safe for concurrent use.
@@ -233,6 +238,10 @@ func (f *Front) serve(w *tracked, r *http.Request) {
 	// v0.9.1 router.ts:2035): no kernel request, unsigned.
 	if f.o.Card != nil && isCard(r.Method, path, base) {
 		f.card(r.Context(), w, h)
+		return
+	}
+	if f.o.Facts && isFacts(r.Method, path, base) {
+		f.facts(r.Context(), w, h, r.URL.RawQuery)
 		return
 	}
 	if !utf8.ValidString(path) {
