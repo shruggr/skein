@@ -147,7 +147,8 @@ request and its answer: read those with `id`. A typed fact is its type's stored 
 ## Requests and answers
 
 The host only routes: it hands every request to the kernel whole (method, path, query, every header
-with its name lower-cased, the body) and gathers or refuses nothing for its auth headers. The route's
+with its name lower-cased, `host` among them, the body) and gathers or refuses nothing for its auth
+headers. `host` is the name the client asked for, as sent; no signature covers it. The route's
 row names the door that reads it (MODEL.md, "Doors"):
 
 - **Unsigned**: plain HTTP. The same unsigned request is the same thread (MODEL.md).

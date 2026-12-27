@@ -920,3 +920,36 @@ func TestRecordKeepsSignedHeaders(t *testing.T) {
 		}
 	})
 }
+
+// A row at the default door keeps every header the front passes, `host` with them: the name the client
+// asked for, as sent, its port included.
+func TestRecordKeepsHost(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		v := newEnv(t, b, opt{})
+		v.factsApp("app")
+		for _, name := range []string{"Names.Example:8082", "other.example"} {
+			req, err := http.NewRequest("POST", v.base+"/@app/ping", strings.NewReader("hi"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = name
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != 200 {
+				t.Fatalf("asked as %s: %d", name, resp.StatusCode)
+			}
+		}
+		got := map[any]int{}
+		for _, p := range v.logged("app") {
+			if p["path"] == "/@app/ping" {
+				got[p["headers"].(map[string]any)["host"]]++
+			}
+		}
+		if len(got) != 2 || got["Names.Example:8082"] != 1 || got["other.example"] != 1 {
+			t.Fatalf("the stored requests' hosts: %v", got)
+		}
+	})
+}

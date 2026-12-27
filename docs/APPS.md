@@ -334,8 +334,8 @@ ERR_REPLAYED`. `sender` names the proven key and, as `scheme`, the door that pro
 ### Doors
 
 A row names its door (`door`); a row that names none has the kernel's default door. The host hands
-every request whole (method, path, query, every header lower-cased, the body); the door decides what
-is stored and who sent it, before the role, the type and the checks.
+every request whole (method, path, query, every header lower-cased, `host` among them, the body); the
+door decides what is stored and who sent it, before the role, the type and the checks.
 
 - `kernel.full` (default): the request whole. A signature part `{sender: bytes(33), protocol:
   [level, name], keyID: text, counterparty: "anyone" | bytes(33), signature: DER}` over the dag-cbor

@@ -99,11 +99,12 @@ func queryOf(u *url.URL) (string, error) {
 	return "?" + u.RawQuery, nil
 }
 
-// headersOf: every request header as net/http gives it (Host is r.Host, not a header), its name
-// lower-cased; repeated field lines joined in arrival order with ", " (RFC 9110 §5.3), `cookie` with
+// headersOf: every request header as net/http gives it, its name lower-cased, `host` with them (net/http
+// keeps it in r.Host, not in the header map; none when the request named none), as sent, its port
+// included; repeated field lines joined in arrival order with ", " (RFC 9110 §5.3), `cookie` with
 // "; " (RFC 6265 §5.4). A name or value that is not UTF-8 text: refused (the record holds text).
-func headersOf(h http.Header) (map[string]string, error) {
-	out := make(map[string]string, len(h))
+func headersOf(h http.Header, host string) (map[string]string, error) {
+	out := make(map[string]string, len(h)+1)
 	names := make([]string, 0, len(h))
 	for k := range h {
 		names = append(names, k)
@@ -123,6 +124,12 @@ func headersOf(h http.Header) (map[string]string, error) {
 			v = prev + sep + v
 		}
 		out[name] = v
+	}
+	if host != "" {
+		if !utf8.ValidString(host) {
+			return nil, errHeaderText
+		}
+		out["host"] = host
 	}
 	return out, nil
 }

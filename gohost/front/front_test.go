@@ -118,11 +118,11 @@ func TestHeadersOf(t *testing.T) {
 	h.Add("Cookie", "a=1")
 	h.Add("Cookie", "b=2")
 	h.Add("X-Aggregation", "yes")
-	got, err := headersOf(h)
+	got, err := headersOf(h, "Names.Example:8082")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]any{"x-a": "1, 2", "cookie": "a=1; b=2", "x-aggregation": "yes"}
+	want := map[string]any{"x-a": "1, 2", "cookie": "a=1; b=2", "x-aggregation": "yes", "host": "Names.Example:8082"}
 	if len(got) != len(want) {
 		t.Fatalf("%v", got)
 	}
@@ -131,8 +131,21 @@ func TestHeadersOf(t *testing.T) {
 			t.Errorf("%s: %v", k, got[k])
 		}
 	}
+	// no host named: no `host`
+	if got, err := headersOf(h, ""); err != nil || len(got) != 3 {
+		t.Errorf("no host: %v %v", got, err)
+	}
+	// the request's own host is the one, whatever the header map holds
+	h.Set("Host", "other.example")
+	if got, err := headersOf(h, "names.example"); err != nil || got["host"] != "names.example" {
+		t.Errorf("a Host in the header map: %v %v", got, err)
+	}
+	h.Del("Host")
+	if _, err := headersOf(h, "\xff.example"); err == nil || err.(*hostError).status != 400 {
+		t.Errorf("a non-UTF-8 host: %v", err)
+	}
 	h.Set("X-Bin", "\xff\xfe")
-	if _, err := headersOf(h); err == nil || err.(*hostError).status != 400 {
+	if _, err := headersOf(h, "names.example"); err == nil || err.(*hostError).status != 400 {
 		t.Errorf("non-UTF-8: %v", err)
 	}
 }

@@ -31,7 +31,7 @@ func TestRecordValue(t *testing.T) {
 	h.Add("X-A", "1")
 	h.Add("X-A", "2")
 	h.Add("Content-Type", "text/plain")
-	hs, err := headersOf(h)
+	hs, err := headersOf(h, "")
 	if err != nil {
 		t.Fatal(err)
 	}

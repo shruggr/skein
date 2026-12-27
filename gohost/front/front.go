@@ -253,7 +253,7 @@ func (f *Front) serve(w *tracked, r *http.Request) {
 		writeHostError(w, err.(*hostError))
 		return
 	}
-	headers, err := headersOf(r.Header)
+	headers, err := headersOf(r.Header, r.Host)
 	if err != nil {
 		writeHostError(w, err.(*hostError))
 		return

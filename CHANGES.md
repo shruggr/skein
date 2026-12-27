@@ -113,6 +113,8 @@ A new design in place of the released line; it does not read the released stores
   class, method, fields?, arrival: {<kind>}}`: the arrival holds no `at` and the input no `self`. A
   call's input holds no `now` and no `self`. The SDK's `sk.Arrival` has no `at` and the contexts no
   `self`; every context has `context()` and `now()` (the clock, in ms).
+- The request record's headers hold `host`, the name the client asked for, as sent (no signature covers it):
+  a read or a door that keeps every header is handed it.
 - One native Go host, `skein` (`gohost/`), with a host instance that makes, stops, starts and removes
   instances. The broadcaster's rejection of a transaction, signed once with its own key, goes straight
   to every instance holding the transaction; each is born granting `chain.status` to that key.

@@ -170,7 +170,7 @@ the step that made the request reads. A fault of the chain or the store in a che
 step is written and the thread stays due.
 
 **Doors.** The host only routes: it hands the request whole (method, path, query, every header,
-the body) and gathers nothing. A row names its door with `door`; a row that names none has the
+`host` among them, the body) and gathers nothing. A row names its door with `door`; a row that names none has the
 default door. There are three kinds:
 
 - `kernel.full`, **the default door**: the request is kept whole, nothing stripped. It may carry a
